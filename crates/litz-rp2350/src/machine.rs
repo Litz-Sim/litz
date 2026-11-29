@@ -695,12 +695,9 @@ impl Machine {
         let periph = &mut self.mem.periph;
         let mut irqs: Vec<(u16, bool)> = Vec::new();
         let mut levels = [0u64; 2];
-        for block in 0..2usize {
+        for (block, timer) in periph.timer.iter().enumerate() {
             for alarm in 0..4usize {
-                irqs.push((
-                    block as u16 * 4 + alarm as u16,
-                    periph.timer[block].irq(alarm),
-                ));
+                irqs.push((block as u16 * 4 + alarm as u16, timer.irq(alarm)));
             }
         }
         irqs.push((irq::PWM_IRQ_WRAP_0, periph.pwm.irq_line(0)));
@@ -709,15 +706,9 @@ impl Machine {
             irqs.push((irq::DMA_IRQ_0 + line as u16, periph.dma.irq_line(line)));
         }
         irqs.push((irq::USBCTRL_IRQ, periph.usb.irq()));
-        for block in 0..3usize {
-            irqs.push((
-                irq::PIO0_IRQ_0 + (block as u16) * 2,
-                periph.pio[block].irq_line(0),
-            ));
-            irqs.push((
-                irq::PIO0_IRQ_0 + (block as u16) * 2 + 1,
-                periph.pio[block].irq_line(1),
-            ));
+        for (block, pio) in periph.pio.iter().enumerate() {
+            irqs.push((irq::PIO0_IRQ_0 + (block as u16) * 2, pio.irq_line(0)));
+            irqs.push((irq::PIO0_IRQ_0 + (block as u16) * 2 + 1, pio.irq_line(1)));
         }
         irqs.push((irq::SPI0_IRQ, periph.spi[0].irq()));
         irqs.push((irq::SPI1_IRQ, periph.spi[1].irq()));

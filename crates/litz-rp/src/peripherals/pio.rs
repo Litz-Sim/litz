@@ -557,12 +557,12 @@ impl Pio {
         match off {
             reg::CTRL => {
                 let written = value & (ctrl::SM_ENABLE | ctrl::SM_RESTART | ctrl::CLKDIV_RESTART);
-                for sm in 0..STATE_MACHINES {
+                for (sm, state) in self.sm.iter_mut().enumerate() {
                     let bit = 1 << sm;
                     if written & ctrl::SM_RESTART & bit != 0 {
-                        self.sm[sm].restart();
+                        state.restart();
                     } else if written & ctrl::CLKDIV_RESTART & bit != 0 {
-                        self.sm[sm].clock = 0;
+                        state.clock = 0;
                     }
                 }
                 // The restart bits are self-clearing; only the enables stay.

@@ -415,8 +415,7 @@ impl Dma {
 
     /// The next element whose trigger is ready, lowest channel first.
     fn pending_ready(&mut self, bus: &mut impl DmaBus) -> Option<Burst> {
-        for index in 0..self.channels.len() {
-            let channel = self.channels[index];
+        for (index, channel) in self.channels.iter().enumerate() {
             if !channel.busy || channel.trans_count == 0 {
                 continue;
             }

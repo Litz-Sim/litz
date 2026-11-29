@@ -668,8 +668,8 @@ impl Timer {
             return false;
         };
         let regs = &spec.regs;
-        for index in 0..regs.control.len() {
-            if regs.control[index] == addr {
+        for (index, control) in regs.control.iter().enumerate() {
+            if *control == addr {
                 self.set_control(index, value);
                 return true;
             }
