@@ -32,9 +32,9 @@
 //! | 20–21      | A6–A7       | none          | ADC channels 6–7 only (Nano/Pro Mini) |
 //!
 //! The other parts use the datasheet's linear numbering: `pin = port position
-//! * 8 + bit`, with the ports in datasheet order and unbonded bits absent. An
-//! ATmega2560's `PA0` is GPIO 0 and `PL7` is GPIO 87; an ATtiny85's `PB0..PB5`
-//! are GPIO 0..5.
+//! times 8 plus bit`, with the ports in datasheet order and unbonded bits
+//! absent. An ATmega2560's `PA0` is GPIO 0 and `PL7` is GPIO 87; an ATtiny85's
+//! `PB0..PB5` are GPIO 0..5.
 //!
 //! The analog pins are fed each pass from [`Board::analog_inputs`], mapped
 //! through the device's analog table, so a potentiometer's divider (or a

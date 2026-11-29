@@ -121,3 +121,18 @@ fn both_sockets_can_hold_a_hazard3() {
     // The second hart stays parked until the FIFO handoff starts it.
     assert!(!machine.core1_started());
 }
+
+#[test]
+fn the_vector_entry_word_picks_the_socket_pair() {
+    let mut chip = Rp2350::new();
+    chip.load_image(ImageKind::Firmware, 0, &litz_fixture::pico2::blink(15, 1))
+        .unwrap();
+    assert_eq!(chip.architecture(), litz_rp2350::Architecture::Arm);
+    chip.load_image(
+        ImageKind::Firmware,
+        0,
+        &litz_fixture::pico2::blink_riscv(15, 1),
+    )
+    .unwrap();
+    assert_eq!(chip.architecture(), litz_rp2350::Architecture::Riscv);
+}

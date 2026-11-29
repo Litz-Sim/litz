@@ -194,9 +194,9 @@ impl Usart {
             let ones = word.count_ones();
             // Even parity makes the total even, odd parity makes it odd.
             let parity = if self.odd_parity() {
-                ones % 2 == 0
+                ones.is_multiple_of(2)
             } else {
-                ones % 2 == 1
+                !ones.is_multiple_of(2)
             };
             if parity {
                 word |= self.parity_mask();
@@ -212,9 +212,9 @@ impl Usart {
         }
         let ones = (word & self.data_mask()).count_ones();
         let expected = if self.odd_parity() {
-            ones % 2 == 0
+            ones.is_multiple_of(2)
         } else {
-            ones % 2 == 1
+            !ones.is_multiple_of(2)
         };
         ((word & self.parity_mask()) != 0) == expected
     }

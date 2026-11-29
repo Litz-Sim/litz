@@ -196,8 +196,9 @@ impl Machine {
         self.arch
     }
 
-    /// Select the processor pair, the way `OTP.ARCHSEL` does before a warm
-    /// reset. The change takes effect at the next [`Machine::boot`].
+    /// Select the processor pair by writing `OTP.ARCHSEL`, the same bits a
+    /// firmware would program. [`Machine::reset`] samples them, so the change
+    /// takes effect at the next [`Machine::boot`] and survives power cycles.
     pub fn set_architecture(&mut self, arch: Architecture) {
         self.arch = arch;
         self.mem.periph.otp.set_archsel(arch.is_riscv());
@@ -313,6 +314,15 @@ impl Machine {
     }
 
     pub fn reset(&mut self) {
+        // `ARCHSEL` lives in OTP, so it survives the reset and is what the
+        // sockets sample as they come out of it. A firmware that wrote the
+        // register and then reset the chip starts the other architecture.
+        let archsel = self.mem.periph.otp.archsel();
+        self.arch = if archsel & 0x3 != 0 {
+            Architecture::Riscv
+        } else {
+            Architecture::Arm
+        };
         self.cpu = Core::new();
         self.cpu1 = Core::new();
         self.rv = hazard3::Core::with_hart(0);
@@ -1042,6 +1052,29 @@ mod tests {
         machine.set_architecture(Architecture::Riscv);
         machine.load_flash(0, &flash).unwrap();
         machine
+    }
+
+    #[test]
+    fn a_firmware_archsel_write_selects_riscv_at_the_next_reset() {
+        let mut machine = machine();
+        machine.boot();
+        // The firmware writes OTP ARCHSEL through the register window, then
+        // resets. The reset samples the OTP, not the Rust-side field.
+        machine.mem.write32(0x4012_0158, 0x3).unwrap();
+        machine.reset();
+        assert_eq!(machine.architecture(), Architecture::Riscv);
+        assert_eq!(machine.periph_mut().otp.read(0x158), 0x3);
+        machine.boot();
+        assert_eq!(machine.pc(), SRAM_BASE);
+        assert_eq!(machine.rv.x[1], ROM_HANDOFF);
+
+        // And the other direction: ARCHSEL back to Arm starts the Cortex-M33.
+        machine.mem.write32(0x4012_0158, 0).unwrap();
+        machine.reset();
+        assert_eq!(machine.architecture(), Architecture::Arm);
+        machine.boot();
+        assert_eq!(machine.pc(), SRAM_BASE);
+        assert_eq!(machine.cpu.r[15], SRAM_BASE);
     }
 
     #[test]

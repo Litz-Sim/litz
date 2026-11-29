@@ -32,3 +32,24 @@ fn a_pico_2_diagram_boots_the_rp2350_backend() {
     let console = String::from_utf8_lossy(&booted.chip.take_console()).into_owned();
     assert!(console.contains("litz: pico2"), "{console:?}");
 }
+
+#[test]
+fn a_riscv_pico_2_image_boots_the_same_backend_on_its_hazard3_sockets() {
+    let firmware = litz_fixture::pico2_blink_riscv(15, 1);
+    let mut booted = boot(
+        DIAGRAM,
+        Images {
+            rom: &[],
+            bootloader: &[],
+            partition_table: &[],
+            app: &firmware,
+        },
+        &BootOptions::default(),
+    )
+    .expect("the pico 2 diagram boots a RISC-V image");
+
+    assert_eq!(booted.chip.info().name, "rp2350");
+    booted.chip.run(4_000_000);
+    let console = String::from_utf8_lossy(&booted.chip.take_console()).into_owned();
+    assert!(console.contains("litz: pico2"), "{console:?}");
+}

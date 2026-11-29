@@ -1117,20 +1117,12 @@ impl Core {
                 }
                 0b1001 => {
                     let divisor = self.r[rm] as i32;
-                    let quotient = if divisor == 0 {
-                        0
-                    } else {
-                        (self.r[rn] as i32).wrapping_div(divisor)
-                    };
+                    let quotient = (self.r[rn] as i32).checked_div(divisor).unwrap_or(0);
                     self.write_reg(rd, quotient as u32);
                 }
                 0b1011 => {
                     let divisor = self.r[rm];
-                    let quotient = if divisor == 0 {
-                        0
-                    } else {
-                        self.r[rn] / divisor
-                    };
+                    let quotient = self.r[rn].checked_div(divisor).unwrap_or(0);
                     self.write_reg(rd, quotient);
                 }
                 _ => return Err(undefined),
@@ -1848,9 +1840,7 @@ impl Core {
             _ => {
                 if !guard {
                     false
-                } else if sticky {
-                    true
-                } else if extra > 0 {
+                } else if sticky || extra > 0 {
                     true
                 } else if extra < 0 {
                     false
@@ -1903,6 +1893,7 @@ impl Core {
 
     /// Apply a data-processing opcode shared by the immediate and
     /// shifted-register forms.
+    #[allow(clippy::too_many_arguments)]
     fn data_processing<B: Bus>(
         &mut self,
         op: u16,
@@ -1931,7 +1922,7 @@ impl Core {
         };
         let compares = rd == 15;
         if compares || set_flags {
-            if matches!(op, 0 | 1 | 2 | 3 | 4) {
+            if matches!(op, 0..=4) {
                 self.set_nz(value);
             }
         } else {

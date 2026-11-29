@@ -350,7 +350,7 @@ impl Memory {
     }
 
     fn flash_offset(addr: u32) -> usize {
-        if addr >= FLASH_BASE && addr < FLASH_UNCACHED_BASE {
+        if (FLASH_BASE..FLASH_UNCACHED_BASE).contains(&addr) {
             (addr - FLASH_BASE) as usize
         } else if (FLASH_UNCACHED_BASE..0x1800_0000).contains(&addr) {
             (addr - FLASH_UNCACHED_BASE) as usize

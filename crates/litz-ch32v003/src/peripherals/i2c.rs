@@ -297,10 +297,8 @@ impl I2c {
                 self.sb = false;
             }
             reg::DATAR => {
-                if !self.reading {
-                    if self.tx.len() < 16 {
-                        self.tx.push(value as u8);
-                    }
+                if !self.reading && self.tx.len() < 16 {
+                    self.tx.push(value as u8);
                 }
             }
             off => self.regs.write(off, value),

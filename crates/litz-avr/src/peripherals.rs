@@ -1033,17 +1033,18 @@ impl Peripherals {
             handled = false;
         }
 
-        if !handled && regs.shared_timer_irq {
-            if let Some(first) = self.timer0.spec().map(|spec| spec.regs) {
-                if addr == first.timsk {
-                    self.timer0.timsk = value;
-                    self.timer1.timsk = value;
-                    handled = true;
-                } else if addr == first.tifr {
-                    self.timer0.tifr &= !value;
-                    self.timer1.tifr &= !value;
-                    handled = true;
-                }
+        if !handled
+            && regs.shared_timer_irq
+            && let Some(first) = self.timer0.spec().map(|spec| spec.regs)
+        {
+            if addr == first.timsk {
+                self.timer0.timsk = value;
+                self.timer1.timsk = value;
+                handled = true;
+            } else if addr == first.tifr {
+                self.timer0.tifr &= !value;
+                self.timer1.tifr &= !value;
+                handled = true;
             }
         }
         if !handled {
@@ -1314,10 +1315,8 @@ impl Peripherals {
                 self.usb.advance(oscillator);
             }
         }
-        if all || mode == 1 {
-            if !self.gated(PowerGate::Adc) {
-                self.adc.advance(core);
-            }
+        if (all || mode == 1) && !self.gated(PowerGate::Adc) {
+            self.adc.advance(core);
         }
         self.eeprom.advance(oscillator);
         if self.watchdog.advance(oscillator, self.device.cpu_hz) {
@@ -1401,8 +1400,8 @@ impl Peripherals {
         let port_count = device.ports.len().min(MAX_PORTS);
         let old = self.last_pins;
         let mut now = [0u8; MAX_PORTS];
-        for port in 0..port_count {
-            now[port] = self.gpio.pin(port);
+        for (port, slot) in now.iter_mut().enumerate().take(port_count) {
+            *slot = self.gpio.pin(port);
         }
 
         let pin_flag_register = device.regs.general_int_flags != NONE;

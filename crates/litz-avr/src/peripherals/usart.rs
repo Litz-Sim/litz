@@ -124,10 +124,7 @@ impl Usart0 {
     /// Clock the transmitter and receiver by `cycles` CPU clocks.
     pub(crate) fn advance(&mut self, cycles: u64) {
         let mut left = cycles;
-        loop {
-            let Some((byte, remaining)) = self.tx_shift else {
-                break;
-            };
+        while let Some((byte, remaining)) = self.tx_shift {
             if left >= u64::from(remaining) {
                 left -= u64::from(remaining);
                 self.transmit.push(byte);
@@ -144,10 +141,7 @@ impl Usart0 {
             }
         }
         let mut left = cycles;
-        loop {
-            let Some((byte, remaining)) = self.rx_shift else {
-                break;
-            };
+        while let Some((byte, remaining)) = self.rx_shift {
             if left >= u64::from(remaining) {
                 left -= u64::from(remaining);
                 self.receive.push_back(byte);

@@ -476,6 +476,7 @@ impl Device {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn timer_regs(
     control: [u16; 5],
     gtccr: u16,
@@ -503,6 +504,7 @@ const fn timer_regs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn usart(
     control_a: u16,
     control_b: u16,

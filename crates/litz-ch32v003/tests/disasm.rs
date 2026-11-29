@@ -70,8 +70,8 @@ fn the_register_file_keeps_rv32e_at_sixteen_words() {
     assert_eq!(file.len(), 33);
     assert_eq!(file[1], 5);
     assert_eq!(file[32], 0x14, "the pc is the last word");
-    for index in 16..32 {
-        assert_eq!(file[index], 0, "x{index} does not exist on RV32E");
+    for (index, value) in file.iter().enumerate().take(32).skip(16) {
+        assert_eq!(*value, 0, "x{index} does not exist on RV32E");
     }
     assert_eq!(chip.debug_pc(), Some(0x14));
 }

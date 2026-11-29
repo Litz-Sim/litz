@@ -94,7 +94,7 @@ pub fn cc_enable(channel: usize) -> u32 {
 /// The output-compare mode field for a channel.
 fn oc_mode(ccmr1: u32, ccmr2: u32, channel: usize) -> u32 {
     let register = if channel < 2 { ccmr1 } else { ccmr2 };
-    let shift = if channel % 2 == 0 { 4 } else { 12 };
+    let shift = if channel.is_multiple_of(2) { 4 } else { 12 };
     (register >> shift) & 7
 }
 

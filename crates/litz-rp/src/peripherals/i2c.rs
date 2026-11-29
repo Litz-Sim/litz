@@ -765,10 +765,7 @@ impl I2c {
         // `clk_peri` that is not a whole fraction of `clk_sys` still adds up
         // exactly.
         let mut acc = self.clock_acc.saturating_add(cycles.saturating_mul(peri));
-        loop {
-            let Some(front) = self.pending.front_mut() else {
-                break;
-            };
+        while let Some(front) = self.pending.front_mut() {
             let need = front.1.saturating_mul(threshold);
             if acc >= need {
                 acc -= need;

@@ -446,7 +446,7 @@ mod tests {
         adc.set_input(0, 1_650_000);
         adc.set_input(1, 3_300_000);
         adc.write(reg::SQR1, 1 << 20); // two conversions
-        adc.write(reg::SQR3, 0 | (1 << 5));
+        adc.write(reg::SQR3, 1 << 5);
         adc.write(reg::CTLR1, ctlr1::SCAN);
         adc.write(reg::CTLR2, ctlr2::ADON | ctlr2::CONT | ctlr2::SWSTART);
 

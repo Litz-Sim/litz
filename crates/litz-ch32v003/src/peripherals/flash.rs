@@ -164,9 +164,7 @@ impl FlashController {
             reg::MODEKEYR => {
                 // `0x4002_2024` unlocks fast programming; a word written
                 // afterwards programs like `PG`.
-                if value == 0x4002_2024 {
-                    self.unlocked = true;
-                }
+                self.unlocked |= value == 0x4002_2024;
             }
             _ => {}
         }

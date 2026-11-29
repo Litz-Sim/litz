@@ -707,7 +707,7 @@ mod tests {
         let mut sio = Sio::new();
         // Lane 0: ACCUM0 = 0xdeadbeef, shift 8, mask bits 7..4. The datasheet's
         // own worked example ends at 0xb.
-        sio.write(reg::INTERP0 + 0x00, 0xdead_beef, 0);
+        sio.write(reg::INTERP0, 0xdead_beef, 0);
         sio.write(
             reg::INTERP0 + 0x2c,
             8 | (4 << 5) | (7 << 10) | interp_ctrl::SIGNED,
@@ -717,7 +717,7 @@ mod tests {
         // An unsigned lane masks the same value to its four bits, and the
         // full result adds both lanes' shift-and-mask values to BASE2.
         sio.write(reg::INTERP0 + 0x2c, 8 | (4 << 5) | (7 << 10), 0);
-        sio.write(reg::INTERP0 + 0x30, (0 << 5) | (31 << 10), 0);
+        sio.write(reg::INTERP0 + 0x30, 31 << 10, 0);
         sio.write(reg::INTERP0 + 0x04, 0x1234_5678, 0);
         sio.write(reg::INTERP0 + 0x10, 0x1000, 0);
         assert_eq!(sio.read(reg::INTERP0 + 0x20, 0), 0x0000_00b0);

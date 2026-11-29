@@ -462,7 +462,7 @@ impl Uart {
         let format = self.format();
         let data = byte & format.data_mask();
         let mut frame = u16::from(data) << 1;
-        let mut bit = 1 + u32::from(format.data_bits);
+        let mut bit = 1 + format.data_bits;
         if format.parity {
             frame |= u16::from(format.parity_bit(data)) << bit;
             bit += 1;
@@ -820,7 +820,7 @@ mod tests {
         uart.tick(1, PERI_HZ, PERI_HZ);
         assert_eq!(uart.tx, b"A", "the host still gets the byte it wrote");
 
-        uart.push_wire(&[b'A']);
+        uart.push_wire(b"A");
         uart.tick(6 * 16, PERI_HZ, PERI_HZ);
         assert!(uart.rx.is_empty(), "the five-bit frame is still arriving");
         uart.tick(16, PERI_HZ, PERI_HZ);

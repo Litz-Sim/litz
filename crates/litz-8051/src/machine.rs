@@ -1208,11 +1208,7 @@ impl Machine {
                     self.sfr[xindex] &= !xicon::IE2;
                 }
             }
-            7 => {
-                if self.sfr[xindex] & xicon::IT3 != 0 {
-                    self.sfr[xindex] &= !xicon::IE3;
-                }
-            }
+            7 if self.sfr[xindex] & xicon::IT3 != 0 => self.sfr[xindex] &= !xicon::IE3,
             _ => {}
         }
     }

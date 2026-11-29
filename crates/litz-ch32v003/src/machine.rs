@@ -261,18 +261,15 @@ impl Machine {
         let instruction = self.cpu.step(&mut self.mem);
         // `mret` may have left a handler this step; the active view drops it
         // after the return, matching the hardware's IACTR.
-        if let Some(returned) = self.cpu.returned_irq.take() {
-            if returned >= irq::FIRST {
-                self.mem.periph.pfic.deactivate(returned);
-            }
+        if let Some(returned) = self.cpu.returned_irq.take()
+            && returned >= irq::FIRST
+        {
+            self.mem.periph.pfic.deactivate(returned);
         }
         // Charge the bus access latency the instruction's loads, stores and
         // fetches went through. The cpu's own count is the pipeline cost.
         let stall = self.mem.take_access_cycles();
-        let cycles = match instruction {
-            Ok(cycles) => cycles.saturating_add(stall),
-            Err(fault) => return Err(fault),
-        };
+        let cycles = instruction?.saturating_add(stall);
         if cycles == 0 {
             // `wfi` does not return cycles; the clock still has to move.
             self.advance(1);

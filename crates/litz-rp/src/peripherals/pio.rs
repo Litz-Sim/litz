@@ -440,7 +440,7 @@ impl Pio {
     /// The level this block drives on `gpio`, if it drives it at all.
     pub fn drive(&self, gpio: u8) -> Option<bool> {
         let bit = 1u32 << (gpio & 31);
-        (self.pad_oe & bit != 0).then(|| self.pad_out & bit != 0)
+        (self.pad_oe & bit != 0).then_some(self.pad_out & bit != 0)
     }
 
     /// Whether a state machine's output enable covers this pin, for the

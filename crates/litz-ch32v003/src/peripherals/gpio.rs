@@ -72,6 +72,12 @@ pub struct GpioPort {
     external: [Option<bool>; 8],
 }
 
+impl Default for GpioPort {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GpioPort {
     pub fn new() -> Self {
         let mut regs = RegisterFile::new(0x100 / 4);

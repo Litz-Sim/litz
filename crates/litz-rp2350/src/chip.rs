@@ -403,7 +403,13 @@ impl Chip for Rp2350 {
         }
         self.machine
             .load_flash(offset as usize, bytes)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if offset == 0
+            && let Some(arch) = architecture_of(bytes)
+        {
+            self.machine.set_architecture(arch);
+        }
+        Ok(())
     }
 
     fn boot(&mut self) -> Result<u32, String> {
@@ -722,6 +728,26 @@ impl Chip for Rp2350 {
             .clone()
             .or_else(|| self.machine.fault().map(str::to_string))
     }
+}
+
+/// The socket pair a flat RP2350 image is written for, from the application
+/// vector table's entry word.
+///
+/// Both architectures use the same two-word table at `0x1000_0100`: the stack
+/// pointer, then the entry point. A Cortex-M33 entry always carries the Thumb
+/// bit, so an even, non-zero entry is a Hazard3 hart's address. An image too
+/// short to carry the table leaves the choice where it was.
+fn architecture_of(image: &[u8]) -> Option<Architecture> {
+    const ENTRY: usize = crate::machine::STAGE2_LEN + 4;
+    let entry = u32::from_le_bytes(image.get(ENTRY..ENTRY + 4)?.try_into().ok()?);
+    if entry == 0 {
+        return None;
+    }
+    Some(if entry & 1 == 0 {
+        Architecture::Riscv
+    } else {
+        Architecture::Arm
+    })
 }
 
 /// A Hazard3 hart's state, the way a debugger prints it: the csrs that decide

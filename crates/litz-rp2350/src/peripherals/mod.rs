@@ -135,7 +135,7 @@ impl Peripherals {
                 let block = (sel / 8) as usize;
                 let rest = sel % 8;
                 let sm = (rest / 2) as usize;
-                if rest % 2 == 0 {
+                if rest.is_multiple_of(2) {
                     self.pio[block].tx_ready(sm)
                 } else {
                     self.pio[block].rx_ready(sm)
@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(periph.adc.input(7), 1_000_000);
         // Three PIO blocks and two timers.
         assert_eq!(periph.pio.len(), 3);
-        assert!(periph.timer[1].irq(3) == false);
+        assert!(!periph.timer[1].irq(3));
     }
 
     #[test]

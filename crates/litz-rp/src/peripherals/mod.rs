@@ -236,7 +236,7 @@ impl Peripherals {
                 let block = ((sel - 16) / 8) as usize;
                 let rest = (sel - 16) % 8;
                 let sm = (rest / 2) as usize;
-                if rest % 2 == 0 {
+                if rest.is_multiple_of(2) {
                     self.pio[block].tx_ready(sm)
                 } else {
                     self.pio[block].rx_ready(sm)

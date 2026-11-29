@@ -139,7 +139,7 @@ fn firmware_step(peripherals: &mut Peripherals, firmware: &mut Firmware) {
         for byte in &mut request {
             *byte = peripherals.read(usb::UEDATX);
         }
-        peripherals.write(usb::UEINTX, 0xff & !usb::RXSTPI);
+        peripherals.write(usb::UEINTX, !usb::RXSTPI);
         match (request[0], request[1]) {
             (0x80, 0x06) => {
                 let data: &[u8] = if request[3] == 1 {
@@ -150,19 +150,19 @@ fn firmware_step(peripherals: &mut Peripherals, firmware: &mut Firmware) {
                 for &byte in data {
                     peripherals.write(usb::UEDATX, byte);
                 }
-                peripherals.write(usb::UEINTX, 0xff & !usb::TXINI);
+                peripherals.write(usb::UEINTX, !usb::TXINI);
             }
             (0x00, 0x05) => {
                 // SET_ADDRESS: take the address and enable it.
                 peripherals.write(usb::UDADDR, 0x80 | (request[2] & 0x7f));
                 peripherals.write(usb::UENUM, 0);
-                peripherals.write(usb::UEINTX, 0xff & !usb::TXINI);
+                peripherals.write(usb::UEINTX, !usb::TXINI);
             }
             (0x00, 0x09) => {
                 configure_endpoint(peripherals, 2, 0x80); // bulk OUT
                 configure_endpoint(peripherals, 3, 0x81); // bulk IN
                 peripherals.write(usb::UENUM, 0);
-                peripherals.write(usb::UEINTX, 0xff & !usb::TXINI);
+                peripherals.write(usb::UEINTX, !usb::TXINI);
             }
             (0x21, 0x20) => {
                 // SET_LINE_CODING: its OUT data stage arrives separately.
@@ -171,7 +171,7 @@ fn firmware_step(peripherals: &mut Peripherals, firmware: &mut Firmware) {
                 // SET_ADDRESS, SET_CONTROL_LINE_STATE and anything else:
                 // acknowledge with the zero-length status packet.
                 peripherals.write(usb::UENUM, 0);
-                peripherals.write(usb::UEINTX, 0xff & !usb::TXINI);
+                peripherals.write(usb::UEINTX, !usb::TXINI);
             }
         }
     }
@@ -182,8 +182,8 @@ fn firmware_step(peripherals: &mut Peripherals, firmware: &mut Firmware) {
         while peripherals.read(usb::UEBCLX) != 0 {
             let _ = peripherals.read(usb::UEDATX);
         }
-        peripherals.write(usb::UEINTX, 0xff & !usb::RXOUTI);
-        peripherals.write(usb::UEINTX, 0xff & !usb::TXINI);
+        peripherals.write(usb::UEINTX, !usb::RXOUTI);
+        peripherals.write(usb::UEINTX, !usb::TXINI);
     }
 
     // Data endpoint: echo every received byte back on the IN endpoint.
@@ -193,13 +193,13 @@ fn firmware_step(peripherals: &mut Peripherals, firmware: &mut Firmware) {
         while peripherals.read(usb::UEBCLX) != 0 {
             bytes.push(peripherals.read(usb::UEDATX));
         }
-        peripherals.write(usb::UEINTX, 0xff & !usb::RXOUTI);
+        peripherals.write(usb::UEINTX, !usb::RXOUTI);
         if !bytes.is_empty() {
             peripherals.write(usb::UENUM, 3);
             for byte in bytes {
                 peripherals.write(usb::UEDATX, byte);
             }
-            peripherals.write(usb::UEINTX, 0xff & !usb::TXINI);
+            peripherals.write(usb::UEINTX, !usb::TXINI);
         }
     }
 }
