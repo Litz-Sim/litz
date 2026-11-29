@@ -146,6 +146,8 @@ void reset(void) {
     int raw;
     int tenths;
 
+    /* The LED's pin goes to SIO the same way the I2C pair goes to I2C0. */
+    REG(IO_BANK0_BASE + 0x04 + 8 * 15) = 5;
     REG(SIO_OE_SET) = LED;
     uart_init();
     puts_("litz: i2c\n");

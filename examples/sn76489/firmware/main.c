@@ -8,6 +8,7 @@
  */
 #define REG(a) (*(volatile unsigned int *)(a))
 #define UART0 0x40034000u
+#define IO_BANK0_BASE 0x40014000u
 #define SIO_OUT 0xd0000010u
 #define SIO_OUT_SET 0xd0000014u
 #define SIO_OUT_CLR 0xd0000018u
@@ -97,6 +98,11 @@ static void wait_ms(unsigned ms) {
 }
 
 void reset(void) {
+    /* The data and strobe pins drive the pads only once the mux hands them to
+     * SIO, which is what gpio_set_function(pin, GPIO_FUNC_SIO) writes. */
+    for (unsigned pin = DATA_SHIFT; pin <= 10; pin++) {
+        REG(IO_BANK0_BASE + 0x04 + 8 * pin) = 5;
+    }
     REG(SIO_OE_SET) = DATA_MASK | WE;
     uart_init();
 

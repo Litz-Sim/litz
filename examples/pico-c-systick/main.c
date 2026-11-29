@@ -2,6 +2,7 @@
  * handler and resume the WFI idle loop for the LED test to pass. */
 #define REG(a) (*(volatile unsigned int *)(a))
 #define UART0 0x40034000u
+#define IO_BANK0_BASE 0x40014000u
 #define SIO_OUT_SET (0xd0000000u + 0x14)
 #define SIO_OUT_CLR (0xd0000000u + 0x18)
 #define SIO_OE_SET (0xd0000000u + 0x24)
@@ -55,6 +56,9 @@ void systick_handler(void) {
 }
 
 void reset(void) {
+    /* GP15 reaches the pad only once the mux hands it to SIO, the setting
+     * gpio_set_function(15, GPIO_FUNC_SIO) writes. */
+    REG(IO_BANK0_BASE + 0x04 + 8 * 15) = 5;
     REG(SIO_OE_SET) = LED;
     uart_init();
     puts_("litz: systick\n");
