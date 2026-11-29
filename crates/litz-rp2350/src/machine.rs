@@ -258,6 +258,23 @@ impl Machine {
     /// Copy stage 2 out of flash and start it, the way the ROM does.
     pub fn boot(&mut self) {
         self.reset();
+        // A stock RP2350 image is a vector table at the base of flash plus an
+        // IMAGE_DEF block somewhere in the first 4 KiB: the ROM reads the
+        // stack and the entry out of the table, so there is nothing to copy
+        // first. The fixtures keep the RP2040 shape, where the base holds code.
+        let word = |offset: usize| {
+            u32::from_le_bytes([
+                self.mem.flash[offset],
+                self.mem.flash[offset + 1],
+                self.mem.flash[offset + 2],
+                self.mem.flash[offset + 3],
+            ])
+        };
+        let (sp, entry) = (word(0), word(4));
+        if (SRAM_BASE..=BOOT_STACK).contains(&sp) && sp % 8 == 0 && entry & !1 >= FLASH_BASE {
+            self.enter_vector_table(FLASH_BASE);
+            return;
+        }
         let stage2 = self.mem.flash[..STAGE2_LEN].to_vec();
         self.mem.sram[..STAGE2_LEN].copy_from_slice(&stage2);
         match self.arch {
@@ -289,8 +306,14 @@ impl Machine {
     /// point from the vector table right after stage 2.
     fn enter_application(&mut self) -> Result<(), Fault> {
         let vector = FLASH_BASE + STAGE2_LEN as u32;
-        let sp = self.mem.read32(vector)?;
-        let entry = self.mem.read32(vector + 4)?;
+        self.enter_vector_table(vector);
+        Ok(())
+    }
+
+    /// Take the stack and entry out of the vector table at `vector` and run.
+    fn enter_vector_table(&mut self, vector: u32) {
+        let sp = self.mem.read32(vector).unwrap_or(BOOT_STACK);
+        let entry = self.mem.read32(vector + 4).unwrap_or(0);
         match self.arch {
             Architecture::Arm => {
                 self.cpu.msp = sp;
@@ -310,7 +333,6 @@ impl Machine {
             }
         }
         self.rom_stage = false;
-        Ok(())
     }
 
     pub fn reset(&mut self) {

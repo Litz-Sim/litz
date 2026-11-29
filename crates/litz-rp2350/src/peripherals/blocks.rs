@@ -233,10 +233,24 @@ impl XipQmi {
 }
 
 /// BOOTRAM: 4 KiB of SRAM the boot path can use before the main SRAM is up.
+///
+/// The block carries three kinds of register past the RAM: two write-once
+/// words and eight hardware boot locks. Reading a lock register is the
+/// acquire operation — it answers 1 and takes the lock, or 0 when another
+/// owner already has it — which is why the counters live here rather than in
+/// the byte array.
 #[derive(Debug)]
 pub struct Bootram {
     bytes: Vec<u8>,
+    write_once: [u32; 2],
+    locks: [bool; 8],
 }
+
+const WRITE_ONCE0: u32 = 0x800;
+const WRITE_ONCE1: u32 = 0x804;
+const BOOTLOCK_STAT: u32 = 0x808;
+const BOOTLOCK0: u32 = 0x80c;
+const BOOT_LOCKS: u32 = 8;
 
 impl Default for Bootram {
     fn default() -> Self {
@@ -248,11 +262,41 @@ impl Bootram {
     pub fn new() -> Self {
         Bootram {
             bytes: vec![0; 0x1000],
+            write_once: [0; 2],
+            locks: [false; 8],
         }
     }
 
-    pub fn read_word(&self, off: u32) -> u32 {
-        let at = (off as usize) & !3;
+    fn lock_index(at: u32) -> Option<usize> {
+        (BOOTLOCK0..BOOTLOCK0 + 4 * BOOT_LOCKS)
+            .contains(&at)
+            .then(|| ((at - BOOTLOCK0) / 4) as usize)
+    }
+
+    pub fn read_word(&mut self, off: u32) -> u32 {
+        let at = off & !3;
+        match at {
+            WRITE_ONCE0 => return self.write_once[0],
+            WRITE_ONCE1 => return self.write_once[1],
+            BOOTLOCK_STAT => {
+                let mut held = 0;
+                for (index, taken) in self.locks.iter().enumerate() {
+                    if *taken {
+                        held |= 1 << index;
+                    }
+                }
+                return held;
+            }
+            _ => {}
+        }
+        if let Some(index) = Self::lock_index(at) {
+            if self.locks[index] {
+                return 0;
+            }
+            self.locks[index] = true;
+            return 1;
+        }
+        let at = at as usize;
         let mut word = [0u8; 4];
         for (index, slot) in word.iter_mut().enumerate() {
             *slot = self.bytes.get(at + index).copied().unwrap_or(0);
@@ -261,7 +305,26 @@ impl Bootram {
     }
 
     pub fn write_word(&mut self, off: u32, value: u32) {
-        let at = (off as usize) & !3;
+        let at = off & !3;
+        match at {
+            // A write-once register keeps the first value written to it.
+            WRITE_ONCE0 | WRITE_ONCE1 => {
+                let index = ((at - WRITE_ONCE0) / 4) as usize;
+                if self.write_once[index] == 0 {
+                    self.write_once[index] = value;
+                }
+                return;
+            }
+            BOOTLOCK_STAT => return,
+            _ => {}
+        }
+        if let Some(index) = Self::lock_index(at) {
+            if value == 0 {
+                self.locks[index] = false;
+            }
+            return;
+        }
+        let at = at as usize;
         for (index, byte) in value.to_le_bytes().iter().enumerate() {
             if let Some(slot) = self.bytes.get_mut(at + index) {
                 *slot = *byte;

@@ -1,9 +1,9 @@
 #!/bin/sh
 # The official MicroPython firmware images the examples and the ignored
-# MicroPython test boot, plus the ESP32-C3 mask ROM they need. The RP2040
-# build is published as a UF2 rather than a flat image, so a verified UF2 is
-# converted to the `.bin` the runner takes (needs python3; nothing else here
-# does). micropython.org publishes each ESP release as a merged image
+# MicroPython test boot, plus the ESP32-C3 mask ROM they need. The RP2040 and
+# RP2350 builds are published as UF2s rather than flat images, so a verified
+# UF2 is converted to the `.bin` the runner takes (needs python3; nothing else
+# here does). micropython.org publishes each ESP release as a merged image
 # (bootloader at 0x0, partition table at 0x8000, application at 0x10000),
 # which is one of the two layouts the runner detects; the image is MIT-licensed
 # and is not vendored.
@@ -32,7 +32,8 @@ IMAGES='ESP32_GENERIC-20260824-v1.29.0.bin e67ad6015a0a504c1fec9aa9bbf589d0432ed
 ESP32_GENERIC_C3-20260824-v1.29.0.bin bf72ed9eb88ad3a8f49d02c3d371f9ea34c90a8a303aeb9e324d8efd4a2a655a
 ESP32_GENERIC_S3-20260824-v1.29.0.bin 1dd9dcd27ba2d6a1cb7f7b49a063f46d3d807d68b0151161233920228285e300
 ESP32_GENERIC_C6-20260824-v1.29.0.bin 3688ba4e2c3949e639f5772e99fdb0efa1258b162a496133f78c108434195c89
-RPI_PICO-20260824-v1.29.0.uf2 e1160e602e277d85920adb5fe741435edccba9ba6ecadc85fdab75252eeff4e9'
+RPI_PICO-20260824-v1.29.0.uf2 e1160e602e277d85920adb5fe741435edccba9ba6ecadc85fdab75252eeff4e9
+RPI_PICO2-20260824-v1.29.0.uf2 6bfc5d110f293870f60150468dfeec8aec5323b57415a0b9a86e6c334e876e93'
 
 # The mask ROMs the merged MicroPython images need, from the same pinned
 # release the emulator's own tooling uses. Every ELF is pinned by hash; the
@@ -123,8 +124,8 @@ done <<EOF
 $ROMS
 EOF
 
-# The RP2040 build is published as a UF2, which is a container rather than an
-# image: 512-byte blocks, each carrying the flash address of its payload. The
+# The RP2xxx builds are published as UF2s, which are containers rather than
+# images: 512-byte blocks, each carrying the flash address of its payload. The
 # runner takes a flat dump of QSPI flash from 0x1000_0000, so a verified UF2 is
 # converted once to the .bin beside it. Needs python3; nothing else here does.
 for uf2 in "$DIR"/*.uf2; do
@@ -151,7 +152,15 @@ for offset in range(0, len(data), 512):
 if not chunks:
     sys.exit(f"{source}: no UF2 blocks")
 low = min(chunks)
-high = max(address + len(payload) for address, payload in chunks.items())
+# A UF2 payload is one contiguous run from the lowest address. Some builds add
+# a filler block at the very top of the flash (the RP2350 image ends with such
+# a block at 16 MiB), which would otherwise stretch the flat image to the whole
+# part; the run stops at the first gap.
+high = low
+for address in sorted(chunks):
+    if address > high:
+        break
+    high = max(high, address + len(chunks[address]))
 image = bytearray(high - low)
 for address, payload in chunks.items():
     image[address - low:address - low + len(payload)] = payload

@@ -19,6 +19,13 @@ pub const FLASH_SIZE: usize = 4 * 1024 * 1024;
 pub const SRAM_SIZE: usize = 520 * 1024;
 pub const FLASH_BASE: u32 = 0x1000_0000;
 pub const FLASH_UNCACHED_BASE: u32 = 0x1400_0000;
+/// The XIP cache maintenance window: a write invalidates the line the address
+/// maps to, and the 16 KiB after the window's start holds one address per
+/// 8-byte line. Firmware flushes the cache this way after reprogramming
+/// flash, so the window has to swallow writes to the whole 64 MiB.
+pub const XIP_MAINTENANCE_BASE: u32 = 0x1800_0000;
+/// The window with no cache and no QMI address translation.
+pub const XIP_UNTRANSLATED_BASE: u32 = 0x1c00_0000;
 pub const SRAM_BASE: u32 = 0x2000_0000;
 pub const ROM_BASE: u32 = 0x0000_0000;
 pub const ROM_SIZE: usize = 32 * 1024;
@@ -28,6 +35,7 @@ pub const PPB_BASE: u32 = 0xe000_0000;
 pub const PPB_NONSEC_BASE: u32 = 0xe002_0000;
 /// The system control space inside the PPB.
 pub const SCS_BASE: u32 = 0xe000_e000;
+pub const SCS_NONSEC_BASE: u32 = 0xe002_e000;
 
 /// The APB peripheral window.
 pub const PERIPH_BASE: u32 = 0x4000_0000;
@@ -121,11 +129,19 @@ impl Default for Memory {
 ///
 /// The RP2350 bootrom's fixed area at zero begins with the initial stack
 /// pointer, the `Mu` magic at `0x10` (`0x02` for this ROM generation), the
-/// table pointer at `0x14` and the table lookup at `0x201`. The model fills
-/// the handful of functions a runtime resolves through that table —
-/// `memcpy`, `memset`, `clz32`, `ctz32`, `popcount32`, `reverse32` and the
-/// four flash helpers — with tiny Thumb loops, and leaves the soft-float
-/// tables pointing at a `bx lr`.
+/// function table pointer at `0x14` and — unlike the RP2040 — the
+/// `rom_table_lookup` pointer at `0x16`, with no third well-known pointer.
+/// RP2350 firmware resolves functions by calling that lookup with a code and
+/// a flavour (`RT_FLAG_FUNC_ARM_SEC`) rather than by walking the table itself,
+/// so the table has the RP2350 entry shape: a code, a bitmask naming the
+/// flavours present, and one 16-bit slot per set bit.
+///
+/// The model fills the handful of functions a runtime resolves — `memcpy`,
+/// `memset`, `clz32`, `ctz32`, `popcount32`, `reverse32`, the four flash
+/// helpers and `bootrom_state_reset` — with tiny Thumb loops. Every entry
+/// advertises both Arm flavours with the same address because there is no
+/// TrustZone split here, and the lookup ignores the requested flavour and
+/// returns the first slot. The soft-float tables stay pointed at `bx lr`.
 fn install_bootrom(rom: &mut [u8]) {
     fn put16(rom: &mut [u8], at: usize, value: u16) {
         rom[at..at + 2].copy_from_slice(&value.to_le_bytes());
@@ -137,39 +153,61 @@ fn install_bootrom(rom: &mut [u8]) {
     const CTZ32: u16 = 0x0361;
     const POPCOUNT32: u16 = 0x0381;
     const REVERSE32: u16 = 0x03a1;
-    const FLASH_NOP: u16 = 0x03c0;
+    /// `bx lr`, used by the mode-switching flash helpers and by the functions
+    /// whose return value a caller ignores.
+    const RET: u16 = 0x03c1;
     const FLASH_ERASE: u16 = 0x0601;
     const FLASH_PROGRAM: u16 = 0x0621;
+    const LOOKUP: u16 = 0x0201;
+    const TABLE: u16 = 0x0100;
+    const SYS_INFO: u16 = 0x0681;
+    /// The word the `'FD'` data entry points at; it holds the address of the
+    /// 16-bit flash device info, which is the pair the QMI timing depends on.
+    const FLASH_DEVINFO: u16 = 0x0470;
+    const FLASH_DEVINFO16: u16 = 0x0474;
+    /// Manufacturer `0xef` and memory type `0x40`: the W25Q32JV the Pico 2
+    /// carries, as `(type << 8) | manufacturer`.
+    const W25Q32JV: u16 = 0x40ef;
+    /// `RT_FLAG_FUNC_ARM_SEC | RT_FLAG_FUNC_ARM_NONSEC`: two slots per entry.
+    const ARM_FLAVOURS: u16 = 0x0014;
+    // Codes are `ROM_TABLE_CODE(c1, c2)` from the bootrom header: the first
+    // character in the low byte.
     let table: &[(u16, u16)] = &[
-        (0x534d, MEMSET),
-        (0x434d, MEMCPY),
-        (0x3453, MEMSET),
-        (0x3443, MEMCPY),
-        (0x334c, CLZ32),
-        (0x3354, CTZ32),
-        (0x3350, POPCOUNT32),
-        (0x3352, REVERSE32),
-        (0x4649, FLASH_NOP),
-        (0x5845, FLASH_NOP),
-        (0x4346, FLASH_NOP),
-        (0x5843, FLASH_NOP),
-        (0x4552, FLASH_ERASE),
-        (0x5052, FLASH_PROGRAM),
-        (0x0000, 0x0000),
+        (0x534d, MEMSET),        // 'MS'
+        (0x434d, MEMCPY),        // 'MC'
+        (0x3453, MEMSET),        // 'S4'
+        (0x3443, MEMCPY),        // 'C4'
+        (0x334c, CLZ32),         // 'L3'
+        (0x3354, CTZ32),         // 'T3'
+        (0x3350, POPCOUNT32),    // 'P3'
+        (0x3352, REVERSE32),     // 'R3'
+        (0x4649, RET),           // 'IF' connect_internal_flash
+        (0x5845, RET),           // 'EX' flash_exit_xip
+        (0x4346, RET),           // 'FC' flash_flush_cache
+        (0x5843, RET),           // 'CX' flash_enter_cmd_xip
+        (0x4552, FLASH_ERASE),   // 'RE' flash_range_erase
+        (0x5052, FLASH_PROGRAM), // 'RP' flash_range_program
+        (0x5253, RET),           // 'SR' bootrom_state_reset
+        (0x5353, RET),           // 'SS' set_bootrom_stack
+        (0x5347, SYS_INFO),      // 'GS' get_sys_info
+        (0x4446, FLASH_DEVINFO), // 'FD' flash_devinfo16_ptr
     ];
-    const DATA_TABLE: u16 = 0x03d0;
     const SOFT_FLOAT_TABLE: u16 = 0x03e0;
     const SOFT_DOUBLE_TABLE: u16 = 0x04e0;
     // Initial stack pointer, magic and the bootrom version byte.
     rom[0x00..0x04].copy_from_slice(&0xf000_0000u32.to_le_bytes());
     rom[0x10..0x14].copy_from_slice(&[b'M', b'u', 0x02, 0x04]);
-    put16(rom, 0x14, 0x0100);
-    put16(rom, 0x16, DATA_TABLE);
-    put16(rom, 0x18, 0x0201);
-    for (index, (code, address)) in table.iter().enumerate() {
-        put16(rom, 0x100 + index * 4, *code);
-        put16(rom, 0x102 + index * 4, *address);
+    put16(rom, 0x14, TABLE);
+    put16(rom, 0x16, LOOKUP);
+    let mut at = usize::from(TABLE);
+    for (code, address) in table {
+        put16(rom, at, *code);
+        put16(rom, at + 2, ARM_FLAVOURS);
+        put16(rom, at + 4, *address);
+        put16(rom, at + 6, *address);
+        at += 6;
     }
+    put16(rom, at, 0);
 
     put16(rom, 0x3d0, 0x4653); // 'SF'
     put16(rom, 0x3d2, SOFT_FLOAT_TABLE);
@@ -177,28 +215,42 @@ fn install_bootrom(rom: &mut [u8]) {
     put16(rom, 0x3d6, SOFT_DOUBLE_TABLE);
     for index in 0..32u16 {
         let at = usize::from(index) * 4;
-        put16(rom, 0x3e0 + at, FLASH_NOP);
+        put16(rom, 0x3e0 + at, RET);
         put16(rom, 0x3e0 + at + 2, 0);
-        put16(rom, 0x4e0 + at, FLASH_NOP);
+        put16(rom, 0x4e0 + at, RET);
         put16(rom, 0x4e0 + at + 2, 0);
     }
     rom[0x3c0..0x3c2].copy_from_slice(&[0x70, 0x47]);
 
-    // rom_table_lookup(table, code): walk the pairs, return the address or 0.
+    put16(rom, usize::from(FLASH_DEVINFO), FLASH_DEVINFO16);
+    put16(rom, usize::from(FLASH_DEVINFO) + 2, 0);
+    put16(rom, usize::from(FLASH_DEVINFO16), W25Q32JV);
+
+    // void *rom_table_lookup(uint32_t code, uint32_t flavour): walk the
+    // six-byte entries and return the first slot of the matching one.
+    //
+    // The real ROM chooses the slot whose flavour bit the caller names. Every
+    // entry here carries both Arm flavours with the same address, so the
+    // first slot is the answer to either, and the model ignores `r1`.
     #[rustfmt::skip]
-    rom[0x200..0x218].copy_from_slice(&[
-        0x02, 0x88, // ldrh r2, [r0]
+    rom[0x200..0x224].copy_from_slice(&[
+        0x10, 0xb4, // push {r4}
+        0x07, 0x4c, // ldr  r4, [pc, #28] ; table at 0x220
+        0x22, 0x88, // loop: ldrh r2, [r4]
         0x00, 0x2a, // cmp  r2, #0
         0x06, 0xd0, // beq  not_found
-        0x8a, 0x42, // cmp  r2, r1
-        0x02, 0xd0, // beq  found
-        0x04, 0x30, // adds r0, #4
+        0x82, 0x42, // cmp  r2, r0
+        0x01, 0xd0, // beq  found
+        0x06, 0x34, // adds r4, #6
         0xf8, 0xe7, // b    loop
-        0x00, 0x00,
-        0x40, 0x88, // found: ldrh r0, [r0, #2]
+        0xa0, 0x88, // found: ldrh r0, [r4, #4]
+        0x10, 0xbc, // pop  {r4}
         0x70, 0x47, // bx   lr
         0x00, 0x20, // not_found: movs r0, #0
+        0x10, 0xbc, // pop  {r4}
         0x70, 0x47, // bx   lr
+        0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, // the function table at 0x100
     ]);
 
     // void memcpy(dst, src, n)
@@ -324,9 +376,44 @@ fn install_bootrom(rom: &mut [u8]) {
         0x00, 0x00,
     ]);
     rom[0x634..0x638].copy_from_slice(&FLASH_CTRL.to_le_bytes());
+
+    // int get_sys_info(out, out_words, flags). Only `SYS_INFO_CHIP_INFO` is
+    // answered: the flag word, then the package and the 64-bit device id.
+    // The machine has one deterministic chip, so those are constants.
+    #[rustfmt::skip]
+    rom[0x680..0x6b0].copy_from_slice(&[
+        0x04, 0x29, // cmp  r1, #4
+        0x09, 0xdb, // blt  bad_size
+        0x06, 0x4b, // ldr  r3, [pc, #24] ; 0x6a0
+        0x03, 0x60, // str  r3, [r0]
+        0x06, 0x4b, // ldr  r3, [pc, #24] ; 0x6a4
+        0x43, 0x60, // str  r3, [r0, #4]
+        0x06, 0x4b, // ldr  r3, [pc, #24] ; 0x6a8
+        0x83, 0x60, // str  r3, [r0, #8]
+        0x06, 0x4b, // ldr  r3, [pc, #24] ; 0x6ac
+        0xc3, 0x60, // str  r3, [r0, #12]
+        0x04, 0x20, // movs r0, #4
+        0x70, 0x47, // bx   lr
+        0x00, 0x20, // bad_size: movs r0, #0
+        0x05, 0x38, // subs r0, #5  ; BOOTROM_ERROR_INVALID_ARG
+        0x70, 0x47, // bx   lr
+        0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, // SYS_INFO_CHIP_INFO
+        0x04, 0x00, 0x00, 0x00, // package id: RP2350A
+        0x00, 0x00, 0x00, 0x00, // device id, low word
+        0x00, 0x00, 0x00, 0x00, // device id, high word
+    ]);
 }
 
 impl Memory {
+    /// Normal memory — ROM, flash and SRAM — tolerates unaligned loads and
+    /// stores on ARMv8-M. A peripheral register window does not.
+    fn is_normal_memory(addr: u32) -> bool {
+        (FLASH_BASE..0x2000_0000).contains(&addr)
+            || (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u32).contains(&addr)
+            || (ROM_BASE..ROM_BASE + ROM_SIZE as u32).contains(&addr)
+    }
+
     pub fn new() -> Self {
         let mut rom = vec![0; ROM_SIZE];
         install_bootrom(&mut rom);
@@ -352,10 +439,10 @@ impl Memory {
     fn flash_offset(addr: u32) -> usize {
         if (FLASH_BASE..FLASH_UNCACHED_BASE).contains(&addr) {
             (addr - FLASH_BASE) as usize
-        } else if (FLASH_UNCACHED_BASE..0x1800_0000).contains(&addr) {
+        } else if (FLASH_UNCACHED_BASE..XIP_MAINTENANCE_BASE).contains(&addr) {
             (addr - FLASH_UNCACHED_BASE) as usize
-        } else if (0x1c00_0000..0x2000_0000).contains(&addr) {
-            (addr - 0x1c00_0000) as usize
+        } else if (XIP_UNTRANSLATED_BASE..0x2000_0000).contains(&addr) {
+            (addr - XIP_UNTRANSLATED_BASE) as usize
         } else {
             addr as usize
         }
@@ -499,11 +586,15 @@ impl Memory {
             .map(|(_, block)| *block)
     }
 
+    /// The system control space holds the NVIC, SysTick and SCB, and appears
+    /// at `0xe000_e000` (secure) and `0xe002_e000` (non-secure) within the
+    /// private peripheral bus. The rest of the PPB window belongs to the
+    /// external debug block, which the bus answers with zeroes.
     fn ppb_for(&mut self, addr: u32) -> Option<(&mut litz_rp::peripherals::Ppb, u32)> {
-        let offset = if (PPB_BASE..PPB_BASE + 0x1_0000).contains(&addr) {
-            addr - PPB_BASE
-        } else if (PPB_NONSEC_BASE..PPB_NONSEC_BASE + 0x1_0000).contains(&addr) {
-            addr - PPB_NONSEC_BASE
+        let offset = if (SCS_BASE..SCS_BASE + 0x1000).contains(&addr) {
+            addr - SCS_BASE
+        } else if (SCS_NONSEC_BASE..SCS_NONSEC_BASE + 0x1000).contains(&addr) {
+            addr - SCS_NONSEC_BASE
         } else {
             return None;
         };
@@ -594,6 +685,12 @@ impl Memory {
     }
 
     fn write_word(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        // A write to the maintenance window invalidates a cache line; the
+        // model has no cache, so the write is absorbed. Firmware walks the
+        // 2048 lines of the 16 KiB cache this way after erasing flash.
+        if (XIP_MAINTENANCE_BASE..XIP_UNTRANSLATED_BASE).contains(&addr) {
+            return Ok(());
+        }
         if (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u32).contains(&addr) {
             let offset = (addr - SRAM_BASE) as usize & !3;
             self.sram[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -717,7 +814,14 @@ impl Bus for Memory {
 
     fn read16(&mut self, addr: u32) -> Result<u32, Fault> {
         if addr & 1 != 0 {
-            return Err(Fault::Bus { addr, write: false });
+            // Normal memory tolerates unaligned halfword loads on ARMv8-M;
+            // peripheral registers do not.
+            if !Self::is_normal_memory(addr) {
+                return Err(Fault::Bus { addr, write: false });
+            }
+            let low = self.read8(addr)?;
+            let high = self.read8(addr.wrapping_add(1))?;
+            return Ok(low | (high << 8));
         }
         if (FLASH_BASE..0x2000_0000).contains(&addr) && addr >= FLASH_BASE {
             let low = u32::from(self.flash_byte(addr));
@@ -730,7 +834,14 @@ impl Bus for Memory {
 
     fn read32(&mut self, addr: u32) -> Result<u32, Fault> {
         if addr & 3 != 0 {
-            return Err(Fault::Bus { addr, write: false });
+            if !Self::is_normal_memory(addr) {
+                return Err(Fault::Bus { addr, write: false });
+            }
+            let mut value = 0u32;
+            for index in 0..4 {
+                value |= self.read8(addr.wrapping_add(index))? << (index * 8);
+            }
+            return Ok(value);
         }
         self.read_word(addr)
     }
@@ -748,7 +859,12 @@ impl Bus for Memory {
 
     fn write16(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
         if addr & 1 != 0 {
-            return Err(Fault::Bus { addr, write: true });
+            if !Self::is_normal_memory(addr) {
+                return Err(Fault::Bus { addr, write: true });
+            }
+            self.write8(addr, value & 0xff)?;
+            self.write8(addr.wrapping_add(1), value >> 8)?;
+            return Ok(());
         }
         let shift = (addr & 2) * 8;
         let word = self.read_word(addr & !3)?;
@@ -758,7 +874,13 @@ impl Bus for Memory {
 
     fn write32(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
         if addr & 3 != 0 {
-            return Err(Fault::Bus { addr, write: true });
+            if !Self::is_normal_memory(addr) {
+                return Err(Fault::Bus { addr, write: true });
+            }
+            for index in 0..4 {
+                self.write8(addr.wrapping_add(index), (value >> (index * 8)) & 0xff)?;
+            }
+            return Ok(());
         }
         self.write_word(addr, value)
     }
@@ -840,6 +962,19 @@ mod tests {
     }
 
     #[test]
+    fn the_maintenance_window_absorbs_cache_flushes() {
+        let mut mem = Memory::new();
+        mem.load_flash(0x100, &[0x12, 0x34, 0x56, 0x78]).unwrap();
+        // The flush walks one address per 8-byte line, over a 16 KiB span at
+        // the top of the window, and must not land on the flash array.
+        for line in 0..2048u32 {
+            mem.write8(XIP_MAINTENANCE_BASE + 0x3ffc000 + line * 8, 0)
+                .unwrap();
+        }
+        assert_eq!(mem.read32(FLASH_BASE + 0x100).unwrap(), 0x7856_3412);
+    }
+
+    #[test]
     fn the_flash_helpers_erase_and_program() {
         let mut mem = Memory::new();
         mem.load_flash(0x1000, &[0x12; 0x1200]).unwrap();
@@ -875,5 +1010,59 @@ mod tests {
             mem.write32(addr + 0x18, 1 << 3).unwrap();
             assert_eq!(mem.periph.sio.out & (1 << 3), 1 << 3);
         }
+    }
+
+    #[test]
+    fn the_scs_is_reachable_through_both_security_aliases() {
+        let mut mem = Memory::new();
+        mem.write32(SCS_BASE + 0xd08, 0x2000_0000).unwrap();
+        assert_eq!(mem.read32(SCS_NONSEC_BASE + 0xd08).unwrap(), 0x2000_0000);
+        mem.write32(SCS_NONSEC_BASE + 0xd08, 0x1000_0000).unwrap();
+        assert_eq!(mem.read32(SCS_BASE + 0xd08).unwrap(), 0x1000_0000);
+        // The external debug block answers with zeroes instead of faulting, so
+        // a firmware probe of it does not stop the boot.
+        assert_eq!(mem.read32(0xe008_0000).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_qspi_pads_report_chip_select_idle_high() {
+        // Firmware waits for `GPIO_QSPI_SS_STATUS[9]` (the output level on the
+        // chip-select pad) before it reprograms the QMI timing.
+        let mut mem = Memory::new();
+        assert_eq!(mem.read32(IO_QSPI + 0x18).unwrap(), 1 << 9);
+        assert_eq!(mem.read32(IO_QSPI).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_rom_answers_the_get_sys_info_lookup() {
+        let mut mem = Memory::new();
+        let table = mem.read16(ROM_BASE + 0x14).unwrap() as usize;
+        let mut at = table;
+        let entry = loop {
+            let code = mem.read16(ROM_BASE + at as u32).unwrap();
+            assert_ne!(code, 0, "the table has no get_sys_info entry");
+            if code == 0x5347 {
+                break mem.read16(ROM_BASE + at as u32 + 4).unwrap() as usize;
+            }
+            at += 6;
+        };
+
+        // Call it the way firmware does: a four-word buffer and the
+        // `SYS_INFO_CHIP_INFO` flag.
+        let mut core = crate::cpu::Core::new();
+        core.r[0] = SRAM_BASE;
+        core.r[1] = 4;
+        core.r[2] = 1;
+        core.r[14] = 0x2000_0500;
+        core.r[15] = entry as u32 & !1;
+        for _ in 0..32 {
+            if core.r[15] == 0x2000_0500 {
+                break;
+            }
+            core.step(&mut mem).unwrap();
+        }
+        assert_eq!(core.r[0], 4);
+        assert_eq!(mem.read_word(SRAM_BASE).unwrap(), 1);
+        assert_eq!(mem.read_word(SRAM_BASE + 4).unwrap(), 4);
     }
 }

@@ -86,3 +86,91 @@ expect_state = "led1:on"
         outcome.output
     );
 }
+
+/// A Pico-shaped diagram and script: the REPL banner has to reach the console
+/// over USB, a pasted script has to run, and the LED on GP15 has to light.
+fn run_pico_project(name: &str, board: &str, flash_size: &str, firmware: &Path) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/litz-cli-tests")
+        .join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("diagram.json"),
+        format!(
+            r#"{{
+  "version": 1,
+  "parts": [
+    {{"id": "pico", "type": "{board}", "attrs": {{}}}},
+    {{"id": "r1", "type": "litz-resistor", "attrs": {{"value": "330"}}}},
+    {{"id": "led1", "type": "litz-led", "attrs": {{"color": "green"}}}}
+  ],
+  "connections": [
+    ["pico:GP15", "r1:1", "green", []],
+    ["r1:2", "led1:A", "green", []],
+    ["led1:C", "pico:GND.1", "black", []]
+  ]
+}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.py"),
+        "import machine\nprint(\"litz: micropython\")\nmachine.Pin(15, machine.Pin.OUT).value(1)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("litz.toml"),
+        format!(
+            r#"
+[project]
+diagram = "diagram.json"
+
+[sim]
+firmware = "{}"
+runtime = "micropython"
+flash_size = "{flash_size}"
+script = "main.py"
+
+[[test]]
+name = "pasted script runs"
+timeout = "20s"
+expect = "litz: micropython"
+expect_state = "led1:on"
+"#,
+            firmware.display()
+        ),
+    )
+    .unwrap();
+
+    let outcome = execute(&dir, Mode::Test, false, true).unwrap();
+    assert_eq!(outcome.exit_code, 0, "{}", outcome.output);
+    assert!(
+        outcome.output.contains("litz: micropython"),
+        "{}",
+        outcome.output
+    );
+}
+
+#[test]
+#[ignore = "needs LITZ_MICROPYTHON=build/micropython (tools/fetch-micropython.sh)"]
+fn micropython_runs_on_the_pico() {
+    let assets = asset_dir("LITZ_MICROPYTHON");
+    run_pico_project(
+        "micropython-pico",
+        "board-raspberry-pi-pico",
+        "2MB",
+        &assets.join("RPI_PICO-20260824-v1.29.0.bin"),
+    );
+}
+
+#[test]
+#[ignore = "needs LITZ_MICROPYTHON=build/micropython (tools/fetch-micropython.sh)"]
+fn micropython_runs_on_the_pico_2() {
+    let assets = asset_dir("LITZ_MICROPYTHON");
+    run_pico_project(
+        "micropython-pico-2",
+        "board-raspberry-pi-pico-2",
+        "4MB",
+        &assets.join("RPI_PICO2-20260824-v1.29.0.bin"),
+    );
+}

@@ -4,6 +4,23 @@ All notable changes to Litz. The format follows [Keep a Changelog](https://keepa
 
 Every crate in the workspace and the npm package carry the same version. Releases before `0.2.0` were published to crates.io as `0.1.x` without tags or notes.
 
+## [0.12.0] - 2026-11-29
+
+### Added
+
+- `litz-asm`, an assembler for the parts that have no C compiler in the simulator, starting with the STC89C52RC. One source file is one program: labels, `EQU` and `=`, `.org`, `.db`, `.dw`, `.ds`, `.end`, the part's own SFR and bit names (`P1`, `TR0`, `P1.0`, `P3.2`) and expressions over `$` with `+ - * / % & | ^ << >>`, assembled into the flat image a board runs — code from address zero, `.org` gaps left as erased flash (`0xFF`), and a diagnostic with the line number for anything the source gets wrong. Every form of the instruction set is covered and checked by a round-trip against the chip's own disassembler: all 256 opcodes are disassembled, reassembled and compared byte for byte.
+- `litz.assemble(chip, source)` in the npm package, over a new `litz_assemble` wasm export: one call returns `{ bytes, symbols, diagnostics }`, with the image in hex so a host cannot mismatch it with the names from a different run.
+
+### Fixed
+
+- The 8051's disassembler prints the immediate of `CJNE @R0`/`@R1`/`Rn, #data` from the right byte; it was reading the branch offset.
+- The Cortex-M33 keeps the flags a comparison sets inside an `IT` block: `CMP`, `CMN` and `TST` have no flag-preserving form, so the block's suppression now leaves them alone. `CMN`'s opcode was not in the exemption list at all.
+- A 32-bit data-processing instruction with a shifted register only writes the shifter's carry into `C` when it sets flags, and `ADC`/`SBC` read the flag from before their own operand was shifted. MicroPython's `mp_setup_code_state_helper` branches on a `CMP` right after a flag-preserving `ADD.W rD, rN, rM, lsl #n`, so the borrowed carry turned every function call into a `TypeError`.
+- The RP2350's GPIO coprocessor on CP0 executes: `mcr`/`mcrr`/`mrc`/`mrrc` with the 64-pin put, toggle, set and clear, the single-bit and indexed forms, and the `GPIO32`-`GPIO47` bank. The SDK lowers `gpio_put` to these transfers, so the core stopped at the first `machine.Pin(...).value()` with an undefined instruction.
+- A stock RP2350 image boots on its own vector table. The backend now recognises an image built the way the SDK builds one — the stack and entry at the base of flash plus an `IMAGE_DEF` block — and enters it directly instead of copying the RP2040's 256-byte second stage. The bootrom's function table follows the RP2350's shape (a code, a flavour mask and one slot per flavour, with `rom_table_lookup` at `0x16`), and its data table reports a W25Q32JV: MicroPython looks up `ROM_DATA_FLASH_DEVINFO16_PTR` before it touches the QSPI and dereferenced the zero the table used to answer. `BOOTRAM`'s write-once words and eight boot locks behave as the hardware's read-to-acquire, and the core executes one more round of Thumb-2 the ROM uses: modified-immediate data processing with `Rn = 15` as `MOV`, post-indexed `LDR`/`STR`, and `TT` as the table-lookup hint it is rather than a `STREX`.
+- The XIP cache-maintenance window absorbs writes. Firmware flushes the 16 KiB cache one address per line after it programs flash, and the model faulted on the first line instead of swallowing the flush.
+- `tools/fetch-micropython.sh` also fetches the RPI_PICO2 UF2 and stops a flat image at the first gap, so the filler block some builds append at the top of the flash does not stretch the image to the whole part.
+
 ## [0.11.0] - 2026-11-29
 
 ### Added

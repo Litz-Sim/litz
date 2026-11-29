@@ -240,12 +240,23 @@ impl Core {
         // consumes the slot and the cycle, but the instruction has no effect.
         let it = self.it;
         let executes = it == 0 || self.condition(u16::from(it >> 4));
+        let flags = self.xpsr & (psr::N | psr::Z | psr::C | psr::V);
         let cycles = if !executes {
             1
         } else if wide {
             self.execute32(pc, hw, hw2, bus)?
         } else {
-            self.execute16(pc, hw, bus)?
+            let cycles = self.execute16(pc, hw, bus)?;
+            // The 16-bit forms whose `S` bit is fixed update the flags only
+            // outside an `IT` block; inside one they leave them alone. That is
+            // what lets newlib's word-at-a-time `strlen` do
+            // `ands.w`/`itt eq`/`ldreq`/`addeq` and still branch on the `Z`
+            // from the `ANDS`. `CMP`, `CMN` and `TST` exist only for their
+            // flags, so they keep setting them.
+            if it != 0 && it_suppresses_flags(hw) {
+                self.xpsr = (self.xpsr & !(psr::N | psr::Z | psr::C | psr::V)) | flags;
+            }
+            cycles
         };
 
         if it != 0 {
@@ -831,6 +842,170 @@ impl Core {
             };
         }
 
+        // Register-controlled shifts: `LSL.W`, `LSR.W`, `ASR.W` and `ROR.W`, with
+        // the flag-setting forms selected by bit 4 of the first halfword.
+        // The amount is the low byte of the third register; zero means "no
+        // shift" (unlike the immediate encodings, where LSR #0 means #32).
+        if hw1 & 0xff00 == 0xfa00 && hw2 & 0xf0f0 == 0xf000 {
+            let rn = usize::from(hw1 & 0xf);
+            let op = (hw1 >> 4) & 7;
+            let rd = usize::from((hw2 >> 8) & 0xf);
+            let rm = usize::from(hw2 & 0xf);
+            let amount = self.r[rm] & 0xff;
+            let value = self.r[rn];
+            let (result, carry) = match op {
+                0 | 1 => {
+                    let carry = if amount == 0 {
+                        self.flag(psr::C)
+                    } else {
+                        amount <= 32 && (value >> (32 - amount)) & 1 != 0
+                    };
+                    (value.checked_shl(amount).unwrap_or(0), carry)
+                }
+                2 | 3 => {
+                    let carry = if amount == 0 {
+                        self.flag(psr::C)
+                    } else {
+                        amount <= 32 && (value >> (amount - 1)) & 1 != 0
+                    };
+                    let result = if amount == 0 {
+                        value
+                    } else {
+                        value.checked_shr(amount).unwrap_or(0)
+                    };
+                    (result, carry)
+                }
+                4 | 5 => {
+                    let shift = amount.min(31);
+                    let carry = if amount == 0 {
+                        self.flag(psr::C)
+                    } else {
+                        (value >> (shift - 1)) & 1 != 0
+                    };
+                    (((value as i32) >> shift) as u32, carry)
+                }
+                6 => {
+                    let shift = amount % 32;
+                    let carry = if shift == 0 {
+                        self.flag(psr::C)
+                    } else {
+                        (value >> (shift - 1)) & 1 != 0
+                    };
+                    (value.rotate_right(shift), carry)
+                }
+                _ => return Err(undefined),
+            };
+            self.write_reg(rd, result);
+            if op & 1 == 1 {
+                self.set_nz(result);
+                self.set_c(carry);
+            }
+            return Ok(3);
+        }
+
+        // `SXTB`/`SXTH`/`UXTB`/`UXTH` with an optional rotate.
+        if hw1 & 0xff0f == 0xfa0f && hw2 & 0xf0c0 == 0xf080 {
+            let op = (hw1 >> 4) & 0xf;
+            let rd = usize::from((hw2 >> 8) & 0xf);
+            let rm = usize::from(hw2 & 0xf);
+            let value = self.r[rm].rotate_right(u32::from((hw2 >> 4) & 3) * 8);
+            let result = match op {
+                0 => sx16(u32::from(value as u16)),
+                1 => u32::from(value as u16),
+                4 => sx8(u32::from(value as u8)),
+                5 => u32::from(value as u8),
+                _ => return Err(undefined),
+            };
+            self.write_reg(rd, result);
+            return Ok(3);
+        }
+
+        // `CLZ` and `RBIT`: one source in the first halfword, one destination
+        // and a copy of the source in the second.
+        if hw2 & 0xf0f0 == 0xf080 && hw1 & 0xfff0 == 0xfab0 {
+            let rm = usize::from(hw1 & 0xf);
+            let rd = usize::from((hw2 >> 8) & 0xf);
+            self.write_reg(rd, self.r[rm].leading_zeros());
+            return Ok(3);
+        }
+        if hw2 & 0xf0f0 == 0xf0a0 && hw1 & 0xfff0 == 0xfa90 {
+            let rm = usize::from(hw1 & 0xf);
+            let rd = usize::from((hw2 >> 8) & 0xf);
+            self.write_reg(rd, self.r[rm].reverse_bits());
+            return Ok(3);
+        }
+
+        // The multiply and divide group. `hw1` bits 7:4 pick the operation.
+        // The single-result forms keep their destination in `hw2` bits 11:8
+        // and the pair forms split `hw2` bits 15:8 into `RdLo` and `RdHi`;
+        // `Ra` (`1111` when there is none) lives in bits 7:4.
+        if hw1 & 0xff00 == 0xfb00 {
+            let rn = self.r[usize::from(hw1 & 0xf)];
+            let rm = self.r[usize::from(hw2 & 0xf)];
+            let ra = usize::from((hw2 >> 4) & 0xf);
+            let low = usize::from((hw2 >> 12) & 0xf);
+            let high = usize::from((hw2 >> 8) & 0xf);
+            match (hw1 >> 4) & 0xf {
+                0x0 if low == 0xf => self.write_reg(high, rn.wrapping_mul(rm)),
+                0x0 if hw2 & 0x10 == 0 => {
+                    let sum = rn.wrapping_mul(rm).wrapping_add(self.r[low]);
+                    self.write_reg(high, sum);
+                }
+                0x0 => {
+                    let difference = self.r[low].wrapping_sub(rn.wrapping_mul(rm));
+                    self.write_reg(high, difference);
+                }
+                0x8 => {
+                    let product = i64::from(rn as i32) * i64::from(rm as i32);
+                    self.write_reg(low, product as u32);
+                    self.write_reg(high, (product >> 32) as u32);
+                }
+                0x9 => {
+                    let divisor = rm as i32;
+                    let quotient = if divisor == 0 {
+                        0
+                    } else {
+                        (rn as i32).wrapping_div(divisor)
+                    };
+                    self.write_reg(high, quotient as u32);
+                }
+                0xa => {
+                    let product = u64::from(rn) * u64::from(rm);
+                    self.write_reg(low, product as u32);
+                    self.write_reg(high, (product >> 32) as u32);
+                }
+                0xb => {
+                    // The architecture writes zero for a division by zero.
+                    self.write_reg(high, rn.checked_div(rm).unwrap_or(0));
+                }
+                0xc => {
+                    let product = i64::from(self.r[low] as i32)
+                        + (i64::from(self.r[high] as i32) << 32)
+                        + i64::from(rn as i32) * i64::from(rm as i32);
+                    self.write_reg(low, product as u32);
+                    self.write_reg(high, (product >> 32) as u32);
+                }
+                0xe if ra == 6 => {
+                    // `UMAAL` adds both halves into the two result
+                    // registers without a carry between them.
+                    let product = u64::from(rn) * u64::from(rm);
+                    let sum_lo = u64::from(self.r[low]) + u64::from(product as u32);
+                    let sum_hi = u64::from(self.r[high]) + (product >> 32);
+                    self.write_reg(low, sum_lo as u32);
+                    self.write_reg(high, sum_hi as u32);
+                }
+                0xe => {
+                    let product = u64::from(self.r[low])
+                        + (u64::from(self.r[high]) << 32)
+                        + u64::from(rn) * u64::from(rm);
+                    self.write_reg(low, product as u32);
+                    self.write_reg(high, (product >> 32) as u32);
+                }
+                _ => return Err(undefined),
+            }
+            return Ok(3);
+        }
+
         // The branch family shares the `F0xx`/`F4xx` space with the
         // modified-immediate data processing, so it is matched first.
         if hw1 & 0xf800 == 0xf000 {
@@ -859,6 +1034,7 @@ impl Core {
             }
             if hw2 & 0xd000 == 0x8000 {
                 // B<cond>.W T3: a 21-bit offset with the condition in hw1.
+                // Unlike the T4 form, J1 and J2 are used as they stand.
                 let cond = (hw1 >> 6) & 0xf;
                 let s = u32::from((hw1 >> 10) & 1);
                 let imm6 = u32::from(hw1 & 0x3f);
@@ -866,8 +1042,8 @@ impl Core {
                 let j2 = u32::from((hw2 >> 11) & 1);
                 let imm11 = u32::from(hw2 & 0x7ff);
                 if self.condition(cond) {
-                    let offset = branch_offset(s, j1, j2, imm6, imm11, 0) & 0x001f_ffff;
-                    let offset = sign_extend(offset, 21);
+                    let imm = (s << 20) | (j2 << 19) | (j1 << 18) | (imm6 << 12) | (imm11 << 1);
+                    let offset = sign_extend(imm, 21);
                     self.r[15] = pc.wrapping_add(4).wrapping_add(offset);
                     return Ok(3);
                 }
@@ -934,8 +1110,9 @@ impl Core {
                 | (u32::from((hw2 >> 12) & 7) << 8)
                 | u32::from(hw2 & 0xff);
             let imm = expand_imm(imm12);
-            let a = self.r[rn];
-            return self.data_processing(op, s, a, imm, rd, bus, pc);
+            // Rn = 1111 spells `MOV.w`, not an ORR that reads the PC.
+            let a = if rn == 15 { 0 } else { self.r[rn] };
+            return self.data_processing(op, s, a, imm, rd, None, bus, pc);
         }
 
         // Shifted-register data processing.
@@ -953,11 +1130,8 @@ impl Core {
             };
             let rm = usize::from(hw2 & 0xf);
             let (shifted, carry) = shift_imm(self.r[rm], amount, kind);
-            if let Some(carry) = carry {
-                self.set_c(carry);
-            }
             let a = if rn == 15 { 0 } else { self.r[rn] };
-            return self.data_processing(op, s, a, shifted, rd, bus, pc);
+            return self.data_processing(op, s, a, shifted, rd, carry, bus, pc);
         }
 
         // The bitfield group: UBFX/SBFX/BFI/BFC.
@@ -982,6 +1156,69 @@ impl Core {
                 _ => return Err(undefined),
             };
             self.write_reg(rd, field);
+            return Ok(3);
+        }
+
+        // The same transfers with an eight-bit offset, in the pre-indexed and
+        // post-indexed forms that also write the address back to `Rn`, in the
+        // literal forms whose base is the program counter, and in the
+        // register-offset forms. The three share their opcodes: `Rn == 15` is
+        // the literal form, and the register-offset form is the one that
+        // leaves bits 11:6 zero instead of carrying `U:P:W` and an offset.
+        let indexed = match hw1 & 0xfff0 {
+            0xf850 => Some((false, 4, false)),
+            0xf840 => Some((true, 4, false)),
+            0xf830 => Some((false, 2, false)),
+            0xf820 => Some((true, 2, false)),
+            0xf810 => Some((false, 1, false)),
+            0xf800 => Some((true, 1, false)),
+            0xf910 => Some((false, 1, true)),
+            0xf930 => Some((false, 2, true)),
+            _ => None,
+        };
+        if let Some((write, width, signed)) = indexed {
+            let rn = usize::from(hw1 & 0xf);
+            let rt = usize::from((hw2 >> 12) & 0xf);
+            let (addr, writeback) = if rn == 15 {
+                // There is no register to write back to, so `U` moves into
+                // the opcode's low byte and the offset is twelve bits wide.
+                let offset = u32::from(hw2 & 0xfff);
+                let base = pc.wrapping_add(4) & !3;
+                let addr = if hw1 & 0x80 != 0 {
+                    base.wrapping_add(offset)
+                } else {
+                    base.wrapping_sub(offset)
+                };
+                (addr, None)
+            } else if hw2 & 0x0fc0 == 0 {
+                let rm = usize::from(hw2 & 0xf);
+                let shift = u32::from((hw2 >> 4) & 3);
+                (self.r[rn].wrapping_add(self.r[rm] << shift), None)
+            } else {
+                let offset = u32::from(hw2 & 0xff);
+                let offset = if hw2 & 0x200 != 0 {
+                    offset
+                } else {
+                    offset.wrapping_neg()
+                };
+                let base = self.r[rn];
+                let addr = if hw2 & 0x400 != 0 {
+                    base.wrapping_add(offset)
+                } else {
+                    base
+                };
+                let writeback = (hw2 & 0x100 != 0).then(|| base.wrapping_add(offset));
+                (addr, writeback)
+            };
+            if write {
+                store(bus, addr, self.r[rt], width)?;
+            } else {
+                let value = load(bus, addr, width)?;
+                self.write_reg(rt, if signed { sign(value, width) } else { value });
+            }
+            if let Some(value) = writeback {
+                self.write_reg(rn, value);
+            }
             return Ok(3);
         }
 
@@ -1015,9 +1252,90 @@ impl Core {
             return Ok(3);
         }
 
+        // `TBB`/`TBH`: a table branch, the encoding compilers pick for a
+        // dense `switch`. The table sits in the literal pool just past the
+        // instruction and holds byte or halfword offsets from the aligned
+        // PC. `Rn` is fixed at 15, which is what tells it apart from the
+        // `LDRD` forms that share the opcode space.
+        if hw1 == 0xe8df && hw2 & 0xffe0 == 0xf000 {
+            let halfword = hw2 & 0x10 != 0;
+            let rm = usize::from(hw2 & 0xf);
+            // Both the table and the targets are measured from the
+            // instruction's own PC (`address + 4`), which is where every
+            // compiler places the table.
+            let base = pc.wrapping_add(4);
+            let entry = base.wrapping_add(if halfword {
+                self.r[rm] << 1
+            } else {
+                self.r[rm]
+            });
+            let offset = load(bus, entry, if halfword { 2 } else { 1 })?;
+            self.r[15] = base.wrapping_add(offset << 1);
+            return Ok(3);
+        }
+
+        // The acquire/release family: `LDA`/`STL` in byte, halfword and word
+        // widths, plus the byte and halfword `LDREX`/`STREX` forms. One core
+        // runs at a time and nothing else touches memory, so ordering costs
+        // nothing and the exclusive monitor always succeeds.
+        if hw1 & 0xfff0 == 0xe8d0 || hw1 & 0xfff0 == 0xe8c0 {
+            let is_store = hw1 & 0xf0 == 0xc0;
+            let rn = usize::from(hw1 & 0xf);
+            let rt = usize::from((hw2 >> 12) & 0xf);
+            let width = match hw2 & 0xff0 {
+                0xf80 => 1,
+                0xf90 => 2,
+                0xfa0 => 4,
+                _ => 0,
+            };
+            if width != 0 {
+                if is_store {
+                    store(bus, self.r[rn], self.r[rt], width)?;
+                } else {
+                    let value = load(bus, self.r[rn], width)?;
+                    self.write_reg(rt, value);
+                }
+                return Ok(3);
+            }
+            // `LDAEX`/`STLEX`: the acquire-flavoured exclusive accesses. The
+            // load returns the value, the store returns its success flag in
+            // the low-nibble register.
+            let width = match hw2 & 0xff0 {
+                0xfc0 => 1,
+                0xfd0 => 2,
+                0xfe0 => 4,
+                _ => 0,
+            };
+            if width != 0 {
+                if is_store {
+                    let rd = usize::from(hw2 & 0xf);
+                    store(bus, self.r[rn], self.r[rt], width)?;
+                    self.write_reg(rd, 0);
+                } else {
+                    let value = load(bus, self.r[rn], width)?;
+                    self.write_reg(rt, value);
+                }
+                return Ok(3);
+            }
+            // `LDREXB`/`LDREXH` put 1111 in bits 11:8; the stores use it and
+            // carry their success register in the low nibble.
+            if hw2 & 0xf00 == 0xf00 && matches!(hw2 & 0xf0, 0x40 | 0x50) {
+                let width = if hw2 & 0xf0 == 0x40 { 1 } else { 2 };
+                if is_store {
+                    let rd = usize::from(hw2 & 0xf);
+                    store(bus, self.r[rn], self.r[rt], width)?;
+                    self.write_reg(rd, 0);
+                } else {
+                    let value = load(bus, self.r[rn], width)?;
+                    self.write_reg(rt, value);
+                }
+                return Ok(3);
+            }
+        }
+
         // `LDREX`/`STREX` and their byte/halfword forms. The model has one
         // core executing at a time, so the monitor always succeeds.
-        if hw1 & 0xfff0 == 0xe850 {
+        if hw1 & 0xfff0 == 0xe850 && (hw2 >> 8) & 0xf == 0xf {
             let rn = usize::from(hw1 & 0xf);
             let rt = usize::from((hw2 >> 12) & 0xf);
             let addr = self.r[rn].wrapping_add(u32::from(hw2 & 0xff) * 4);
@@ -1026,12 +1344,50 @@ impl Core {
             return Ok(3);
         }
         if hw1 & 0xfff0 == 0xe840 {
+            // `STREX` reserves bits 7:4 for 1111; without that signature the
+            // same space holds `TT`/`TTA`, which touch no memory here.
+            if hw2 & 0xf0 != 0xf0 {
+                return Ok(3);
+            }
             let rn = usize::from(hw1 & 0xf);
             let rt = usize::from((hw2 >> 12) & 0xf);
             let rd = usize::from((hw2 >> 8) & 0xf);
             let addr = self.r[rn].wrapping_add(u32::from(hw2 & 0xff) * 4);
             store(bus, addr, self.r[rt], 4)?;
             self.write_reg(rd, 0);
+            return Ok(3);
+        }
+
+        // `LDRD`/`STRD`: a pair of core registers moved as one 64-bit access.
+        // The exclusive forms above share these opcodes, so the second
+        // register field being 15 keeps them apart.
+        if hw1 & 0xfe40 == 0xe840 && hw2 & 0x0f00 != 0x0f00 && hw1 & 0xf != 0xf {
+            let rn = usize::from(hw1 & 0xf);
+            let rt = usize::from((hw2 >> 12) & 0xf);
+            let rt2 = usize::from((hw2 >> 8) & 0xf);
+            let offset = u32::from(hw2 & 0xff) * 4;
+            let offset = if hw1 & 0x80 != 0 {
+                offset
+            } else {
+                offset.wrapping_neg()
+            };
+            let indexed = self.r[rn].wrapping_add(offset);
+            let pre = hw1 & 0x100 != 0;
+            let addr = if pre { indexed } else { self.r[rn] };
+            if hw1 & 0x10 != 0 {
+                let low = load(bus, addr, 4)?;
+                let high = load(bus, addr.wrapping_add(4), 4)?;
+                self.write_reg(rt, low);
+                self.write_reg(rt2, high);
+            } else {
+                let low = self.r[rt];
+                let high = self.r[rt2];
+                store(bus, addr, low, 4)?;
+                store(bus, addr.wrapping_add(4), high, 4)?;
+            }
+            if hw1 & 0x20 != 0 || !pre {
+                self.write_reg(rn, indexed);
+            }
             return Ok(3);
         }
 
@@ -1050,21 +1406,44 @@ impl Core {
             self.write_reg(13, new_sp);
             return Ok(3 + count);
         }
-        if hw1 == 0xe8bd {
+        // `LDM`/`STM` with increment-after addressing; `POP.W` is the `sp!`
+        // form of `LDM`. A load list that names the PC is how most function
+        // epilogues return, so the popped value has to reach the fetch.
+        if hw1 & 0xff00 == 0xe800 && hw1 & 0x00c0 == 0x0080 {
+            let rn = usize::from(hw1 & 0xf);
+            let is_load = hw1 & 0x0010 != 0;
+            let wback = hw1 & 0x0020 != 0;
             let list = hw2;
             let count = list.count_ones();
-            let mut addr = self.r[13];
-            let mut values = [0u32; 15];
-            for (i, value) in values.iter_mut().enumerate() {
-                if list & (1u16 << i) != 0 {
-                    *value = load(bus, addr, 4)?;
-                    addr = addr.wrapping_add(4);
+            let mut addr = self.r[rn];
+            if is_load {
+                let mut values = [0u32; 16];
+                for (i, value) in values.iter_mut().enumerate() {
+                    if list & (1u16 << i) != 0 {
+                        *value = load(bus, addr, 4)?;
+                        addr = addr.wrapping_add(4);
+                    }
                 }
-            }
-            self.write_reg(13, self.r[13].wrapping_add(count * 4));
-            for (i, &value) in values.iter().enumerate() {
-                if list & (1u16 << i) != 0 {
-                    self.write_reg(i, value);
+                if wback && list & (1u16 << rn) == 0 {
+                    self.write_reg(rn, addr);
+                }
+                for (i, &value) in values.iter().enumerate().take(15) {
+                    if list & (1u16 << i) != 0 {
+                        self.write_reg(i, value);
+                    }
+                }
+                if list & 0x8000 != 0 {
+                    self.jump_or_return(bus, values[15])?;
+                }
+            } else {
+                for (i, &value) in self.r.iter().enumerate().take(16) {
+                    if list & (1u16 << i) != 0 {
+                        store(bus, addr, value, 4)?;
+                        addr = addr.wrapping_add(4);
+                    }
+                }
+                if wback {
+                    self.write_reg(rn, addr);
                 }
             }
             return Ok(3 + count);
@@ -1171,11 +1550,197 @@ impl Core {
             return Ok(3);
         }
 
+        if let Some(cycles) = self.gpio_coproc(hw1, hw2, bus)? {
+            return Ok(cycles);
+        }
+
         if let Some(cycles) = self.execute_fpu(pc, hw1, hw2, bus)? {
             return Ok(cycles);
         }
 
         Err(undefined)
+    }
+
+    /// The RP2350's GPIO coprocessor.
+    ///
+    /// The pico-sdk lowers `gpio_put` and the other pin writes to coprocessor
+    /// transfers (`hardware/gpio_coproc.h`) instead of stores to the SIO
+    /// aliases. The transfers touch exactly the registers firmware could have
+    /// written by hand, so each one becomes a read or a write at
+    /// [`crate::bus::SIO_BASE`] and the SIO model does the rest, high bank
+    /// included. `None` means the encoding names another coprocessor or an
+    /// operation this interface does not define, and the caller keeps
+    /// decoding.
+    fn gpio_coproc<B: Bus>(
+        &mut self,
+        hw1: u16,
+        hw2: u16,
+        bus: &mut B,
+    ) -> Result<Option<u32>, Fault> {
+        // Every GPIO transfer names coprocessor 0.
+        if (hw2 >> 8) & 0xf != 0 {
+            return Ok(None);
+        }
+        let rt = usize::from(hw2 >> 12);
+        let rt2 = usize::from(hw1 & 0xf);
+        let crm = u32::from(hw2 & 0xf);
+
+        // SIO's GPIO registers in the RP2350's own layout: the register and
+        // its set, clear and xor aliases, for the low and the high bank.
+        const OUT: [[u32; 4]; 2] = [[0x010, 0x018, 0x020, 0x028], [0x014, 0x01c, 0x024, 0x02c]];
+        const OE: [[u32; 4]; 2] = [[0x030, 0x038, 0x040, 0x048], [0x034, 0x03c, 0x044, 0x04c]];
+        const IN: [u32; 2] = [0x004, 0x008];
+
+        // `mrc p0, #0, Rt, c0, CRm` and `mrrc p0, #0, Rt, Rt2, CRm`: CRm c0
+        // and c1 are the outputs, c4 and c5 the output enables, c8 and c9 the
+        // inputs, and the odd register of each pair is the high bank. The
+        // paired form reads both halves in one transfer.
+        if hw1 & 0xff10 == 0xee10 || hw1 & 0xfff0 == 0xec50 {
+            let pair = hw1 & 0xfff0 == 0xec50;
+            let (lo, hi) = match crm {
+                0 => (OUT[0][0], Some(OUT[1][0])),
+                1 => (OUT[1][0], None),
+                4 => (OE[0][0], Some(OE[1][0])),
+                5 => (OE[1][0], None),
+                8 => (IN[0], Some(IN[1])),
+                9 => (IN[1], None),
+                _ => return Ok(None),
+            };
+            let low = bus.read32(crate::bus::SIO_BASE + lo)?;
+            if pair {
+                let high = match hi {
+                    Some(offset) => bus.read32(crate::bus::SIO_BASE + offset)?,
+                    None => 0,
+                };
+                self.write_reg(rt, low);
+                self.write_reg(rt2, high);
+            } else if rt != 15 {
+                self.write_reg(rt, low);
+            }
+            return Ok(Some(2));
+        }
+
+        // `mcrr p0, #opc1, Rt, Rt2, c0|c4`. Opc1 0-3 put, toggle, set or clear
+        // all 64 pins, with Rt holding the low word and Rt2 the high one.
+        if hw1 & 0xfff0 == 0xec40 {
+            let opc1 = u32::from((hw2 >> 4) & 0xf);
+            let bank = match crm {
+                0 => &OUT,
+                4 => &OE,
+                _ => return Ok(None),
+            };
+            match opc1 {
+                0..=3 => {
+                    // The aliases are ordered set, clear, xor in the table;
+                    // opc1 orders them put, xor, set, clear.
+                    let alias = match opc1 {
+                        0 => 0,
+                        1 => 3,
+                        2 => 1,
+                        _ => 2,
+                    };
+                    let value = (u64::from(self.r[rt2]) << 32) | u64::from(self.r[rt]);
+                    bus.write32(crate::bus::SIO_BASE + bank[0][alias], value as u32)?;
+                    bus.write32(crate::bus::SIO_BASE + bank[1][alias], (value >> 32) as u32)?;
+                }
+                // 4 puts one bit from Rt2 at the pin in Rt, so the value is
+                // taken as a boolean and only the set or clear alias is used.
+                4 => {
+                    let (pin, value) = (self.r[rt], self.r[rt2]);
+                    if pin < 64 {
+                        let alias = if value & 1 != 0 { 1 } else { 2 };
+                        let mask = 1u32 << (pin & 31);
+                        bus.write32(
+                            crate::bus::SIO_BASE + bank[(pin >> 5) as usize][alias],
+                            mask,
+                        )?;
+                    }
+                }
+                // 5-7 toggle, set or clear the pins Rt2 selects, shifted left
+                // by the pin in Rt; a zero mask leaves them alone.
+                5..=7 => {
+                    let (pin, value) = (self.r[rt], self.r[rt2]);
+                    if pin < 64 {
+                        let alias = match opc1 {
+                            5 => 3,
+                            6 => 1,
+                            _ => 2,
+                        };
+                        let mask = u64::from(value) << pin;
+                        bus.write32(crate::bus::SIO_BASE + bank[0][alias], mask as u32)?;
+                        bus.write32(crate::bus::SIO_BASE + bank[1][alias], (mask >> 32) as u32)?;
+                    }
+                }
+                // 8-11 address one 32-bit register chosen at run time: Rt2 is
+                // the bank (0 low, 1 high) and Rt the value.
+                8..=11 => {
+                    let (bank_index, value) = (self.r[rt2], self.r[rt]);
+                    if bank_index < 2 {
+                        let alias = match opc1 {
+                            8 => 0,
+                            9 => 3,
+                            10 => 1,
+                            _ => 2,
+                        };
+                        bus.write32(
+                            crate::bus::SIO_BASE + bank[bank_index as usize][alias],
+                            value,
+                        )?;
+                    }
+                }
+                _ => return Ok(None),
+            }
+            return Ok(Some(2));
+        }
+
+        // `mcr p0, #opc1, Rt, c0, CRm`. Opc1 0-3 write a whole register or one
+        // of its aliases, 5-7 set, clear or toggle the single pin named by Rt
+        // in either bank.
+        if hw1 & 0xff10 == 0xee00 {
+            let opc1 = u32::from((hw1 >> 5) & 7);
+            let (bank, half) = match crm {
+                0 => (&OUT, 0),
+                1 => (&OUT, 1),
+                4 => (&OE, 0),
+                5 => (&OE, 1),
+                _ => return Ok(None),
+            };
+            match opc1 {
+                0..=3 => {
+                    let alias = match opc1 {
+                        0 => 0,
+                        1 => 3,
+                        2 => 1,
+                        _ => 2,
+                    };
+                    bus.write32(crate::bus::SIO_BASE + bank[half][alias], self.r[rt])?;
+                }
+                5..=7 => {
+                    let pin = self.r[rt];
+                    let bank = match crm {
+                        0 => &OUT,
+                        4 => &OE,
+                        _ => return Ok(None),
+                    };
+                    if pin < 64 {
+                        let alias = match opc1 {
+                            5 => 3,
+                            6 => 1,
+                            _ => 2,
+                        };
+                        let mask = 1u32 << (pin & 31);
+                        bus.write32(
+                            crate::bus::SIO_BASE + bank[(pin >> 5) as usize][alias],
+                            mask,
+                        )?;
+                    }
+                }
+                _ => return Ok(None),
+            }
+            return Ok(Some(2));
+        }
+
+        Ok(None)
     }
 
     /// The FPv5 single-precision FPU.
@@ -1230,6 +1795,18 @@ impl Core {
                 }
             } else {
                 self.fpscr = self.r[rt];
+            }
+            return Ok(Some(3));
+        }
+
+        // `MRC`/`MCR` to coprocessors 0-7. Arm leaves these
+        // implementation-defined; the SDK's startup code enables CP4 and
+        // reads it while identifying the core, and nothing depends on the
+        // value that comes back.
+        if is_e && matches!(hw1 & 0xfff0, 0xee00 | 0xee10) && (hw2 >> 8) & 0xf < 8 {
+            let rt = usize::from(hw2 >> 12);
+            if hw1 & 0xfff0 == 0xee10 && rt != 15 {
+                self.write_reg(rt, 0);
             }
             return Ok(Some(3));
         }
@@ -1893,6 +2470,14 @@ impl Core {
 
     /// Apply a data-processing opcode shared by the immediate and
     /// shifted-register forms.
+    ///
+    /// `shift_carry` is the carry-out of a shifted operand, which only reaches
+    /// `C` when the instruction sets flags: an `AND.W` without `S` must leave
+    /// `C` alone, and `ADC`/`SBC` read the flag from before their own operand
+    /// was shifted. The firmware's `mp_setup_code_state_helper` branches on a
+    /// `CMP` right after a flag-preserving `ADD.W` with a shifted operand, so
+    /// leaking the shifter carry there turns `n_args > n_pos_args` false and
+    /// every call raises `TypeError`.
     #[allow(clippy::too_many_arguments)]
     fn data_processing<B: Bus>(
         &mut self,
@@ -1901,10 +2486,12 @@ impl Core {
         a: u32,
         b: u32,
         rd: usize,
+        shift_carry: Option<bool>,
         _bus: &mut B,
         pc: u32,
     ) -> Result<u32, Fault> {
         let saved = self.xpsr & (psr::N | psr::Z | psr::C | psr::V);
+        let carry_in = self.flag(psr::C);
         let value = match op {
             0 => a & b,
             1 => a & !b,
@@ -1912,8 +2499,8 @@ impl Core {
             3 => a | !b,
             4 => a ^ b,
             8 => self.add_with_carry(a, b, false),
-            10 => self.add_with_carry(a, b, self.flag(psr::C)),
-            11 => self.add_with_carry(a, !b, self.flag(psr::C)),
+            10 => self.add_with_carry(a, b, carry_in),
+            11 => self.add_with_carry(a, !b, carry_in),
             13 => self.sub_flags(a, b),
             14 => self.sub_flags(b, a),
             _ => {
@@ -1924,8 +2511,13 @@ impl Core {
         if compares || set_flags {
             if matches!(op, 0..=4) {
                 self.set_nz(value);
+                if let Some(carry) = shift_carry {
+                    self.set_c(carry);
+                }
             }
         } else {
+            // The arithmetic forms set their flags unconditionally on the way
+            // to the result; without `S` they are put back.
             self.xpsr = (self.xpsr & !(psr::N | psr::Z | psr::C | psr::V)) | saved;
         }
         if !compares {
@@ -2082,6 +2674,12 @@ impl Core {
         // would make an aligned entry claim that four bytes were taken when
         // they were not, and every such return would add four to SP.
         frame[7] = (frame[7] & !(1 << 9)) | if adjusted { 1 << 9 } else { 0 };
+        // `ITSTATE` is part of the frame: hardware captures it there and
+        // clears it, so the handler's first instructions are not predicated by
+        // the `IT` block the interrupt landed in, and an exception return puts
+        // the block back where it was.
+        frame[7] = xpsr_with_it(frame[7], self.it);
+        self.it = 0;
         self.xpsr = (self.xpsr & !(1 << 9)) | (frame[7] & (1 << 9));
         sp -= if fp { 0x68 } else { 32 };
         for (i, word) in frame.iter().enumerate() {
@@ -2154,7 +2752,8 @@ impl Core {
         self.r[12] = frame[4];
         self.r[14] = frame[5];
         self.r[15] = frame[6] & !1;
-        self.xpsr = (frame[7] & !psr::IPSR_MASK) | psr::T;
+        self.it = it_from_xpsr(frame[7]);
+        self.xpsr = (frame[7] & !(psr::IPSR_MASK | IT_STATE_BITS)) | psr::T;
         self.exception = 0;
         self.r[13] = if self.control & 2 != 0 {
             self.psp
@@ -2163,6 +2762,27 @@ impl Core {
         };
         Ok(())
     }
+}
+
+/// Whether a 16-bit encoding carries a fixed `S` bit, which ARM suppresses
+/// inside an `IT` block. That covers the shift, add/subtract and
+/// data-processing register groups in the `0x0000` block, the
+/// `MOVS`/`ADDS`/`SUBS` immediates in `0x2000`-`0x3fff`, and the
+/// data-processing register group at `0x4000`. The high-register group at
+/// `0x4400` has no `S` bit at all, so it is outside this.
+///
+/// `CMP`, `CMN` and `TST` are the documented exceptions: they have no
+/// flag-preserving form to fall back on, so an `IT` block leaves them setting
+/// the flags. The comparison immediates are all of `0x2800`-`0x2fff`; the
+/// register forms are the `TST`, `CMP` and `CMN` ops of the `0x4000` group.
+fn it_suppresses_flags(hw: u16) -> bool {
+    if (0x2800..0x3000).contains(&hw) {
+        return false;
+    }
+    if (0x4000..0x4400).contains(&hw) {
+        return !matches!((hw >> 6) & 0xf, 0b1000 | 0b1010 | 0b1011);
+    }
+    hw < 0x4400
 }
 
 /// The offset a wide branch encodes: `S`, the two inverted `J` bits and the
@@ -2211,7 +2831,9 @@ fn expand_imm(imm12: u32) -> u32 {
             _ => imm8 * 0x0101_0101,
         }
     } else {
-        (0x80 | imm8).rotate_right((imm12 >> 8) & 0xf)
+        // The rotation is `imm12<11:7>`: the `i` bit above `imm3`, then
+        // `imm3`, then the top bit of `imm8`.
+        (0x80 | imm8).rotate_right((imm12 >> 7) & 0x1f)
     }
 }
 
@@ -2322,6 +2944,23 @@ fn shift_reg(value: u32, amount: u32, kind: Shift) -> (u32, Option<bool>) {
     }
 }
 
+/// The bits of `xPSR` that hold `ITSTATE`: `IT[7:6]` in 26:25 and `IT[5:0]`
+/// in 15:10.
+const IT_STATE_BITS: u32 = 0x0600_0000 | 0x0000_fc00;
+
+/// The `xPSR` an exception frame records: `ITSTATE` travels in the frame, not
+/// in the live state, so a handler starts outside any `IT` block even when
+/// the interrupt landed in the middle of one.
+fn xpsr_with_it(xpsr: u32, it: u8) -> u32 {
+    let it = u32::from(it);
+    (xpsr & !IT_STATE_BITS) | ((it & 0xc0) << 19) | ((it & 0x3f) << 10)
+}
+
+/// `ITSTATE` out of a restored `xPSR`.
+fn it_from_xpsr(xpsr: u32) -> u8 {
+    ((((xpsr >> 19) & 3) << 6) | ((xpsr >> 10) & 0x3f)) as u8
+}
+
 /// The `EXC_RETURN` values ARMv6-M recognises as "return from exception".
 fn is_exc_return(value: u32) -> bool {
     matches!(
@@ -2343,8 +2982,8 @@ fn sx16(value: u32) -> u32 {
 fn load<B: Bus>(bus: &mut B, addr: u32, width: u32) -> Result<u32, Fault> {
     match width {
         1 => bus.read8(addr),
-        2 if addr & 1 == 0 => bus.read16(addr),
-        4 if addr & 3 == 0 => bus.read32(addr),
+        2 => bus.read16(addr),
+        4 => bus.read32(addr),
         _ => Err(Fault::Bus { addr, write: false }),
     }
 }
@@ -2352,8 +2991,8 @@ fn load<B: Bus>(bus: &mut B, addr: u32, width: u32) -> Result<u32, Fault> {
 fn store<B: Bus>(bus: &mut B, addr: u32, value: u32, width: u32) -> Result<(), Fault> {
     match width {
         1 => bus.write8(addr, value),
-        2 if addr & 1 == 0 => bus.write16(addr, value),
-        4 if addr & 3 == 0 => bus.write32(addr, value),
+        2 => bus.write16(addr, value),
+        4 => bus.write32(addr, value),
         _ => Err(Fault::Bus { addr, write: true }),
     }
 }
@@ -2365,12 +3004,16 @@ mod tests {
     const LOW_SIZE: usize = 0x0002_0000;
     const SRAM_BASE: u32 = 0x2000_0000;
     const SRAM_SIZE: usize = 0x0001_0000;
+    const SIO_BASE: u32 = 0xd000_0000;
 
     /// Two flat regions, the low one for code and literal data and the high one
-    /// for the stack, with the same alignment rules as the real bus.
+    /// for the stack, with the same alignment rules as the real bus. The SIO
+    /// window is plain storage: these tests check the traffic the coprocessor
+    /// puts on the bus, not what SIO does with it.
     struct TestBus {
         low: Vec<u8>,
         sram: Vec<u8>,
+        sio: [u32; 0x1000 / 4],
     }
 
     impl TestBus {
@@ -2378,6 +3021,7 @@ mod tests {
             Self {
                 low: vec![0; LOW_SIZE],
                 sram: vec![0; SRAM_SIZE],
+                sio: [0; 0x1000 / 4],
             }
         }
 
@@ -2434,6 +3078,9 @@ mod tests {
             if addr == 0xe000_ed08 {
                 return Ok(0);
             }
+            if (SIO_BASE..SIO_BASE + 0x1000).contains(&addr) {
+                return Ok(self.sio[(addr - SIO_BASE) as usize / 4]);
+            }
             if addr & 3 != 0 {
                 return Err(Fault::Bus { addr, write: false });
             }
@@ -2461,6 +3108,10 @@ mod tests {
         }
 
         fn write32(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+            if (SIO_BASE..SIO_BASE + 0x1000).contains(&addr) {
+                self.sio[(addr - SIO_BASE) as usize / 4] = value;
+                return Ok(());
+            }
             if addr & 3 != 0 {
                 return Err(Fault::Bus { addr, write: true });
             }
@@ -2692,6 +3343,43 @@ mod tests {
         assert_eq!(core.r[14], 0x6666_6666);
     }
 
+    #[test]
+    fn an_exception_inside_an_it_block_does_not_predicate_the_handler() {
+        let mut bus = TestBus::new();
+        let handler: u32 = 0x200;
+        bus.place(0x2c, &handler.to_le_bytes());
+        // `adr r1, #0` then return: the SDK's shared-handler thunks open this
+        // way to seed the slot pointer, so a skipped `adr` sends the chain
+        // through a null handler.
+        bus.place(handler, &hw(0xa100));
+        bus.place(handler + 2, &hw(0x4770)); // bx lr
+
+        let mut core = core_at(0x100);
+        core.msp = 0x2000_1000;
+        core.r[13] = core.msp;
+        core.r[1] = 0x1111_1111;
+        // `it eq` with `Z` clear: the interrupted block's slot does not
+        // execute, and neither may the handler's first instruction.
+        core.it = 0x08;
+        core.set_nz(1);
+
+        core.enter_exception(&mut bus, 11).unwrap();
+        assert_eq!(core.it, 0, "the handler starts outside the IT block");
+        assert_eq!(
+            bus.read32(core.msp + 28).unwrap() & IT_STATE_BITS,
+            0x2000,
+            "the frame carries ITSTATE for the return"
+        );
+
+        assert_eq!(core.step(&mut bus), Ok(1));
+        assert_eq!(core.r[1], 0x204, "the handler's `adr` ran");
+        assert_eq!(core.r[15], handler + 2);
+
+        assert_eq!(core.step(&mut bus), Ok(2)); // bx lr
+        assert_eq!(core.r[15], 0x100);
+        assert_eq!(core.it, 0x08, "the interrupted IT block resumes");
+    }
+
     /// Put a `bx lr` handler on vector 11 and return the core positioned at
     /// `0x100` with `msp` as the active stack.
     fn svc_core(msp: u32) -> (Core, TestBus) {
@@ -2793,6 +3481,54 @@ mod tests {
     fn insn32(bus: &mut TestBus, addr: u32, hw1: u16, hw2: u16) {
         bus.place(addr, &hw(hw1));
         bus.place(addr + 2, &hw(hw2));
+    }
+
+    #[test]
+    fn a_shifted_operand_only_reaches_carry_through_s() {
+        let mut bus = TestBus::new();
+        // `add.w fp, r8, r3, lsl #2` as MicroPython's
+        // `mp_setup_code_state_helper` runs it, followed by the `bcs` that
+        // reads the `CMP` before it.
+        insn32(&mut bus, 0x100, 0xeb08, 0x0b83);
+        insn32(&mut bus, 0x104, 0xd269, 0x0000); // bcs.n +0xd2
+        let mut core = core_at(0x100);
+        core.r[8] = 0x2008_1f04;
+        core.r[3] = 0;
+        core.set_c(true);
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[11], 0x2008_1f04);
+        assert_ne!(core.xpsr & psr::C, 0, "add.w without S keeps the carry");
+        // `lsl #2` of zero yields no carry, but nothing may take it.
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(core.r[15], 0x104 + 4 + 0xd2);
+    }
+
+    #[test]
+    fn a_shifted_operand_sets_carry_when_s_is_set() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xea10, 0x0f83); // tst.w r0, r3, lsl #2
+        let mut core = core_at(0x100);
+        core.r[0] = 0;
+        core.r[3] = 0x4000_0000; // bit 30 shifts out, so C = 1
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_ne!(core.xpsr & psr::C, 0);
+        assert_ne!(core.xpsr & psr::Z, 0);
+    }
+
+    #[test]
+    fn adc_reads_the_carry_from_before_its_shifted_operand() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xeb41, 0x0082); // adc.w r0, r1, r2, lsl #2
+        let mut core = core_at(0x100);
+        core.r[1] = 1;
+        core.r[2] = 0;
+        core.set_c(true);
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[0], 2);
+        assert_ne!(core.xpsr & psr::C, 0);
     }
 
     #[test]
@@ -3087,5 +3823,405 @@ mod tests {
         core.r[1] = fpscr::IXC | fpscr::UFC;
         assert_eq!(core.step(&mut bus), Ok(3));
         assert_eq!(core.fpscr, fpscr::IXC | fpscr::UFC);
+    }
+
+    #[test]
+    fn an_it_block_keeps_the_flags_the_guarding_test_produced() {
+        // newlib's word-at-a-time `strlen` is the reason this rule matters:
+        // `ands.w` sets Z, then `itt eq`/`ldreq`/`addeq` run, and the `beq`
+        // that closes the loop still has to see that Z.
+        let mut bus = TestBus::new();
+        bus.place(0x100, &hw(0x2300)); // movs r3, #0        Z = 1
+        bus.place(0x102, &hw(0xbf08)); // it eq
+        bus.place(0x104, &hw(0x3004)); // addeq r0, #4       must not touch Z
+        bus.place(0x106, &hw(0xd003)); // beq.n 0x110
+        bus.place(0x108, &hw(0x2201)); // movs r2, #1        the untaken path
+        bus.place(0x10a, &hw(0xbf00));
+        bus.place(0x10c, &hw(0xbf00));
+        bus.place(0x10e, &hw(0xbf00));
+        bus.place(0x110, &hw(0x2202)); // movs r2, #2
+        let mut core = core_at(0x100);
+
+        assert_eq!(core.step(&mut bus), Ok(1)); // movs
+        assert_eq!(core.step(&mut bus), Ok(1)); // it
+        assert_eq!(core.step(&mut bus), Ok(1)); // addeq
+        assert_eq!(core.step(&mut bus), Ok(2)); // beq taken
+        assert_eq!(core.r[0], 4);
+        assert_eq!(core.r[15], 0x110);
+        assert_eq!(core.step(&mut bus), Ok(1));
+        assert_eq!(core.r[2], 2);
+
+        // The same arithmetic outside an IT block does set the flags, so the
+        // branch falls through.
+        let mut bus = TestBus::new();
+        bus.place(0x100, &hw(0x2300)); // movs r3, #0
+        bus.place(0x102, &hw(0xbf00)); // nop
+        bus.place(0x104, &hw(0x3004)); // adds r0, #4        Z = 0
+        bus.place(0x106, &hw(0xd003)); // beq.n 0x110
+        bus.place(0x108, &hw(0x2201));
+        let mut core = core_at(0x100);
+        for _ in 0..4 {
+            assert_eq!(core.step(&mut bus), Ok(1));
+        }
+        // Not taken: the next instruction is the fall-through marker.
+        assert_eq!(core.r[15], 0x108);
+        assert_eq!(core.step(&mut bus), Ok(1));
+        assert_eq!(core.r[2], 1);
+
+        // `CMN` exists only for its flags, so it keeps setting them inside an
+        // IT block — both the immediate form and the register one. The
+        // encodings are what `arm-none-eabi-as` writes for
+        // `it ne` / `cmnne.w r1, #0` / `cmnne r1, r0`.
+        let mut bus = TestBus::new();
+        bus.place(0x100, &hw(0x2301)); // movs r3, #1        Z = 0
+        bus.place(0x102, &hw(0xbf18)); // it ne
+        insn32(&mut bus, 0x104, 0xf111, 0x0f00); // cmnne.w r1, #0   Z = 1
+        bus.place(0x108, &hw(0xd005)); // beq.n 0x116
+        bus.place(0x10a, &hw(0x2201)); // movs r2, #1        the untaken path
+        bus.place(0x10c, &hw(0xbf00));
+        bus.place(0x10e, &hw(0xbf00));
+        bus.place(0x110, &hw(0xbf00));
+        bus.place(0x112, &hw(0xbf00));
+        bus.place(0x114, &hw(0xbf00));
+        bus.place(0x116, &hw(0x2202)); // movs r2, #2
+        let mut core = core_at(0x100);
+        core.r[1] = 0;
+
+        assert_eq!(core.step(&mut bus), Ok(1)); // movs
+        assert_eq!(core.step(&mut bus), Ok(1)); // it
+        assert_eq!(core.step(&mut bus), Ok(3)); // cmn.w, three cycles as a wide op
+        assert_eq!(core.step(&mut bus), Ok(2)); // beq taken
+        assert_eq!(core.r[15], 0x116);
+
+        let mut bus = TestBus::new();
+        bus.place(0x200, &hw(0x2301)); // movs r3, #1        Z = 0
+        bus.place(0x202, &hw(0xbf18)); // it ne
+        bus.place(0x204, &hw(0x42c1)); // cmnne r1, r0       Z = 1
+        bus.place(0x206, &hw(0xd004)); // beq.n 0x212
+        bus.place(0x208, &hw(0x2201)); // movs r2, #1        the untaken path
+        bus.place(0x20a, &hw(0xbf00));
+        bus.place(0x20c, &hw(0xbf00));
+        bus.place(0x20e, &hw(0xbf00));
+        bus.place(0x210, &hw(0xbf00));
+        bus.place(0x212, &hw(0x2202)); // movs r2, #2
+        let mut core = core_at(0x200);
+        core.r[0] = 0;
+
+        assert_eq!(core.step(&mut bus), Ok(1)); // movs
+        assert_eq!(core.step(&mut bus), Ok(1)); // it
+        assert_eq!(core.step(&mut bus), Ok(1)); // cmn
+        assert_eq!(core.step(&mut bus), Ok(2)); // beq taken
+        assert_eq!(core.r[15], 0x212);
+    }
+
+    #[test]
+    fn a_table_branch_lands_on_the_case_its_index_selects() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xe8df, 0xf012); // tbh [pc, r2, lsl #1]
+        bus.place(0x104, &0x0002u16.to_le_bytes());
+        bus.place(0x106, &0x0004u16.to_le_bytes());
+        bus.place(0x108, &hw(0x2201)); // movs r2, #1
+        bus.place(0x10a, &hw(0xbf00));
+        bus.place(0x10c, &hw(0x2202)); // movs r2, #2
+        bus.place(0x10e, &hw(0xbf00));
+        let mut core = core_at(0x100);
+        core.r[2] = 1;
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        // The table sits at the instruction's PC and each entry is a
+        // halfword distance from it, so entry 1 of {2, 4} is 0x10c.
+        assert_eq!(core.r[15], 0x10c);
+        assert_eq!(core.step(&mut bus), Ok(1));
+        assert_eq!(core.r[2], 2);
+
+        // The byte form measures in bytes rather than halfwords.
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x120, 0xe8df, 0xf002); // tbb [pc, r2]
+        bus.place(0x124, &[0x00, 0x04]);
+        bus.place(0x12c, &hw(0x2203)); // movs r2, #3
+        let mut core = core_at(0x120);
+        core.r[2] = 1;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[15], 0x12c);
+    }
+
+    #[test]
+    fn a_wide_block_load_returns_through_a_pc_in_its_list() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xe8bd, 0x8090); // ldmia.w sp!, {r4, r7, pc}
+        bus.place(0x2000_0100, &0x1111_1111u32.to_le_bytes());
+        bus.place(0x2000_0104, &0x7777_7777u32.to_le_bytes());
+        bus.place(0x2000_0108, &0x2000_0201u32.to_le_bytes());
+        let mut core = core_at(0x100);
+        core.r[13] = 0x2000_0100;
+
+        assert_eq!(core.step(&mut bus), Ok(6));
+        assert_eq!(core.r[4], 0x1111_1111);
+        assert_eq!(core.r[7], 0x7777_7777);
+        assert_eq!(core.r[13], 0x2000_010c);
+        assert_eq!(core.r[15], 0x2000_0200);
+    }
+
+    #[test]
+    fn a_register_offset_load_scales_its_index() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xf854, 0x3021); // ldr.w r3, [r4, r1, lsl #2]
+        bus.place(0x2000_010c, &0xdead_beefu32.to_le_bytes());
+        let mut core = core_at(0x100);
+        core.r[4] = 0x2000_0100;
+        core.r[1] = 3;
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[3], 0xdead_beef);
+    }
+
+    #[test]
+    fn ldrd_and_strd_move_a_pair_at_a_scaled_offset() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xe9d4, 0x0102); // ldrd r0, r1, [r4, #8]
+        insn32(&mut bus, 0x104, 0xe9c4, 0x2302); // strd r2, r3, [r4, #8]
+        bus.place(0x2000_0108, &0xaaaa_aaaau32.to_le_bytes());
+        bus.place(0x2000_010c, &0xbbbb_bbbbu32.to_le_bytes());
+        let mut core = core_at(0x100);
+        core.r[4] = 0x2000_0100;
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[0], 0xaaaa_aaaa);
+        assert_eq!(core.r[1], 0xbbbb_bbbb);
+        core.r[2] = 0x1234_5678;
+        core.r[3] = 0x9abc_def0;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(
+            bus.region(0x2000_0108, 4).unwrap(),
+            &0x1234_5678u32.to_le_bytes()
+        );
+        assert_eq!(
+            bus.region(0x2000_010c, 4).unwrap(),
+            &0x9abc_def0u32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn a_coprocessor_transfer_outside_the_fpu_reads_zero() {
+        // Firmware probes unimplemented coprocessors and treats the zero as
+        // "not present"; without the decoder it faults instead.
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xee10, 0x0410); // mrc p4, 0, r0, c0, c0, 0
+        insn32(&mut bus, 0x104, 0xee00, 0x0410); // mcr p4, 0, r0, c0, c0, 0
+        let mut core = core_at(0x100);
+        core.r[0] = 0xdead_beef;
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[0], 0);
+        core.r[0] = 0x1234_5678;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[0], 0x1234_5678);
+    }
+
+    #[test]
+    fn the_gpio_coprocessor_puts_one_bit_from_a_pair_of_registers() {
+        // `machine_pin_call` lowers `pin.value(1)` to the SDK's
+        // `gpioc_bit_out_put(pin, val)`: `mcrr p0, #4, Rt(pin), Rt2(val), c0`,
+        // which sets or clears the pin's bit in the matching OUT register.
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xec40, 0x3040); // mcrr p0, #4, r3, r0, c0
+        let mut core = core_at(0x100);
+        core.r[3] = 15;
+        core.r[0] = 1;
+
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(bus.sio[0x018 / 4], 1 << 15, "GPIO_OUT_SET");
+        assert_eq!(core.r[15], 0x104);
+
+        // A false value clears instead.
+        core.r[0] = 0;
+        core.r[15] = 0x100;
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(bus.sio[0x020 / 4], 1 << 15, "GPIO_OUT_CLR");
+    }
+
+    #[test]
+    fn the_gpio_coprocessor_writes_the_whole_register_and_its_enables() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xee00, 0x1010); // mcr p0, #0, r1, c0, c0
+        insn32(&mut bus, 0x104, 0xee40, 0x2014); // mcr p0, #2, r2, c0, c4
+        let mut core = core_at(0x100);
+        core.r[1] = 0x00ff_00ff;
+        core.r[2] = 0x8000_0001;
+
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(bus.sio[0x010 / 4], 0x00ff_00ff, "GPIO_OUT put");
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(bus.sio[0x038 / 4], 0x8000_0001, "GPIO_OE_SET");
+    }
+
+    #[test]
+    fn the_gpio_coprocessor_reaches_the_high_bank_by_pin_number() {
+        // The single-bit forms take the pin in a register, so the same
+        // instruction drives GPIO 0-31 or 32-63 depending on its value.
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xeec0, 0x0010); // mcr p0, #6, r0, c0, c0
+        let mut core = core_at(0x100);
+        core.r[0] = 40;
+
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(bus.sio[0x01c / 4], 1 << 8, "GPIO_HI_OUT_SET");
+    }
+
+    #[test]
+    fn the_gpio_coprocessor_transfers_sixty_four_pins_at_once() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xec41, 0x0000); // mcrr p0, #0, r0, r1, c0
+        insn32(&mut bus, 0x104, 0xec40, 0x2080); // mcrr p0, #8, r2, r0, c0
+        let mut core = core_at(0x100);
+        core.r[0] = 0xdead_beef;
+        core.r[1] = 0xcafe_f00d;
+
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(bus.sio[0x010 / 4], 0xdead_beef, "GPIO_OUT");
+        assert_eq!(bus.sio[0x014 / 4], 0xcafe_f00d, "GPIO_HI_OUT");
+
+        // The indexed form picks the bank from a register at run time.
+        core.r[0] = 1;
+        core.r[2] = 0x0123_4567;
+        core.r[15] = 0x104;
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(bus.sio[0x014 / 4], 0x0123_4567, "GPIO_HI_OUT again");
+    }
+
+    #[test]
+    fn the_gpio_coprocessor_reads_the_input_register() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xee10, 0x0018); // mrc p0, #0, r0, c0, c8
+        insn32(&mut bus, 0x104, 0xec51, 0x0008); // mrrc p0, #0, r0, r1, c8
+        bus.sio[0x004 / 4] = 0xabcd_1234;
+        bus.sio[0x008 / 4] = 0x0000_00ff;
+        let mut core = core_at(0x100);
+
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(core.r[0], 0xabcd_1234, "GPIO_IN");
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(core.r[0], 0xabcd_1234, "GPIO_IN");
+        assert_eq!(core.r[1], 0x0000_00ff, "GPIO_HI_IN");
+    }
+
+    #[test]
+    fn sxtb_applies_its_rotation_before_the_sign_extension() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xfa4f, 0xf091); // sxtb.w r0, r1, ror #8
+        insn32(&mut bus, 0x104, 0xfa5f, 0xf2a3); // uxtb.w r2, r3, ror #16
+        let mut core = core_at(0x100);
+        core.r[1] = 0x0000_8000;
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[0], 0xffff_ff80);
+        core.r[3] = 0x00ff_0000;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[2], 0xff);
+    }
+
+    #[test]
+    fn a_wide_conditional_branch_uses_the_t3_offset_layout() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xf47f, 0xaff8); // bne.w 0xf4
+        bus.place(0xf4, &hw(0x2201)); // movs r2, #1
+        let mut core = core_at(0x100);
+        core.xpsr &= !psr::Z;
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[15], 0xf4);
+
+        let mut core = core_at(0x100);
+        core.xpsr |= psr::Z;
+        assert_eq!(core.step(&mut bus), Ok(1));
+        assert_eq!(core.r[15], 0x104);
+    }
+
+    #[test]
+    fn the_multiply_and_divide_group() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xfbb3, 0xf2f4); // udiv r2, r3, r4
+        insn32(&mut bus, 0x104, 0xfb93, 0xf2f4); // sdiv r2, r3, r4
+        let mut core = core_at(0x100);
+        core.r[3] = 100;
+        core.r[4] = 7;
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[2], 14);
+        core.r[3] = (-100i32) as u32;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[2], (-14i32) as u32);
+
+        // A zero divisor yields zero rather than a fault.
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xfbb3, 0xf2f4); // udiv r2, r3, r4
+        let mut core = core_at(0x100);
+        core.r[3] = 100;
+        core.r[4] = 0;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[2], 0);
+    }
+
+    #[test]
+    fn the_wide_products_fill_a_register_pair() {
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xfba4, 0x2300); // umull r2, r3, r4, r0
+        insn32(&mut bus, 0x104, 0xfbe4, 0x2360); // umaal r2, r3, r4, r0
+        insn32(&mut bus, 0x108, 0xfb03, 0x5204); // mla r2, r3, r4, r5
+        insn32(&mut bus, 0x10c, 0xfb03, 0x5214); // mls r2, r3, r4, r5
+        insn32(&mut bus, 0x110, 0xfb03, 0xf204); // mul.w r2, r3, r4
+        let mut core = core_at(0x100);
+        core.r[0] = 0xffff_ffff;
+        core.r[4] = 0xffff_ffff;
+
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!((core.r[3], core.r[2]), (0xffff_fffe, 1));
+
+        let mut core = core_at(0x104);
+        core.r[0] = 3;
+        core.r[4] = 5;
+        core.r[2] = 7;
+        core.r[3] = 11;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        // UMAAL adds the product into the low word and both (zero) carries
+        // into the high one.
+        assert_eq!((core.r[3], core.r[2]), (11, 7 + 15));
+
+        let mut core = core_at(0x108);
+        core.r[3] = 6;
+        core.r[4] = 7;
+        core.r[5] = 2;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[2], 44);
+        core.r[5] = 2;
+        core.r[2] = 0;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[2], (-40i32) as u32);
+        core.r[3] = 6;
+        core.r[4] = 7;
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[2], 42);
+    }
+
+    #[test]
+    fn a_load_into_r13_moves_the_stack_pointer() {
+        // `vldr d8, [r0, #48]` programs the address from a base register and
+        // is unrelated to r13; only the load may change the pointer, and the
+        // banked msp has to follow it so exception entry stacks where the
+        // thread left off.
+        let mut bus = TestBus::new();
+        insn32(&mut bus, 0x100, 0xf8d0, 0xd02c); // ldr.w sp, [r0, #44]
+        insn32(&mut bus, 0x104, 0xed90, 0x8b0c); // vldr d8, [r0, #48]
+        let mut core = core_at(0x100);
+        core.r[13] = 0x2000_1000;
+        core.msp = 0x2000_1000;
+        core.r[0] = 0x2000_2000;
+        bus.place(0x2000_202c, &0x2000_3000u32.to_le_bytes());
+        bus.place(0x2000_2030, &[0u8; 8]);
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[13], 0x2000_3000, "ldr.w sp loads the stack pointer");
+        assert_eq!(core.msp, 0x2000_3000, "the banked MSP follows");
+        assert_eq!(core.step(&mut bus), Ok(3));
+        assert_eq!(core.r[13], 0x2000_3000, "vldr leaves sp alone");
     }
 }

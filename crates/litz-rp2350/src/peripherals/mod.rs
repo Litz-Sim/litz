@@ -157,7 +157,16 @@ impl Peripherals {
             Block::Psm => self.psm.read(offset),
             Block::Resets => self.resets.read(offset),
             Block::IoBank0 => self.io.read(offset),
-            Block::IoQspi => 0,
+            // The QSPI pads idle with chip select deasserted, and firmware
+            // waits for that level on `GPIO_QSPI_SS_STATUS[9]` (output to
+            // pad) before it reprograms the QMI timing.
+            Block::IoQspi => {
+                if offset == 0x18 {
+                    1 << 9
+                } else {
+                    0
+                }
+            }
             Block::PadsBank0 => self.pads.read(offset),
             Block::PadsQspi => 0,
             Block::Xosc => self.xosc.read(offset),
