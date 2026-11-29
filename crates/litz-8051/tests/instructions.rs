@@ -85,6 +85,35 @@ fn subb_borrows() {
 }
 
 #[test]
+fn subb_always_subtracts_the_carry_in() {
+    // The MCS-51 has no plain SUB: SUBB takes the borrow in from CY.
+    let mut asm = Asm::new();
+    asm.setb_c();
+    asm.mov_a(0x10);
+    asm.subb_a(0x01); // 0x10 - 0x01 - 1 = 0x0e
+    asm.label("here");
+    asm.sjmp("here");
+    let mut machine = boot(&asm.finish());
+    step(&mut machine, 3);
+
+    assert_eq!(machine.acc(), 0x0E);
+    assert!(!machine.carry());
+
+    // A = 0, CY = 1, SUBB #0 borrows: 0x00 - 0x00 - 1 = 0xff.
+    let mut asm = Asm::new();
+    asm.setb_c();
+    asm.clr_a();
+    asm.subb_a(0x00);
+    asm.label("here");
+    asm.sjmp("here");
+    let mut second = boot(&asm.finish());
+    step(&mut second, 3);
+
+    assert_eq!(second.acc(), 0xFF);
+    assert!(second.carry(), "a borrow out of bit 7 sets CY");
+}
+
+#[test]
 fn da_a_makes_bcd_addition_carry() {
     let mut asm = Asm::new();
     asm.mov_a(0x99);
@@ -405,6 +434,41 @@ fn xchd_swaps_only_the_low_nibbles() {
 
     assert_eq!(machine.acc(), 0x14);
     assert_eq!(machine.read_iram(0x30), 0x32);
+}
+
+#[test]
+fn xch_reads_a_port_pin_not_its_latch() {
+    let mut asm = Asm::new();
+    asm.mov_a(0x55);
+    asm.op1(0xC5, sfr::P1); // XCH A, P1
+    asm.label("here");
+    asm.sjmp("here");
+    let mut machine = boot(&asm.finish());
+    // P1's reset latch is 0xff; hold P1.0 low from outside.
+    machine.set_input(8, false);
+    step(&mut machine, 3);
+
+    assert_eq!(
+        machine.acc(),
+        0xFE,
+        "XCH read the pin, whose latch-high bit read external low"
+    );
+    assert_eq!(machine.read_direct(sfr::P1, true), 0x55, "the latch took A");
+}
+
+#[test]
+fn auxr1_keeps_the_general_flag_and_the_data_pointer_select() {
+    let mut machine = boot(&[0x00, 0x80, 0xFE]); // NOP ; SJMP .
+    machine.write_direct(sfr::AUXR1, 0x05); // GF2 (bit 2) and DPS (bit 0)
+    assert_eq!(
+        machine.read_direct(sfr::AUXR1, false),
+        0x05,
+        "GF2 is a software flag and reads back"
+    );
+
+    machine.write_direct(sfr::AUXR1, 0);
+    assert_eq!(machine.read_direct(sfr::AUXR1, false), 0);
+    assert_eq!(machine.dps(), 0);
 }
 
 #[test]

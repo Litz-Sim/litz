@@ -263,30 +263,38 @@ fn an_i2c_write_from_firmware_reaches_a_board_device() {
         )
         .unwrap();
 
-    // Wire write to 0x42: START, SLA+W, 'h', 'i', STOP.
+    // Wire write to 0x42: START, SLA+W, 'h', 'i', STOP. Each strobe needs a
+    // TWINT poll, since a byte occupies its nine SCL periods.
+    fn twcr_write(program: &mut Vec<u16>, value: u8) {
+        program.push(ldi(16, value));
+        program.extend_from_slice(&sts(16, addr::TWCR));
+    }
+    fn twi_wait(program: &mut Vec<u16>) {
+        let poll = program.len();
+        program.extend_from_slice(&lds(17, addr::TWCR));
+        program.push(sbrs(17, 7));
+        program.push(rjmp((poll as i16) - (program.len() as i16 + 1)));
+    }
+
     let mut program = Vec::new();
-    program.push(ldi(16, 0xa4)); // TWINT | TWSTA | TWEN
-    program.extend_from_slice(&sts(16, addr::TWCR));
-    let poll = program.len();
-    program.extend_from_slice(&lds(17, addr::TWCR));
-    program.push(sbrs(17, 7));
-    program.push(rjmp((poll as i16) - (program.len() as i16 + 1)));
+    twcr_write(&mut program, 0xa4); // TWINT | TWSTA | TWEN
+    twi_wait(&mut program);
     program.push(ldi(16, 0x84)); // SLA+W, address 0x42
     program.extend_from_slice(&sts(16, addr::TWDR));
-    program.push(ldi(16, 0x84)); // TWINT | TWEN
-    program.extend_from_slice(&sts(16, addr::TWCR));
+    twcr_write(&mut program, 0x84); // TWINT | TWEN
+    twi_wait(&mut program);
     for &byte in b"hi" {
         program.push(ldi(16, byte));
         program.extend_from_slice(&sts(16, addr::TWDR));
-        program.push(ldi(16, 0x84));
-        program.extend_from_slice(&sts(16, addr::TWCR));
+        twcr_write(&mut program, 0x84);
+        twi_wait(&mut program);
     }
-    program.push(ldi(16, 0x94)); // TWINT | TWSTO | TWEN
-    program.extend_from_slice(&sts(16, addr::TWCR));
+    twcr_write(&mut program, 0x94); // TWINT | TWSTO | TWEN
     program.push(RJMP_SELF);
     boot(&mut chip, &program);
 
-    chip.run(400);
+    // Five SCL periods' worth of bytes at the default 16-cycle period.
+    chip.run(3_000);
 
     assert_eq!(
         seen.borrow().as_slice(),
@@ -331,7 +339,7 @@ fn the_twi_clock_the_sketch_programmed_reaches_the_board() {
     program.push(RJMP_SELF);
     boot(&mut chip, &program);
 
-    chip.run(400);
+    chip.run(3_000);
 
     assert_eq!(
         chip.board().unwrap().borrow().i2c_hz(0, 0),

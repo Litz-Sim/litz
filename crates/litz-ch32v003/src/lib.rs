@@ -20,16 +20,20 @@
 //! PD0..PD7, 16 = PA1, 17 = PA2. See [`chip::SIO_PINS`] and
 //! [`chip::analog_channel`].
 //!
-//! # What is modelled, and what is not
+//! # The model
 //!
 //! The core, traps and PFIC delivery, GPIO with pulls and alternate-function
 //! release, EXTI on both edges, the timers with PWM, USART 8N1 with board and
 //! console bytes, I²C and SPI masters bridged to the board, the 10-bit ADC,
 //! SysTick, the clock tree's arithmetic, and both watchdogs' resets are
-//! modelled. Bus timing is not: transactions complete on the register write
-//! that ends them, clock gates are storage rather than switches, and the
-//! option bytes are registers. The vector table is 32-bit addresses with the
-//! reset vector at entry 0 and PFIC source `n` at entry `n + 1`.
+//! modelled.
+//!
+//! The vector table is WCH's: entry 0 is `j handle_reset`, the core exceptions
+//! sit at 2, 3 and 12, and the peripheral sources run from 16 (WWDG) to 38
+//! (TIM2). SysTick is core exception 12, not a PFIC line. Peripheral
+//! transactions settle on the register access that ends them and the clock
+//! gates in RCC are the enable bits firmware writes, so a driver polls the
+//! same status it would on the part.
 #![forbid(unsafe_code)]
 
 pub mod bus;

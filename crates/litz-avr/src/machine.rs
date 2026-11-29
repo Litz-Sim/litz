@@ -107,6 +107,10 @@ impl DataBus for Data {
     fn watchdog_reset(&mut self) {
         self.periph.watchdog_reset();
     }
+
+    fn sleep_enabled(&mut self) -> bool {
+        self.periph.sleep_enabled()
+    }
 }
 
 /// One AVR microcontroller.
@@ -114,6 +118,8 @@ pub struct Machine {
     cpu: Cpu,
     data: Data,
     fault: Option<Fault>,
+    /// System resets the watchdog has caused since this machine was created.
+    watchdog_resets: u64,
 }
 
 impl Default for Machine {
@@ -134,6 +140,7 @@ impl Machine {
             cpu: Cpu::for_device(device),
             data: Data::new(device),
             fault: None,
+            watchdog_resets: 0,
         }
     }
 
@@ -282,6 +289,7 @@ impl Machine {
             return self.step_sleeping();
         }
         if self.cpu.interrupts_enabled()
+            && !self.cpu.interrupt_delayed()
             && let Some(serviced) = self.service_interrupt()?
         {
             return Ok(serviced);
@@ -289,6 +297,10 @@ impl Machine {
         match self.cpu.step(&mut self.data) {
             Ok(cycles) => {
                 self.data.periph.advance(cycles);
+                self.sync_clock();
+                if self.data.periph.take_watchdog_reset() {
+                    self.system_reset();
+                }
                 Ok(cycles)
             }
             Err(fault) => {
@@ -298,17 +310,51 @@ impl Machine {
         }
     }
 
+    /// Carry `CLKPR`'s divisor into the core, so the next instruction is
+    /// charged at the divided clock.
+    fn sync_clock(&mut self) {
+        self.cpu.set_clock_divisor(self.data.periph.clock_divisor());
+    }
+
+    /// A watchdog timeout: restart the core and peripherals, keeping the
+    /// board's cycle clock and the host-side state.
+    fn system_reset(&mut self) {
+        let cycles = self.cpu.cycles();
+        self.reset();
+        self.cpu.set_cycles(cycles);
+        self.watchdog_resets += 1;
+    }
+
     fn step_sleeping(&mut self) -> Result<u8, Fault> {
         if !self.cpu.interrupts_enabled() {
             return Ok(0);
         }
-        if let Some(serviced) = self.service_interrupt()? {
-            return Ok(serviced);
+        if self.data.periph.pending_interrupt().is_some() {
+            // The part takes a few cycles to bring the clock back before it
+            // can vector; power-down pays the longer oscillator start-up.
+            let delay = self.data.periph.wake_cycles();
+            for _ in 0..delay {
+                self.cpu.idle_cycle();
+                self.data.periph.advance_sleep(1);
+            }
+            self.sync_clock();
+            if self.data.periph.take_watchdog_reset() {
+                self.system_reset();
+                return Ok(delay);
+            }
+            if let Some(serviced) = self.service_interrupt()? {
+                return Ok(serviced);
+            }
+            return Ok(delay);
         }
         // No interrupt yet: let the peripherals see one idle cycle so a timer
         // or watchdog can raise one.
         self.cpu.idle_cycle();
-        self.data.periph.advance(1);
+        self.data.periph.advance_sleep(1);
+        self.sync_clock();
+        if self.data.periph.take_watchdog_reset() {
+            self.system_reset();
+        }
         Ok(1)
     }
 
@@ -388,16 +434,32 @@ impl Machine {
         self.data.periph.receive(byte);
     }
 
-    /// Queue host bytes for the firmware's console USART receive path.
+    /// Queue host bytes for the firmware's console.
+    ///
+    /// On a part with a USB controller, once the host has enumerated the
+    /// device the bytes go to the bulk OUT endpoint, which is what `Serial`
+    /// reads on a Leonardo. Until then they go to the console USART.
     pub fn write_console(&mut self, bytes: &[u8]) {
         for byte in bytes {
-            self.data.periph.receive(*byte);
+            if self.data.device.usb && self.data.periph.usb.enumerated() {
+                self.data.periph.usb.push_console_input(*byte);
+            } else {
+                self.data.periph.receive(*byte);
+            }
         }
     }
 
-    /// Bytes the firmware wrote to the console USART's data register, drained.
+    /// Bytes the firmware wrote to the console, drained: the console USART's
+    /// transmitter first, then the USB bulk IN endpoint.
     pub fn take_console(&mut self) -> Vec<u8> {
-        self.data.periph.take_console()
+        let mut bytes = self.data.periph.take_console();
+        bytes.extend(self.data.periph.usb.take_console());
+        bytes
+    }
+
+    /// How many watchdog timeouts have reset the core.
+    pub fn watchdog_resets(&self) -> u64 {
+        self.watchdog_resets
     }
 
     /// Output edges since the last call.

@@ -9,9 +9,10 @@ const SRAM: u32 = 0x2000_0000;
 const PFIC_ISR: u32 = 0xE000_E200;
 const PFIC_IENR: u32 = 0xE000_E100;
 
-/// Word offset in flash of the vector table entry for source `irq`.
+/// Byte offset in flash of the vector table entry for source `irq`, as WCH's
+/// startup lays the table out: entry `n` sits at `4 * n`.
 fn vector(irq: u16) -> usize {
-    4 * (usize::from(irq) + 1)
+    4 * usize::from(irq)
 }
 
 fn boot(image: Image) -> Machine {
@@ -28,10 +29,11 @@ fn two(rd: u32, value: u32) -> [u32; 2] {
 #[test]
 fn a_pending_line_is_delivered_and_mret_returns() {
     let mut image = Image::new();
-    image.word(0, 0x80);
-    // USART1's source is 17; its handler is entry 18. The reset code starts
-    // past the vector table so it cannot overwrite the entry it relies on.
-    image.word(vector(17), 0x180);
+    image.word(0, jal(0, 0x80));
+    // EXTI7_0 is source 20, so its handler is the word at 0x50, below the
+    // reset code. The code starts past the vector table so it cannot
+    // overwrite the entry it relies on.
+    image.word(vector(20), 0x180);
 
     let [hi1, lo1] = two(1, PFIC_ISR);
     let [hi6, lo6] = two(6, SRAM);
@@ -42,9 +44,9 @@ fn a_pending_line_is_delivered_and_mret_returns() {
             lo1, // x1 = PFIC IPSR
             hi6,
             lo6,           // x6 = SRAM
-            addi(2, 0, 1), // x2 = 1 << 17
-            slli(2, 2, 17),
-            sw(2, 1, 0),        // raise source 17
+            addi(2, 0, 1), // x2 = 1 << 20
+            slli(2, 2, 20),
+            sw(2, 1, 0),        // raise source 20
             addi(1, 1, -0x100), // PFIC IENR
             sw(2, 1, 0),        // enable it
             addi(3, 0, 5),      // a loop that must finish before MIE
@@ -80,16 +82,67 @@ fn a_pending_line_is_delivered_and_mret_returns() {
     );
     assert_eq!(
         u32::from_le_bytes([sram[4], sram[5], sram[6], sram[7]]),
-        0x8000_0011,
-        "mcause names the machine external interrupt for source 17"
+        0x8000_0014,
+        "mcause names the machine external interrupt for source 20"
     );
+}
+
+#[test]
+fn the_active_register_marks_the_source_while_its_handler_runs() {
+    let mut image = Image::new();
+    image.word(0, jal(0, 0x80));
+    image.word(vector(20), 0x180);
+
+    let [set_pending, set_pending_lo] = two(1, PFIC_ISR); // IPSR alias
+    let [active, active_lo] = two(7, 0xE000_E300); // IACTR
+    let [mem_hi, mem_lo] = two(6, SRAM);
+    image.place(
+        0x80,
+        &[
+            set_pending,
+            set_pending_lo,
+            active,
+            active_lo,
+            mem_hi,
+            mem_lo,
+            addi(2, 0, 1),
+            slli(2, 2, 20),     // source 20
+            sw(2, 1, 0),        // raise it
+            addi(1, 1, -0x100), // IENR
+            sw(2, 1, 0),        // enable it
+            addi(3, 0, 4),
+            addi(3, 3, -1),
+            bne(3, 0, -4),
+            addi(3, 0, 8),
+            csrrs(0, 0x300, 3), // mstatus.MIE = 1
+            lw(4, 7, 0),        // first instruction after the return
+            sw(4, 6, 4),
+            jal(0, 0),
+        ],
+    );
+    image.place(
+        0x180,
+        &[
+            lw(5, 7, 0), // IACTR while in service
+            sw(5, 6, 0),
+            MRET,
+        ],
+    );
+
+    let mut machine = boot(image);
+    assert_eq!(machine.run(300), Stop::Budget, "{:?}", machine.fault());
+    let sram = machine.sram();
+    let during = u32::from_le_bytes([sram[0], sram[1], sram[2], sram[3]]);
+    let after = u32::from_le_bytes([sram[4], sram[5], sram[6], sram[7]]);
+    assert_eq!(during, 1 << 20, "IACTR reports source 20 in service");
+    assert_eq!(after, 0, "mret cleared the active bit");
 }
 
 #[test]
 fn a_timer_update_reaches_its_pfic_source() {
     let mut image = Image::new();
-    image.word(0, 0x10);
-    image.word(vector(22), 0x100);
+    image.word(0, jal(0, 0x10));
+    image.word(vector(38), 0x100);
 
     let [hi1, lo1] = two(1, 0x4000_0000); // TIM2
     let [hi9, lo9] = two(9, PFIC_IENR);
@@ -106,9 +159,8 @@ fn a_timer_update_reaches_its_pfic_source() {
             add(8, 1, 0),   // handler keeps the timer base in x8
             hi9,
             lo9,
-            addi(2, 0, 1),
-            slli(2, 2, 22), // x2 = 1 << 22
-            sw(2, 9, 0),    // enable TIM2 in the PFIC
+            addi(2, 0, 64), // TIM2 is source 38: bit 6 of the second word
+            sw(2, 9, 4),    // enable TIM2 in the PFIC
             addi(3, 0, 8),
             csrrs(0, 0x300, 3),
             jal(0, 0),
@@ -137,7 +189,7 @@ fn a_timer_update_reaches_its_pfic_source() {
 fn wfi_idles_until_an_event_and_wakes_on_the_timer() {
     // Nothing configured: the core idles instead of spinning out the budget.
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, &[WFI, SELF]);
     let mut machine = boot(image);
     assert_eq!(machine.run(100), Stop::Idle);
@@ -145,7 +197,7 @@ fn wfi_idles_until_an_event_and_wakes_on_the_timer() {
 
     // `wfe` parks the same way: the part has no event register to wait on.
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, &[WFE, SELF]);
     let mut machine = boot(image);
     assert_eq!(machine.run(100), Stop::Idle);
@@ -155,7 +207,7 @@ fn wfi_idles_until_an_event_and_wakes_on_the_timer() {
     // sleeping core resumes after it.
     let [hi1, lo1] = two(1, 0x4000_0000);
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(
         0x10,
         &[

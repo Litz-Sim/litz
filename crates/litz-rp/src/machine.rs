@@ -377,12 +377,10 @@ impl Machine {
         uart.receive_room()
     }
 
-    /// Deliver bytes from the board's wire into a UART receiver.
+    /// Put bytes on a UART's receive line. The receiver clocks them in at the
+    /// programmed baud rate and raises its interrupt when a frame lands.
     pub fn push_uart(&mut self, port: usize, bytes: &[u8]) {
-        for byte in bytes {
-            self.mem.periph.uart[port].rx.push_back(*byte);
-        }
-        self.mem.periph.uart[port].update_rx_irq();
+        self.mem.periph.uart[port].push_wire(bytes);
     }
 
     pub fn is_idle(&self) -> bool {
@@ -523,6 +521,9 @@ impl Machine {
         self.cycles += cycles;
         let pads = self.pad_levels();
         let core1 = self.core1_started;
+        // The glitchless muxes settle on this interval's clocks before any
+        // block reads a rate from the tree.
+        self.mem.periph.clocks.tick(cycles);
         // A UART bit lasts a number of peripheral cycles, while `cycles`
         // counts system ones, so the shifter needs both clocks.
         let sys_hz = self.mem.periph.clocks.clk_sys_hz();
@@ -533,12 +534,13 @@ impl Machine {
         periph.watchdog.tick(cycles);
         periph.uart[0].tick(cycles, sys_hz, peri_hz);
         periph.uart[1].tick(cycles, sys_hz, peri_hz);
-        periph.spi[0].tick(cycles);
-        periph.spi[1].tick(cycles);
-        periph.i2c[0].tick(cycles);
-        periph.i2c[1].tick(cycles);
+        periph.spi[0].tick(cycles, sys_hz, peri_hz);
+        periph.spi[1].tick(cycles, sys_hz, peri_hz);
+        periph.i2c[0].tick(cycles, sys_hz, peri_hz);
+        periph.i2c[1].tick(cycles, sys_hz, peri_hz);
         periph.pwm.tick(cycles);
-        periph.adc.tick(cycles);
+        periph.adc.tick(cycles, sys_hz, peri_hz);
+        periph.sio.tick(cycles);
         periph.dma.tick(cycles);
         periph.usb.tick(cycles);
         periph.ppb.tick(cycles);
@@ -938,6 +940,8 @@ mod tests {
         i2c.write(reg::ENABLE, enable::ENABLE);
         i2c.write(reg::TAR, 0x48);
         i2c.write(reg::DATA_CMD, 0x5a | data_cmd::STOP);
+        // The byte reaches the board once its SCL periods have elapsed.
+        i2c.tick(200_000, 125_000_000, 48_000_000);
         assert_eq!(&*seen.borrow(), &[(0x48, vec![0x5a])]);
     }
 

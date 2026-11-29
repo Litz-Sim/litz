@@ -5,10 +5,11 @@
 //! peripheral set built around the SIO block, the 64-bit microsecond timer,
 //! the IO mux and the PIO state machines.
 //!
-//! The crate is one of four chip backends beside `litz-avr`, the `esp32sim`
-//! adapters and the wasm components, and it implements [`litz_board::Chip`] the
-//! same way, so a Pico can sit on a diagram next to an ESP32 or an ATmega328P
-//! without the board runtime knowing which is which.
+//! The crate is one chip backend beside `litz-avr`, `litz-8051`,
+//! `litz-ch32v003`, the `esp32sim` adapters and the wasm components, and it
+//! implements [`litz_board::Chip`] the same way, so a Pico can sit on a
+//! diagram next to an ESP32 or an ATmega328P without the board runtime knowing
+//! which is which.
 //!
 //! # What runs
 //!
@@ -44,18 +45,25 @@
 //! launch block, and from then on both cores step against one clock, the
 //! machine advancing by the longer of their instructions.
 //!
-//! # What is approximate
+//! # Timing
 //!
-//! PIO's instruction timing is one system clock per instruction after the
-//! divider, with the programmed delays and the stall of a blocking `PULL` or
-//! `PUSH` accounted for; the pipeline's one-instruction skew on a pin edge is
-//! not reproduced, and a side-set's extra cycle is folded into the delay.
-//! The ADC samples on its own schedule rather than at the end of a converted
-//! cycle. A UART transmitter's frames are timed bit by bit at the baud its
-//! divisor names, but a byte the host sends arrives at the receiver at once
-//! rather than a bit at a time. The hardware divider is exact: SIO implements the signed and
-//! unsigned divide, its quotient and remainder read back, and `DIV_CSR.READY`
-//! is always set; the RP2040 has no square-root peripheral to model.
+//! Every block advances on the core's clock at the granularity its hardware
+//! uses. PIO runs one instruction per system clock after its divider, honours
+//! the delay field, stalls a blocking `PULL` or `PUSH`, and lets a side-set
+//! win over an `OUT` or `SET` that touches the same pin in the same cycle.
+//! The ADC's successive approximation takes 96 ADC clocks, and `CS.READY`
+//! reads low until the result lands. A UART transmitter and receiver each
+//! spend the bit periods of the frame `LCR_H` selects — start, five to eight
+//! data bits, optional parity and one or two stops — at the baud
+//! `IBRD`/`FBRD` name, and the parity and framing checks raise `PE`/`FE` when
+//! the line carries a bad frame. The glitchless mux in CLOCKS keeps
+//! `SELECTED` on the old source for `SETTLE_CYCLES` after a write. SPI shifts a
+//! frame at `CPSDVSR × (1 + SCR)` with `BSY` high for its duration and a
+//! second queued word leaving on the next frame. An I²C phase occupies the SCL
+//! periods its `HCNT`/`LCNT` divide out, with `ACTIVITY` high from the first
+//! data command to the stop bit. SIO's divider reports `READY` for the eight
+//! cycles the silicon's restore-and-complement divider takes, and the RP2040
+//! has no square-root peripheral to model.
 //!
 //! None of these traps. The named [`cpu::Fault`]s are reserved for undefined
 //! or unimplemented instructions, a bus access with no target, and a halt.

@@ -6,8 +6,13 @@
 //! trigger (`TREQ_SEL`) moves only while that trigger has an event waiting:
 //! the bus answers [`DmaBus::dreq_ready`] from the block's own FIFO state, so
 //! a PIO transmit channel fills the state machine's queue and then waits for
-//! it to drain. `TREQ_SEL = 0x3f` is the unconditional trigger. Ring mode and
-//! byte swapping are still not modelled.
+//! it to drain. `TREQ_SEL = 0x3f` is the unconditional trigger.
+//!
+//! A ring channel wraps its incrementing address inside `1 << RING_SIZE`
+//! bytes, on the read side or the write side as `RING_SEL` names, so a ring
+//! buffer of a power-of-two size repeats without firmware intervention.
+//! `CTRL.BSWAP` reverses the bytes of each element on its way through: the two
+//! bytes of a halfword, the four of a word.
 //!
 //! The bus is not part of this block: [`Dma::tick`] only marks time, and
 //! [`Dma::service`] performs at most one element against a [`DmaBus`]. The
@@ -41,9 +46,10 @@ pub mod ctrl {
     pub const DATA_SIZE_MASK: u32 = 0x3 << DATA_SIZE_SHIFT;
     pub const INCR_READ: u32 = 1 << 4;
     pub const INCR_WRITE: u32 = 1 << 5;
-    pub const INCR_READ_REV: u32 = 1 << 6;
-    pub const INCR_WRITE_REV: u32 = 1 << 7;
-    pub const RING_SIZE_MASK: u32 = 0x3 << 8;
+    /// Four bits: 0 disables the ring, `n` wraps at `1 << n` bytes.
+    pub const RING_SIZE_SHIFT: u32 = 6;
+    pub const RING_SIZE_MASK: u32 = 0xf << RING_SIZE_SHIFT;
+    /// The ring applies to the write address; clear means the read address.
     pub const RING_SEL: u32 = 1 << 10;
     pub const CHAIN_TO_SHIFT: u32 = 11;
     pub const CHAIN_TO_MASK: u32 = 0xf << CHAIN_TO_SHIFT;
@@ -88,6 +94,26 @@ impl Size {
             Size::Word => 4,
         }
     }
+}
+
+/// Reverse the bytes of one element, for `CTRL.BSWAP`.
+fn swap_bytes(value: u32, size: Size) -> u32 {
+    match size {
+        Size::Byte => value,
+        Size::Half => u32::from((value as u16).swap_bytes()),
+        Size::Word => value.swap_bytes(),
+    }
+}
+
+/// Step an address by `step`, wrapping inside the ring when the channel
+/// selected this side and programmed a size.
+fn advance(address: u32, step: u32, ring: u32, applies: bool) -> u32 {
+    let next = address.wrapping_add(step);
+    if !applies || ring == 0 {
+        return next;
+    }
+    let mask = (1u32 << ring) - 1;
+    (address & !mask) | (next & mask)
 }
 
 /// The memory a transfer reads and writes. Implemented by [`crate::bus::Memory`]
@@ -301,8 +327,17 @@ impl Dma {
         let Some(burst) = self.pending_ready(bus) else {
             return false;
         };
-        let ok = match bus.dma_read(burst.source, burst.size) {
-            Some(value) => bus.dma_write(burst.destination, value, burst.size),
+        let bus_value = bus.dma_read(burst.source, burst.size);
+        let channel = self.channels[burst.channel];
+        let ok = match bus_value {
+            Some(value) => {
+                let value = if channel.ctrl & ctrl::BSWAP != 0 {
+                    swap_bytes(value, burst.size)
+                } else {
+                    value
+                };
+                bus.dma_write(burst.destination, value, burst.size)
+            }
             None => false,
         };
         self.complete(burst.channel, ok);
@@ -319,12 +354,16 @@ impl Dma {
         let (done, next) = {
             let channel = &mut self.channels[index];
             channel.trans_count = channel.trans_count.saturating_sub(1);
-            let step = Size::from_ctrl(channel.ctrl).bytes();
+            let size = Size::from_ctrl(channel.ctrl);
+            let step = size.bytes();
+            let ring = (channel.ctrl & ctrl::RING_SIZE_MASK) >> ctrl::RING_SIZE_SHIFT;
             if channel.ctrl & ctrl::INCR_READ != 0 {
-                channel.read_addr = channel.read_addr.wrapping_add(step);
+                let on_read = channel.ctrl & ctrl::RING_SEL == 0;
+                channel.read_addr = advance(channel.read_addr, step, ring, on_read);
             }
             if channel.ctrl & ctrl::INCR_WRITE != 0 {
-                channel.write_addr = channel.write_addr.wrapping_add(step);
+                let on_write = channel.ctrl & ctrl::RING_SEL != 0;
+                channel.write_addr = advance(channel.write_addr, step, ring, on_write);
             }
             let next = ((channel.ctrl & ctrl::CHAIN_TO_MASK) >> ctrl::CHAIN_TO_SHIFT) as usize;
             (channel.trans_count == 0, next)
@@ -451,6 +490,53 @@ mod tests {
         dma.write(reg::CHAN_ABORT, 1 << 2);
         assert_eq!(dma.read(reg::BUSY) & (1 << 2), 0);
         assert_eq!(dma.pending(), None);
+    }
+
+    #[test]
+    fn a_ring_channel_wraps_its_write_address() {
+        let mut dma = Dma::new();
+        let mut ram = Ram::new();
+        for index in 0..6u32 {
+            ram.bytes[0x100 + index as usize * 4..0x104 + index as usize * 4]
+                .copy_from_slice(&index.to_le_bytes());
+        }
+        dma.write(channel(reg::READ_ADDR, 0), 0x100);
+        dma.write(channel(reg::WRITE_ADDR, 0), 0x200);
+        dma.write(
+            channel(reg::CTRL, 0),
+            ctrl::EN
+                | ctrl::INCR_READ
+                | ctrl::INCR_WRITE
+                | (2 << ctrl::DATA_SIZE_SHIFT)
+                | (4 << ctrl::RING_SIZE_SHIFT)
+                | ctrl::RING_SEL
+                | (0x3f << ctrl::TREQ_SEL_SHIFT),
+        );
+        dma.write(channel(reg::TRANS_COUNT, 0), 6);
+        for _ in 0..6 {
+            assert!(dma.service(&mut ram));
+        }
+        // A 16-byte ring: the fifth word lands back at its base.
+        assert_eq!(ram.word(0x200), 4);
+        assert_eq!(ram.word(0x204), 5);
+        assert_eq!(ram.word(0x208), 2);
+        assert_eq!(ram.word(0x20c), 3);
+    }
+
+    #[test]
+    fn byte_swap_reverses_each_word() {
+        let mut dma = Dma::new();
+        let mut ram = Ram::new();
+        ram.bytes[0x100..0x104].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        dma.write(channel(reg::READ_ADDR, 0), 0x100);
+        dma.write(channel(reg::WRITE_ADDR, 0), 0x200);
+        dma.write(
+            channel(reg::CTRL, 0),
+            ctrl::EN | (2 << ctrl::DATA_SIZE_SHIFT) | ctrl::BSWAP | (0x3f << ctrl::TREQ_SEL_SHIFT),
+        );
+        dma.write(channel(reg::TRANS_COUNT, 0), 1);
+        assert!(dma.service(&mut ram));
+        assert_eq!(ram.word(0x200), 0x4433_2211);
     }
 
     #[test]

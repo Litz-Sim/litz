@@ -2,8 +2,17 @@
 //!
 //! A write to `DATAR` with `SPE` and `MSTR` set hands one frame to the board's
 //! `spi0` controller and queues the answer, so a firmware polling `RXNE` or
-//! `BSY` sees the transfer finish. Frames are 8 or 16 bits (`DFF`), most
-//! significant bit first. `NSS` is software-controlled on this part, so the
+//! `BSY` sees the transfer finish. Frames are 8 or 16 bits (`DFF`), MSB first
+//! unless `LSBFIRST` is set, in which case each byte is presented bit-reversed
+//! so bit 0 of the data is the first bit on the wire and a 16-bit frame sends
+//! its low byte first.
+//!
+//! With `CRCEN` set the controller accumulates a CRC over every transmitted
+//! and received frame with the polynomial in `CRCPR` (CRC-16, MSB first, a
+//! zero seed). `TXCRCR` and `RXCRCR` expose the two running values. Setting
+//! `CRCNEXT` makes the next `DATAR` write send the transmit CRC instead of
+//! data; the answer is compared against the receive CRC and `STATR.CRCERR`
+//! latches a mismatch. `NSS` is software-controlled on this part, so the
 //! model always presents chip select 0; a device wired to another select needs
 //! the board's own select pin, which the SPI block cannot see.
 //!
@@ -42,6 +51,8 @@ pub mod ctlr1 {
     pub const SSM: u32 = 1 << 9;
     pub const RXONLY: u32 = 1 << 10;
     pub const DFF: u32 = 1 << 11;
+    pub const CRCNEXT: u32 = 1 << 12;
+    pub const CRCEN: u32 = 1 << 13;
 }
 
 /// `CTLR2` bits.
@@ -59,6 +70,7 @@ pub mod statr {
     pub const RXNE: u32 = 1 << 0;
     pub const TXE: u32 = 1 << 1;
     pub const BSY: u32 = 1 << 3;
+    pub const CRCERR: u32 = 1 << 4;
     pub const OVR: u32 = 1 << 6;
 }
 
@@ -70,6 +82,9 @@ pub struct Spi {
     rx: VecDeque<u16>,
     overrun: bool,
     txe_event: bool,
+    tx_crc: u16,
+    rx_crc: u16,
+    crc_error: bool,
 }
 
 impl Default for Spi {
@@ -95,6 +110,9 @@ impl Spi {
             rx: VecDeque::new(),
             overrun: false,
             txe_event: false,
+            tx_crc: 0,
+            rx_crc: 0,
+            crc_error: false,
         }
     }
 
@@ -127,22 +145,38 @@ impl Spi {
         if !self.enabled() || !self.master() {
             return;
         }
-        let words = if self.wide() { 2 } else { 1 };
-        let tx: Vec<u8> = if words == 2 {
-            vec![(value >> 8) as u8, value as u8]
-        } else {
-            vec![value as u8]
-        };
+        let wide = self.wide();
+        let lsb_first = self.regs.read(reg::CTLR1) & ctlr1::LSBFIRST != 0;
+        let control = self.regs.read(reg::CTLR1);
+        let crc_enabled = control & ctlr1::CRCEN != 0;
+        let send_crc = control & ctlr1::CRCNEXT != 0;
+        let payload = if send_crc { self.tx_crc } else { value };
+
+        let tx = frame_bytes(payload, wide, lsb_first);
         let answer = match self.transfer.as_mut() {
             Some(callback) => callback(0, &tx),
-            None => vec![0xff; words],
+            None => vec![0xff; tx.len()],
         };
-        let frame = if words == 2 {
-            (u16::from(answer.first().copied().unwrap_or(0xff)) << 8)
-                | u16::from(answer.get(1).copied().unwrap_or(0xff))
-        } else {
-            u16::from(answer.first().copied().unwrap_or(0xff))
-        };
+        let frame = words_from_bytes(&answer, wide, lsb_first);
+
+        if crc_enabled {
+            if send_crc {
+                // The slave's CRC frame must match the CRC of what we have
+                // received so far.
+                if frame != self.rx_crc {
+                    self.crc_error = true;
+                }
+            } else {
+                let polynomial = self.regs.read(reg::CRCPR) as u16;
+                self.tx_crc = crc_step(self.tx_crc, payload, wide, polynomial);
+                self.rx_crc = crc_step(self.rx_crc, frame, wide, polynomial);
+            }
+        }
+        if send_crc {
+            // CRCNEXT is a one-shot command.
+            self.regs.write(reg::CTLR1, control & !ctlr1::CRCNEXT);
+        }
+
         if self.rx.len() >= FIFO_DEPTH {
             self.overrun = true;
         } else {
@@ -158,6 +192,9 @@ impl Spi {
         }
         if self.overrun {
             value |= statr::OVR;
+        }
+        if self.crc_error {
+            value |= statr::CRCERR;
         }
         // BSY is clear: a frame completes on the data-register write.
         value
@@ -175,6 +212,8 @@ impl Spi {
                 self.txe_event = false;
                 value
             }
+            reg::RXCRCR => u32::from(self.rx_crc),
+            reg::TXCRCR => u32::from(self.tx_crc),
             off => self.regs.read(off),
         }
     }
@@ -183,15 +222,29 @@ impl Spi {
         match off {
             reg::CTLR1 => {
                 let was = self.enabled();
+                let crc_was = self.regs.read(reg::CTLR1) & ctlr1::CRCEN != 0;
                 self.regs.write(reg::CTLR1, value);
                 if !was && self.enabled() {
                     self.txe_event = true;
                 }
+                // Disabling the controller, or arming CRC, clears both
+                // accumulators, which is the hardware's reset condition.
+                if (was && !self.enabled()) || (!crc_was && value & ctlr1::CRCEN != 0) {
+                    self.tx_crc = 0;
+                    self.rx_crc = 0;
+                    self.crc_error = false;
+                }
             }
             reg::CTLR2 => self.regs.write(reg::CTLR2, value),
             reg::DATAR => self.transfer_word(value as u16),
+            reg::STATR => {
+                // CRCERR is cleared by writing a zero to it.
+                if value & statr::CRCERR == 0 {
+                    self.crc_error = false;
+                }
+            }
             reg::CRCPR | reg::I2SCFGR | reg::I2SPR => self.regs.write(off, value),
-            // Status and receive-CRC registers ignore writes.
+            // Receive-CRC is read-only.
             _ => {}
         }
     }
@@ -201,10 +254,70 @@ impl Spi {
         let status = self.status();
         (control & ctlr2::RXNEIE != 0 && status & statr::RXNE != 0)
             || (control & ctlr2::TXEIE != 0 && self.txe_event)
-            || (control & ctlr2::ERRIE != 0 && status & statr::OVR != 0)
+            || (control & ctlr2::ERRIE != 0 && status & (statr::OVR | statr::CRCERR) != 0)
     }
 
     pub fn tick(&mut self, _cycles: u64) {}
+}
+
+/// The bytes a frame puts on the wire, in transmission order.
+///
+/// With `LSBFIRST` each byte is bit-reversed so the first bit shifted out is
+/// bit 0 of the data; a 16-bit frame then sends its low byte first.
+fn frame_bytes(value: u16, wide: bool, lsb_first: bool) -> Vec<u8> {
+    if wide {
+        let high = (value >> 8) as u8;
+        let low = value as u8;
+        if lsb_first {
+            vec![low.reverse_bits(), high.reverse_bits()]
+        } else {
+            vec![high, low]
+        }
+    } else {
+        let byte = value as u8;
+        vec![if lsb_first { byte.reverse_bits() } else { byte }]
+    }
+}
+
+/// Reassemble the data word from the bytes a slave returned.
+fn words_from_bytes(bytes: &[u8], wide: bool, lsb_first: bool) -> u16 {
+    let first = bytes.first().copied().unwrap_or(0xff);
+    if wide {
+        let second = bytes.get(1).copied().unwrap_or(0xff);
+        if lsb_first {
+            u16::from(first.reverse_bits()) | (u16::from(second.reverse_bits()) << 8)
+        } else {
+            (u16::from(first) << 8) | u16::from(second)
+        }
+    } else if lsb_first {
+        u16::from(first.reverse_bits())
+    } else {
+        u16::from(first)
+    }
+}
+
+/// One step of the SPI CRC: CRC-16, MSB first, seeded by the running value.
+fn crc_step(mut crc: u16, data: u16, wide: bool, polynomial: u16) -> u16 {
+    if wide {
+        crc ^= data;
+        for _ in 0..16 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ polynomial
+            } else {
+                crc << 1
+            };
+        }
+    } else {
+        crc ^= (data & 0xff) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ polynomial
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
 }
 
 #[cfg(test)]
@@ -251,5 +364,74 @@ mod tests {
         assert!(spi.irq());
         let _ = spi.read(reg::STATR);
         assert!(!spi.irq());
+    }
+
+    #[test]
+    fn lsb_first_bit_reverses_each_byte() {
+        let mut spi = Spi::new();
+        spi.write(reg::CTLR1, ctlr1::SPE | ctlr1::MSTR | ctlr1::LSBFIRST);
+        let seen: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&seen);
+        spi.set_transfer(Box::new(move |_, tx| {
+            sink.borrow_mut().push(tx.to_vec());
+            vec![0x80] // the slave sends 0x01, LSB first
+        }));
+        spi.write(reg::DATAR, 0x01);
+        assert_eq!(*seen.borrow(), vec![vec![0x80]], "bit 0 goes out first");
+        assert_eq!(spi.read(reg::DATAR), 0x01, "the answer is un-reversed");
+    }
+
+    #[test]
+    fn lsb_first_sends_the_low_byte_of_a_sixteen_bit_frame_first() {
+        let mut spi = Spi::new();
+        spi.write(
+            reg::CTLR1,
+            ctlr1::SPE | ctlr1::MSTR | ctlr1::DFF | ctlr1::LSBFIRST,
+        );
+        let seen: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&seen);
+        spi.set_transfer(Box::new(move |_, tx| {
+            sink.borrow_mut().push(tx.to_vec());
+            vec![0x7f, 0x7f]
+        }));
+        spi.write(reg::DATAR, 0x00f0);
+        assert_eq!(*seen.borrow(), vec![vec![0x0f, 0x00]]);
+        assert_eq!(spi.read(reg::DATAR), 0xfefe);
+    }
+
+    #[test]
+    fn the_crc_path_accumulates_the_transmit_and_receive_streams() {
+        let mut spi = Spi::new();
+        spi.write(reg::CTLR1, ctlr1::SPE | ctlr1::MSTR | ctlr1::CRCEN);
+        // CRC-16/XMODEM: polynomial 0x1021, zero seed.
+        spi.write(reg::CRCPR, 0x1021);
+        spi.set_transfer(Box::new(|_, tx| vec![tx[0]]));
+        for byte in b"123456789" {
+            spi.write(reg::DATAR, u32::from(*byte));
+            let _ = spi.read(reg::DATAR);
+        }
+        // The canonical check value for "123456789" is 0x31C3.
+        assert_eq!(spi.read(reg::TXCRCR), 0x31C3);
+        assert_eq!(spi.read(reg::RXCRCR), 0x31C3, "the slave echoed each byte");
+    }
+
+    #[test]
+    fn a_mismatched_received_crc_sets_the_error_flag() {
+        let mut spi = Spi::new();
+        spi.write(reg::CTLR1, ctlr1::SPE | ctlr1::MSTR | ctlr1::CRCEN);
+        spi.write(reg::CRCPR, 0x1021);
+        spi.set_transfer(Box::new(|_, _| vec![0xff]));
+        spi.write(reg::DATAR, u32::from(b'a'));
+        let _ = spi.read(reg::DATAR);
+        // Ask for the CRC frame; the slave answers 0x00, not the right CRC.
+        spi.write(
+            reg::CTLR1,
+            ctlr1::SPE | ctlr1::MSTR | ctlr1::CRCEN | ctlr1::CRCNEXT,
+        );
+        spi.write(reg::DATAR, 0);
+        assert_ne!(spi.read(reg::STATR) & statr::CRCERR, 0);
+        // Reading status before the clear does not drop it; a zero write does.
+        spi.write(reg::STATR, 0);
+        assert_eq!(spi.read(reg::STATR) & statr::CRCERR, 0);
     }
 }

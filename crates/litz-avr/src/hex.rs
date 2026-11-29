@@ -8,8 +8,9 @@
 
 use std::fmt;
 
-/// Largest image this loader will build.
-pub const MAX_IMAGE: u32 = 32 * 1024;
+/// Largest image this loader will build: the flash of the largest supported
+/// part (the ATmega2560's 256 KiB).
+pub const MAX_IMAGE: u32 = 256 * 1024;
 
 /// Why an Intel HEX image was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,7 +32,7 @@ pub enum HexError {
     },
     /// A record type this loader does not implement.
     UnsupportedRecord { line: usize, kind: u8 },
-    /// A data record pointed past the end of flash.
+    /// A data record pointed past the largest image this loader builds.
     AddressOutOfRange { line: usize, address: u32 },
 }
 
@@ -74,14 +75,15 @@ pub fn looks_like_hex(bytes: &[u8]) -> bool {
     )
 }
 
-/// Load Intel HEX text into an image, zero-filled up to its highest written
-/// byte. An empty input yields an empty image.
+/// Load Intel HEX text into an image, filled with the erased byte (`0xFF`) up
+/// to its highest written byte. An empty input yields an empty image.
 pub fn load_hex(text: &str) -> Result<Vec<u8>, HexError> {
     parse_hex(text)
 }
 
-/// Parse Intel HEX text into a sparse image, zero-filled up to its highest
-/// written byte. An empty input yields an empty image.
+/// Parse Intel HEX text into a sparse image, filled with the erased byte
+/// (`0xFF`) up to its highest written byte. An empty input yields an empty
+/// image.
 pub fn parse_hex(text: &str) -> Result<Vec<u8>, HexError> {
     let mut image: Vec<u8> = Vec::new();
     let mut base: u32 = 0;
@@ -133,8 +135,10 @@ pub fn parse_hex(text: &str) -> Result<Vec<u8>, HexError> {
 
         match kind {
             0x00 => {
-                let start = base + offset;
-                let end = start + length as u32;
+                // Saturate so a bogus extended-address record cannot wrap the
+                // range check; the limit then rejects it.
+                let start = base.saturating_add(offset);
+                let end = start.saturating_add(length as u32);
                 if end > MAX_IMAGE {
                     return Err(HexError::AddressOutOfRange {
                         line,
@@ -143,7 +147,8 @@ pub fn parse_hex(text: &str) -> Result<Vec<u8>, HexError> {
                 }
                 let end = end as usize;
                 if image.len() < end {
-                    image.resize(end, 0);
+                    // Bytes the image does not write are erased flash.
+                    image.resize(end, 0xff);
                 }
                 image[start as usize..end].copy_from_slice(data);
             }

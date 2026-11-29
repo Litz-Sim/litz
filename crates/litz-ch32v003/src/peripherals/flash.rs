@@ -128,6 +128,9 @@ impl FlashController {
                     self.key_stage = true;
                 } else if self.key_stage && value == KEY2 {
                     self.unlocked = true;
+                    // The unlock sequence clears the lock bit, so a driver
+                    // that read-modify-writes CTLR keeps the array unlocked.
+                    self.ctlr &= !ctlr::LOCK;
                     self.key_stage = false;
                 } else {
                     self.key_stage = false;
@@ -191,6 +194,25 @@ mod tests {
         // A second program can only clear bits.
         controller.write_word(&mut flash, 0x44, 0xff00_ff00);
         assert_eq!(&flash[0x44..0x48], &[0x00, 0x0f, 0x00, 0x0f]);
+    }
+
+    #[test]
+    fn unlocking_clears_the_lock_bit_for_a_read_modify_write() {
+        let mut flash = vec![0xffu8; 64];
+        let mut controller = FlashController::new();
+        controller.write(reg::KEYR, KEY1, &mut flash);
+        controller.write(reg::KEYR, KEY2, &mut flash);
+        assert_eq!(
+            controller.read(reg::CTLR) & ctlr::LOCK,
+            0,
+            "unlock clears LOCK"
+        );
+
+        // The common driver pattern reads CTLR, ORs in PG and writes it back.
+        let ctlr = controller.read(reg::CTLR) | ctlr::PG;
+        controller.write(reg::CTLR, ctlr, &mut flash);
+        controller.write_word(&mut flash, 0, 0x1122_3344);
+        assert_eq!(&flash[0..4], &0x1122_3344u32.to_le_bytes());
     }
 
     #[test]

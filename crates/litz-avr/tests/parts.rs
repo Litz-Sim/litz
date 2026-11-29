@@ -314,7 +314,7 @@ fn atmega32u4_console_usart_is_usart1() {
     machine.boot();
     machine.peripherals_mut().usart1.ucsr_b = 0x80; // RXCIE1
     machine.write_console(b"Q");
-    assert_eq!(machine.run(80), Stop::Budget);
+    assert_eq!(machine.run(400), Stop::Budget);
     assert_eq!(machine.sram()[0], b'Q');
     assert!(!machine.peripherals().usart1.rxc());
 }
@@ -385,6 +385,47 @@ fn atmega32u4_drives_port_f() {
         machine.take_outputs().contains(&(32, true)),
         "PF0 is host pin 32"
     );
+}
+
+#[test]
+fn atmega32u4_call_pushes_a_three_byte_frame() {
+    let mut machine = Machine::for_device(&ATMEGA32U4);
+    let mut program = Vec::new();
+    program.extend_from_slice(&absolute(0x940e, 4)); // call word 4
+    program.push(RJMP_SELF); // word 2: the return address
+    program.push(RJMP_SELF); // word 3
+    program.push(RET); // word 4
+    load_words(&mut machine, 0, &program);
+
+    machine.boot();
+    assert_eq!(machine.cpu().sp(), 0x0aff);
+    assert_eq!(machine.step().expect("call"), 5, "CALL retires five cycles");
+    assert_eq!(
+        machine.cpu().sp(),
+        0x0aff - 3,
+        "the 32U4 pushes three return-address bytes"
+    );
+    assert_eq!(machine.step().expect("ret"), 5, "RET retires five cycles");
+    assert_eq!(machine.cpu().sp(), 0x0aff, "RET pops all three bytes");
+    assert_eq!(machine.pc(), 2, "RET returns to the instruction after CALL");
+}
+
+#[test]
+fn atmega32u4_rcall_icall_and_eicall_take_four_cycles() {
+    let mut machine = Machine::for_device(&ATMEGA32U4);
+    // rcall .+0 ; rjmp . ; icall ; eicall
+    load_words(&mut machine, 0, &[rcall(0), RJMP_SELF, 0x9509, 0x9519]);
+    machine.boot();
+
+    assert_eq!(machine.step().expect("rcall"), 4, "RCALL is four cycles");
+    machine.cpu_mut().set_pc(2);
+    machine.cpu_mut().set_reg(30, 0x00);
+    machine.cpu_mut().set_reg(31, 0x00);
+    assert_eq!(machine.step().expect("icall"), 4, "ICALL is four cycles");
+    machine.cpu_mut().set_pc(3);
+    machine.cpu_mut().set_reg(30, 0x00);
+    machine.cpu_mut().set_reg(31, 0x00);
+    assert_eq!(machine.step().expect("eicall"), 4, "EICALL is four cycles");
 }
 
 // -- determinism ------------------------------------------------------------

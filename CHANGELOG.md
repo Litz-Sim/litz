@@ -4,7 +4,17 @@ All notable changes to Litz. The format follows [Keep a Changelog](https://keepa
 
 Every crate in the workspace and the npm package carry the same version. Releases before `0.2.0` were published to crates.io as `0.1.x` without tags or notes.
 
-## [Unreleased]
+## [0.10.1] - 2026-11-29
+
+### Added
+
+- The AVR parts model self-programming (`SPM` page erase, buffer fill and write, `RWWSRE`/`RWWSB`), the ATmega32U4's USB device controller with a CDC console bridge, `CLKPR` and the `PRR` gate registers, the five sleep modes with their wake latencies, the watchdog's interrupt/reset modes with `WDR`, cycle-level TWI and USART timing, the Timer4 dead-time generator, and the differential ADC channels with their gains. The STC89C52RC gains INT2/INT3 with `XICON` and a fourth priority level, the 256-byte auxiliary RAM behind `AUXR.EXTRAM`, `WDT_CONTR` with its warm reset, the Timer 2 `DCEN`/`T2OE` modes, pin wake from idle and power-down, and the UART's ninth bit with the `SM2` filter. The CH32V003 charges each bus access the latency of its region, reports clock-ready flags after their startup time, and models ADC scan, continuous and injected groups with the analog watchdog, SPI `LSBFIRST` and CRC-16, the WWDG on `PCLK1` with its early-wakeup window, `IACTR`, and USART parity, 9-bit frames, stop bits and error flags.
+
+### Fixed
+
+- The RP2040's blocks run at the hardware's timing granularity. An ADC conversion takes 96 ADC clocks, `CS.READY` reads low until the result lands and `START_MANY` paces conversions by it. SPI has a real 8-entry transmit FIFO and a shifter clocked at `CPSDVSR × (1 + SCR)`, so `BSY` is high for the frame and a second word waits for the next frame. An I²C phase occupies the SCL periods its `HCNT`/`LCNT` divide out and `ACTIVITY` spans the whole transaction. The UART carries and receives the frame `LCR_H` selects — five to eight data bits, even or odd parity, one or two stop bits, `BRK` holding the line low — at the programmed baud, with `PE`/`FE`/`BE` raised by a frame that is bad and readable through `RSR`. The CLOCKS glitchless mux keeps `SELECTED` on the old source for three clocks after a write, so the SDK's poll loop sees a real handshake. SIO's divider holds `READY` low for eight cycles. A PIO side-set now takes priority over an `OUT` or `SET` on the same pin in the same cycle, as the datasheet requires. The DMA engine wraps a ring channel's address at the size `RING_SIZE` names and applies `CTRL.BSWAP` to each element, with the ring field read from the bits the datasheet puts it in. The RP2040's I2C block serves as a bus target as well as a master: `slave_transaction` acknowledges `IC_SAR` (or an accepted general call), fills the RX FIFO, drains the TX FIFO and raises `RD_REQ`/`RX_DONE`/`GEN_CALL`/`START_DET`/`STOP_DET`.
+
+The CH32V003 boots and traps the way WCH's startup lays it out: the core starts at address 0 on `j handle_reset`, the vector table is one 32-bit slot per vector number at `mtvec + 4 * n`, peripheral sources run from WWDG (16) to TIM2 (38), and SysTick is core exception 12 rather than a PFIC line. PFIC `ISR`/`IPR`/`IENR`/`IRER`/`IPSR`/`IPRR` are the eight-word arrays the header declares and `IPRIOR` is one byte per source, so `NVIC_EnableIRQ` and `NVIC_SetPriority` take the numbers their headers use. The 8051 gains `IPH` as a fourth priority level, `SUBB` takes the borrow in, `XCH A,direct` reads the pin, Timer 2's baud mode ignores T2EX reloads, and `AUXR1.GF2` is writable. The AVR one-operand decoder covers every opcode in the group, indirect `LD`/`ST` cost two cycles, the three-byte-PC parts time `RCALL`/`ICALL`/`EICALL` at four, the ATmega32U4 pushes a three-byte return frame, `SEI` delays the next interrupt by one instruction, and TWI/ADC/HEX handling no longer hangs or truncates (TWSTO clears, multi-byte reads stay in order, repeated starts deliver the register pointer, ADIF is write-one-to-clear, 256 KiB images load with erased gaps).
 
 ## [0.10.0] - 2026-11-28
 
@@ -175,7 +185,8 @@ Every crate in the workspace and the npm package carry the same version. Release
 - The RP2040 USB controller completes its control handshake.
 - Example firmware is committed, so the CLI tests boot real images.
 
-[Unreleased]: https://github.com/Litz-Sim/litz/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/Litz-Sim/litz/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/Litz-Sim/litz/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/Litz-Sim/litz/compare/v0.9.1...v0.10.0
 [0.4.1]: https://github.com/Litz-Sim/litz/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Litz-Sim/litz/compare/v0.3.0...v0.4.0

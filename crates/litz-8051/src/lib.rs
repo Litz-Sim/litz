@@ -2,8 +2,8 @@
 //!
 //! The crate contains a complete 8051 core, the STC89C52RC's special function
 //! registers, its four quasi-bidirectional ports, Timer 0/1/2, the full-duplex
-//! serial port, the six interrupt sources with two priority levels, and an
-//! adapter that implements [`litz_board::Chip`](https://docs.rs/litz-board) so
+//! serial port, the six interrupt sources with the STC's four priority levels,
+//! and an adapter that implements [`litz_board::Chip`](https://docs.rs/litz-board) so
 //! the board runtime can drive it beside every other chip backend.
 //!
 //! # The part
@@ -12,23 +12,37 @@
 //!   bit-addressable RAM at `0x20..=0x2F` and bit-addressable SFRs, the
 //!   carry/auxiliary-carry/overflow flags, and the full `PSW` bank select.
 //! * **Memory**: 8 KiB of code, 256 B of internal RAM (the upper 128 bytes are
-//!   indirect-only, as on the part), and 64 KiB of zero-initialised XDATA.
+//!   indirect-only, as on the part), 256 B of on-chip auxiliary RAM reachable
+//!   through `MOVX` at `0x0000..=0x00FF` while `AUXR.EXTRAM` is clear, and
+//!   64 KiB of zero-initialised XDATA.
 //! * **SFRs**: `ACC`, `B`, `PSW`, `SP`, `DPL`/`DPH`, the STC dual data pointer
-//!   (`DPL1`/`DPH1` and `DPS` in `AUXR1`), `P0`–`P3`, `TCON`, `TMOD`, Timer 2's
-//!   `T2CON`/`TH2`/`TL2`/`RCAP2L`/`RCAP2H`, `SCON`/`SBUF`, `PCON`, `IE`, `IP`,
-//!   `AUXR`, and plain storage for the auxiliary registers.
+//!   (`DPL1`/`DPH1` and `DPS` in `AUXR1`), `P0`–`P4`, `TCON`, `TMOD`,
+//!   `T2CON`/`T2MOD`/`TH2`/`TL2`/`RCAP2L`/`RCAP2H`, `SCON`/`SBUF`, `PCON`,
+//!   `IE`, `IP`, `IPH`, `XICON`, `AUXR`, `WDT_CONTR`, and plain storage for
+//!   the auxiliary registers.
 //! * **Timers**: Timer 0/1 in modes 0/1/2 (and Timer 0 mode 3), with the
 //!   classic 12-oscillator-clock machine cycle, overflow flags, external
 //!   counter mode on `T0`/`T1`, and gate mode. Timer 2 supports auto-reload,
-//!   capture, and baud-generator modes with `TF2`/`EXF2`/`EXEN2`.
+//!   capture, baud-generator, up/down (`T2MOD.DCEN`, direction from `T2EX`)
+//!   and P1.0 clock-out (`T2MOD.T2OE`) modes with `TF2`/`EXF2`/`EXEN2`.
+//! * **Watchdog**: `WDT_CONTR` at `0xE1` (with the STC12 `0xC1` accepted as
+//!   an alias), SYSclk/12 clock, 8-bit prescaler feeding the 15-bit counter,
+//!   idle-mode gating through `IDLE_WDT`, software clear, and a warm reset
+//!   on overflow.
 //! * **UART**: modes 0–3, `TI`/`RI`, mode 1/3 baud from Timer 1 (`SMOD`) or
-//!   Timer 2, mode 2's fixed baud, frame timing measured in simulated cycles,
-//!   and a receive queue fed by [`Machine::write_console`].
-//! * **Interrupts**: vectors `0x0003`, `0x000B`, `0x0013`, `0x001B`, `0x0023`
-//!   and `0x002B`; `IE`/`IP` gating; the documented same-level polling order;
-//!   hardware flag clearing where the part does it; and the priority latch
-//!   restored by `RETI`.
-//! * **INT0/INT1** in falling-edge and low-level modes.
+//!   Timer 2, mode 2's fixed baud, `SM2` ninth-bit multiprocessor filtering
+//!   with `RB8`/`TB8`, frame timing measured in simulated cycles, and a
+//!   receive queue fed by [`Machine::write_console`] or [`Machine::push_rx`].
+//! * **Interrupts**: eight vectors (`0x0003`…`0x003B`, including INT2/INT3);
+//!   `IE`/`XICON` gating; four priority levels from `IPH`:IP (and
+//!   `XICON.PX2/PX3`); the documented same-level polling order; hardware flag
+//!   clearing where the part does it; and the priority latch restored by
+//!   `RETI`.
+//! * **INT0/INT1/INT2/INT3** in falling-edge and low-level modes, with
+//!   INT2/INT3 on `P4.3`/`P4.2`.
+//! * **Power management**: idle and power-down stopped by `PCON`, woken by an
+//!   enabled interrupt or by activity on `INT0`/`INT1`/`T0`/`T1`/`RXD`
+//!   (`INT2`/`INT3` included), as on the STC part.
 //!
 //! # Clock and cycles
 //!
@@ -40,9 +54,12 @@
 //! # GPIO numbering
 //!
 //! Board GPIO numbers are `port * 8 + bit`, so `P0.0` is GPIO 0, `P1.0` is
-//! GPIO 8, `P3.2` (`INT0`) is GPIO 26 and `P3.7` is GPIO 31. [`Machine::set_input`]
-//! and [`Machine::gpio_high`] use the same numbering, as does the board
-//! adapter. The special pins are:
+//! GPIO 8, `P3.2` (`INT0`) is GPIO 26 and `P3.7` is GPIO 31. P4 continues the
+//! scheme (`P4.0` is GPIO 32). [`Machine::set_input`] and
+//! [`Machine::gpio_high`] use the same numbering, as does the board adapter.
+//! P4 is only bonded on the 44-pin packages, so the PDIP-40 board does not
+//! break out INT2/INT3; a host drives them through [`Machine::set_input`]. The
+//! special pins are:
 //!
 //! | Pin | GPIO | Port bit |
 //! |-----|------|----------|
@@ -56,6 +73,8 @@
 //! | `RD` | 31 | `P3.7` |
 //! | `T2` | 8 | `P1.0` |
 //! | `T2EX` | 9 | `P1.1` |
+//! | `INT3` | 34 | `P4.2` |
+//! | `INT2` | 35 | `P4.3` |
 //!
 //! # Debug address map
 //!
@@ -63,6 +82,7 @@
 //!
 //! * `0x0000..0x1FFF` — code flash, the same addresses the program counter uses.
 //! * `0x2000..0x20FF` — internal RAM.
+//! * `0x2100..0x21FF` — on-chip auxiliary RAM.
 //! * `0x1_0000..0x1_FFFF` — XDATA.
 //!
 //! [`litz_board::Chip::debug_register_file`] is a fixed 33-word mapping:
@@ -80,7 +100,8 @@ pub use chip::{CPU_HZ, Stc89c52};
 pub use disasm::disassemble;
 pub use hex::{HexError, load_hex, looks_like_hex, parse_hex};
 pub use machine::{
-    CODE_SIZE, DEBUG_IRAM_BASE, DEBUG_XDATA_BASE, Fault, INT0_GPIO, INT1_GPIO, IRAM_SIZE,
-    LoadError, Machine, OSCILLATOR_CYCLES_PER_MACHINE, Stop, T0_GPIO, T1_GPIO, T2_GPIO, T2EX_GPIO,
-    VECTORS, XDATA_SIZE, ie, ip, parity, psw, scon, sfr, t2con, tcon,
+    AUX_RAM_SIZE, CODE_SIZE, DEBUG_IRAM_BASE, DEBUG_XDATA_BASE, DEBUG_XRAM_BASE, Fault, INT0_GPIO,
+    INT1_GPIO, INT2_GPIO, INT3_GPIO, IRAM_SIZE, LoadError, Machine, NUM_GPIO,
+    OSCILLATOR_CYCLES_PER_MACHINE, RXD_GPIO, Stop, T0_GPIO, T1_GPIO, T2_GPIO, T2EX_GPIO, VECTORS,
+    XDATA_SIZE, auxr, ie, ip, parity, psw, scon, sfr, t2con, t2mod, tcon, wdt, xicon,
 };

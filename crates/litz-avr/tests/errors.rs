@@ -143,7 +143,7 @@ fn resetting_and_rerunning_the_same_image_gives_the_same_state() {
     load_words(&mut machine, 0, &program);
     machine.boot();
 
-    assert_eq!(machine.run(6), Stop::Budget);
+    assert_eq!(machine.run(400), Stop::Budget);
     let first_regs = *machine.cpu().regs();
     let first_console = machine.take_console();
     assert_eq!(first_regs[16], 0x42, "the add retired before the budget");
@@ -155,7 +155,7 @@ fn resetting_and_rerunning_the_same_image_gives_the_same_state() {
     load_words(&mut machine, 0, &program);
     machine.boot();
 
-    assert_eq!(machine.run(6), Stop::Budget);
+    assert_eq!(machine.run(400), Stop::Budget);
     assert_eq!(
         *machine.cpu().regs(),
         first_regs,

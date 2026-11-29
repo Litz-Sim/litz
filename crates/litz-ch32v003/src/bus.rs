@@ -98,12 +98,40 @@ fn mapped(addr: u32) -> bool {
         || Block::locate(addr).is_some()
 }
 
+/// Extra cycles an SRAM access costs beyond the instruction's own cost.
+pub const SRAM_ACCESS_CYCLES: u64 = 1;
+/// Extra cycles an APB1/APB2 peripheral access costs through the AHB bridge.
+pub const APB_ACCESS_CYCLES: u64 = 2;
+/// Extra cycles a PPB access (PFIC, SysTick) costs.
+pub const AHB_ACCESS_CYCLES: u64 = 1;
+
+/// Flash wait states the part needs for a system clock.
+///
+/// The reference manual's table (and the latency field `FLASH_ACTLR`
+/// documents) gives zero wait states up to 24 MHz, one from 24 to 48 MHz and
+/// two above that. The model derives it from the clock the RCC has actually
+/// selected rather than from the register, so a firmware that forgets to
+/// program the latency still sees the silicon's cost.
+pub fn flash_wait_states(sysclk_hz: u64) -> u64 {
+    if sysclk_hz <= 24_000_000 {
+        0
+    } else if sysclk_hz <= 48_000_000 {
+        1
+    } else {
+        2
+    }
+}
+
 /// The core's view of memory.
 pub struct Memory {
     pub flash: Vec<u8>,
     pub sram: Vec<u8>,
     pub periph: Peripherals,
     pub flash_controller: FlashController,
+    /// Access latency charged since the machine last collected it. The core
+    /// asks for the total after each instruction, so a load or store stalls
+    /// exactly like the bus it went through.
+    stall: u64,
 }
 
 impl Default for Memory {
@@ -119,7 +147,33 @@ impl Memory {
             sram: vec![0; SRAM_SIZE],
             periph: Peripherals::new(),
             flash_controller: FlashController::new(),
+            stall: 0,
         }
+    }
+
+    /// The latency an access to `addr` adds to the current instruction.
+    fn access_latency(&self, addr: u32) -> u64 {
+        if (FLASH_BASE..FLASH_BASE + FLASH_SIZE as u32).contains(&addr) {
+            flash_wait_states(self.periph.rcc.sysclk_hz())
+        } else if (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u32).contains(&addr) {
+            SRAM_ACCESS_CYCLES
+        } else {
+            match Block::locate(addr) {
+                Some((Block::Pfic | Block::Systick, _)) => AHB_ACCESS_CYCLES,
+                Some(_) => APB_ACCESS_CYCLES,
+                None => 0,
+            }
+        }
+    }
+
+    fn charge(&mut self, addr: u32) {
+        self.stall = self.stall.saturating_add(self.access_latency(addr));
+    }
+
+    /// Take the bus latency accumulated since the last call, for the machine
+    /// to add to the instruction's own cycles.
+    pub fn take_access_cycles(&mut self) -> u64 {
+        std::mem::take(&mut self.stall)
     }
 
     /// Write a firmware image into flash at `offset`.
@@ -213,11 +267,13 @@ impl Memory {
 
 impl Bus for Memory {
     fn read8(&mut self, addr: u32) -> Result<u32, Fault> {
+        self.charge(addr);
         let word = self.read_word(addr & !3)?;
         Ok((word >> ((addr & 3) * 8)) & 0xff)
     }
 
     fn read16(&mut self, addr: u32) -> Result<u32, Fault> {
+        self.charge(addr);
         if addr & 1 != 0 {
             return Err(Fault::Alignment {
                 pc: 0,
@@ -230,6 +286,7 @@ impl Bus for Memory {
     }
 
     fn read32(&mut self, addr: u32) -> Result<u32, Fault> {
+        self.charge(addr);
         if addr & 3 != 0 {
             return Err(Fault::Alignment {
                 pc: 0,
@@ -241,6 +298,7 @@ impl Bus for Memory {
     }
 
     fn write8(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        self.charge(addr);
         if !mapped(addr) {
             return Err(Fault::Bus {
                 pc: 0,
@@ -259,6 +317,7 @@ impl Bus for Memory {
     }
 
     fn write16(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        self.charge(addr);
         if !mapped(addr) {
             return Err(Fault::Bus {
                 pc: 0,
@@ -285,6 +344,7 @@ impl Bus for Memory {
     }
 
     fn write32(&mut self, addr: u32, value: u32) -> Result<(), Fault> {
+        self.charge(addr);
         if addr & 3 != 0 {
             return Err(Fault::Alignment {
                 pc: 0,
@@ -330,6 +390,39 @@ mod tests {
         // A GPIO register the model does not interpret (LCKR is at 0x18).
         mem.write32(GPIOA_BASE + 0x18, 0x1234).unwrap();
         assert_eq!(mem.read32(GPIOA_BASE + 0x18).unwrap(), 0x1234);
+    }
+
+    #[test]
+    fn the_bus_charges_the_latency_of_each_region() {
+        use crate::peripherals::rcc::{ctlr, reg as rcc_reg};
+
+        let mut mem = Memory::new();
+        // At reset the RCC runs the 24 MHz HSI, so flash needs no wait state.
+        mem.read32(0x10).unwrap();
+        assert_eq!(mem.take_access_cycles(), 0, "flash at 24 MHz");
+        mem.read32(SRAM_BASE).unwrap();
+        assert_eq!(mem.take_access_cycles(), SRAM_ACCESS_CYCLES);
+        mem.read32(GPIOA_BASE).unwrap();
+        assert_eq!(mem.take_access_cycles(), APB_ACCESS_CYCLES);
+
+        // After the RCC selects the 48 MHz PLL, a flash access stalls once.
+        mem.periph
+            .rcc
+            .write(rcc_reg::CTLR, ctlr::HSION | ctlr::PLLON);
+        mem.periph.rcc.write(rcc_reg::CFGR0, 2); // SW = PLL, PLLMUL x2
+        mem.periph
+            .rcc
+            .tick(crate::peripherals::rcc::PLL_LOCK_CYCLES);
+        assert_eq!(mem.periph.rcc.sysclk_hz(), 48_000_000);
+        mem.read32(0x10).unwrap();
+        assert_eq!(mem.take_access_cycles(), 1, "one flash wait state");
+    }
+
+    #[test]
+    fn flash_wait_states_follow_the_system_clock() {
+        assert_eq!(flash_wait_states(24_000_000), 0);
+        assert_eq!(flash_wait_states(48_000_000), 1);
+        assert_eq!(flash_wait_states(72_000_000), 2);
     }
 
     #[test]

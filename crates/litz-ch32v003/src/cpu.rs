@@ -28,11 +28,11 @@
 //! the machine once the PFIC has chosen a source, and it reads the vector
 //! table through the same [`Bus`] the instructions use.
 //!
-//! The vector table lives at the base `mtvec` names, entry 0 is the reset
-//! vector and entry `n + 1` is interrupt source `n`, each entry a 32-bit
-//! address. That is the layout WCH's startup code lays down (a 32-bit word per
-//! entry) and it is what this model documents rather than the more usual
-//! RISC-V `mtvec` *mode 1* table of instructions.
+//! The vector table is WCH's: one 32-bit slot per vector number at
+//! `mtvec + 4 * n`, entry 0 holding `j handle_reset`, the core exceptions at
+//! 2, 3 and 12, and the peripheral sources from 16 (WWDG) to 38 (TIM2). The
+//! core starts at address zero, so the first entry is the jump into the
+//! startup code rather than a pointer the core loads.
 
 use core::fmt;
 
@@ -141,6 +141,12 @@ pub struct Core {
     /// two-bit priority range, so every source may pre-empt it.
     pub current_priority: u8,
     pub priority_stack: Vec<u8>,
+    /// Vector numbers entered and not yet returned from, so `mret` knows
+    /// which PFIC line stops being active.
+    pub trap_sources: Vec<u16>,
+    /// The vector number the last `mret` returned from, for the machine to
+    /// clear its PFIC active bit. `None` between traps.
+    pub returned_irq: Option<u16>,
 }
 
 impl Default for Core {
@@ -167,15 +173,18 @@ impl Core {
             waiting: false,
             current_priority: Self::NO_PRIORITY,
             priority_stack: Vec::new(),
+            trap_sources: Vec::new(),
+            returned_irq: None,
         }
     }
 
-    pub fn reset<B: Bus>(&mut self, bus: &mut B) -> Result<(), Fault> {
+    pub fn reset<B: Bus>(&mut self, _bus: &mut B) -> Result<(), Fault> {
         *self = Core::new();
-        // The CH32V003 has no stack pointer in hardware: entry 0 of the
-        // vector table is the first instruction's address and the startup code
-        // sets `sp` itself.
-        self.pc = bus.read32(0)? & !1;
+        // The CH32V003 has no stack pointer in hardware and entry 0 of the
+        // vector table is an instruction, not a pointer: WCH's startup places
+        // `j handle_reset` there, so the core starts at address zero and the
+        // jump takes it into the startup code, which sets `sp` itself.
+        self.pc = 0;
         Ok(())
     }
 
@@ -206,8 +215,9 @@ impl Core {
 
     /// Enter interrupt `irq` at `priority`, saving the interrupted pc.
     ///
-    /// The vector table entry for source `n` is at `mtvec + 4 * (n + 1)`; the
-    /// reset vector is entry 0.
+    /// The vector table entry for vector number `n` is at `mtvec + 4 * n`, the
+    /// layout WCH's startup uses: entry 0 is `j handle_reset`, core exceptions
+    /// sit at 2, 3 and 12, and the peripheral sources start at 16.
     pub fn enter_interrupt<B: Bus>(
         &mut self,
         bus: &mut B,
@@ -225,8 +235,9 @@ impl Core {
             | (3 << mstatus::MPP_SHIFT);
         self.waiting = false;
         let base = self.mtvec & !3;
-        self.pc = bus.read32(base.wrapping_add(4 * (u32::from(irq) + 1)))? & !1;
+        self.pc = bus.read32(base.wrapping_add(4 * u32::from(irq)))? & !1;
         self.priority_stack.push(self.current_priority);
+        self.trap_sources.push(irq);
         self.current_priority = priority;
         Ok(())
     }
@@ -234,11 +245,15 @@ impl Core {
     /// Leave a trap through `mret`.
     fn mret(&mut self) -> u64 {
         let mpie = self.mstatus & mstatus::MPIE != 0;
+        // There is no privilege level below machine mode, so the previous
+        // privilege field returns to M rather than to a non-existent U mode.
         self.mstatus = (self.mstatus & !(mstatus::MIE | mstatus::MPIE | mstatus::MPP_MASK))
             | if mpie { mstatus::MIE } else { 0 }
-            | mstatus::MPIE;
+            | mstatus::MPIE
+            | (3 << mstatus::MPP_SHIFT);
         self.pc = self.mepc & !1;
         self.current_priority = self.priority_stack.pop().unwrap_or(Self::NO_PRIORITY);
+        self.returned_irq = self.trap_sources.pop();
         self.waiting = false;
         2
     }
@@ -605,6 +620,7 @@ impl Core {
                 // C.ADDI / C.NOP
                 0b000 => {
                     let rd = usize::from((word >> 7) & 0x1f);
+                    self.check_reg(pc, "rd", rd)?;
                     let imm = sext(u32::from(((word >> 12) & 1) << 5 | ((word >> 2) & 0x1f)), 6);
                     if rd != 0 {
                         self.set_reg(rd, self.reg(rd).wrapping_add(imm));
@@ -621,6 +637,7 @@ impl Core {
                 // C.LI
                 0b010 => {
                     let rd = usize::from((word >> 7) & 0x1f);
+                    self.check_reg(pc, "rd", rd)?;
                     let imm = sext(u32::from(((word >> 12) & 1) << 5 | ((word >> 2) & 0x1f)), 6);
                     if rd != 0 {
                         self.set_reg(rd, imm);
@@ -630,6 +647,7 @@ impl Core {
                 // C.ADDI16SP / C.LUI
                 0b011 => {
                     let rd = usize::from((word >> 7) & 0x1f);
+                    self.check_reg(pc, "rd", rd)?;
                     if rd == 2 {
                         let raw = (u32::from((word >> 12) & 1) << 9)
                             | (u32::from((word >> 3) & 0x3) << 7)
@@ -645,6 +663,10 @@ impl Core {
                     } else if rd != 0 {
                         let raw =
                             (u32::from((word >> 12) & 1) << 5) | u32::from((word >> 2) & 0x1f);
+                        // A zero immediate is reserved rather than C.LUI x, 0.
+                        if raw == 0 {
+                            return Err(illegal);
+                        }
                         let imm = sext(raw << 12, 18);
                         self.set_reg(rd, imm);
                         Ok(1)
@@ -718,6 +740,7 @@ impl Core {
                 // C.SLLI
                 0b000 => {
                     let rd = usize::from((word >> 7) & 0x1f);
+                    self.check_reg(pc, "rd", rd)?;
                     if word & 0x1000 != 0 {
                         return Err(illegal);
                     }
@@ -732,6 +755,7 @@ impl Core {
                 // C.LWSP
                 0b010 => {
                     let rd = usize::from((word >> 7) & 0x1f);
+                    self.check_reg(pc, "rd", rd)?;
                     if rd == 0 {
                         return Err(illegal);
                     }
@@ -747,10 +771,18 @@ impl Core {
                 0b100 => {
                     let rd = usize::from((word >> 7) & 0x1f);
                     let rs2 = usize::from((word >> 2) & 0x1f);
+                    self.check_reg(pc, "rd", rd)?;
+                    self.check_reg(pc, "rs2", rs2)?;
                     match (word >> 12) & 0xf {
                         0b1000 => {
                             if rd == 0 {
-                                Err(illegal)
+                                if rs2 == 0 {
+                                    // C.JR with x0 is reserved.
+                                    Err(illegal)
+                                } else {
+                                    // C.MV x0, rs2 is a hint, not an error.
+                                    Ok(1)
+                                }
                             } else if rs2 == 0 {
                                 self.pc = self.reg(rd) & !1;
                                 Ok(2)
@@ -764,7 +796,8 @@ impl Core {
                                 if rs2 == 0 {
                                     Err(Fault::Halted { pc })
                                 } else {
-                                    Err(illegal)
+                                    // C.ADD x0, rs2 is a hint, not an error.
+                                    Ok(1)
                                 }
                             } else if rs2 == 0 {
                                 let target = self.reg(rd) & !1;
@@ -782,6 +815,7 @@ impl Core {
                 // C.SWSP
                 0b110 => {
                     let rs2 = usize::from((word >> 2) & 0x1f);
+                    self.check_reg(pc, "rs2", rs2)?;
                     let offset =
                         (u32::from((word >> 9) & 0xf) << 2) | (u32::from((word >> 7) & 0x3) << 6);
                     let addr = self.reg(2).wrapping_add(offset);
@@ -1101,5 +1135,45 @@ mod tests {
         assert_eq!(core.pc, 0x200);
         assert_ne!(core.mstatus & mstatus::MIE, 0);
         assert_eq!(core.current_priority, Core::NO_PRIORITY);
+    }
+
+    #[test]
+    fn mret_returns_to_machine_mode() {
+        let mut core = Core::new();
+        core.mstatus = mstatus::MPIE;
+        let mut bus = TestBus::new(&[0x3020_0073]);
+        core.pc = CODE;
+        assert_eq!(core.step(&mut bus), Ok(2));
+        assert_eq!(
+            (core.mstatus & mstatus::MPP_MASK) >> mstatus::MPP_SHIFT,
+            3,
+            "M-only core returns to M, not to a non-existent U mode"
+        );
+    }
+
+    #[test]
+    fn a_compressed_high_register_is_illegal_on_rv32e() {
+        // c.addi x16, 1
+        let mut bus = TestBus::new(&[]);
+        bus.write16(CODE, 0x0805).unwrap();
+        let mut core = core_at(CODE);
+        assert_eq!(
+            core.step(&mut bus),
+            Err(Fault::IllegalRegister {
+                pc: CODE,
+                field: "rd",
+                index: 16
+            })
+        );
+    }
+
+    #[test]
+    fn a_compressed_hint_is_not_an_illegal_instruction() {
+        // c.mv x0, x1: writing x0 is a hint.
+        let mut bus = TestBus::new(&[]);
+        bus.write16(CODE, 0x8006).unwrap();
+        let mut core = core_at(CODE);
+        assert_eq!(core.step(&mut bus), Ok(1));
+        assert_eq!(core.pc, 2);
     }
 }

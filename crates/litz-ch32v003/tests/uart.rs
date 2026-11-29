@@ -10,11 +10,11 @@ const USART: u32 = 0x4001_3800;
 
 fn boot(chip: &mut Ch32v003, program: &[u32]) {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, program);
     chip.load_image(ImageKind::Firmware, 0, &image.bytes())
         .unwrap();
-    assert_eq!(chip.boot().unwrap(), 0x10);
+    assert_eq!(chip.boot().unwrap(), 0, "the core starts at the table");
 }
 
 #[test]

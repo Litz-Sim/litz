@@ -4,7 +4,7 @@
 mod common;
 
 use common::Asm;
-use litz_8051::{INT0_GPIO, Machine, T0_GPIO, T2_GPIO, T2EX_GPIO, ie, scon, sfr, t2con, tcon};
+use litz_8051::{INT0_GPIO, Machine, T0_GPIO, T2_GPIO, T2EX_GPIO, ie, ip, scon, sfr, t2con, tcon};
 
 /// A machine whose code is NOPs, booted, so a test can program an SFR and
 /// spend known machine cycles.
@@ -132,6 +132,36 @@ fn the_high_priority_source_is_serviced_first() {
         machine.pc(),
         0x001B,
         "the high-priority Timer 1 wins even though Timer 0 polls first"
+    );
+}
+
+#[test]
+fn iph_adds_two_more_priority_levels() {
+    // The STC89C52RC pairs IPH with IP for four levels. Timer 0 at level 2
+    // (IPH.PT0 = 1) outranks Timer 1 at level 1 (IP.PT1 = 1), even though
+    // Timer 1 has the high bit of its level in IP.
+    let mut machine = nop_machine();
+    machine.write_sfr(sfr::IE, ie::EA | ie::ET0 | ie::ET1);
+    machine.write_sfr(sfr::IP, ip::PT1);
+    machine.write_sfr(sfr::IPH, ip::PT0);
+    machine.write_sfr(sfr::TCON, tcon::TF0 | tcon::TF1);
+    machine.step().unwrap();
+    assert_eq!(
+        machine.pc(),
+        0x000B,
+        "level 2 (IPH:IP = 10) beats level 1 (01)"
+    );
+
+    // Two requests at the same level still fall back to the polling order.
+    let mut machine = nop_machine();
+    machine.write_sfr(sfr::IE, ie::EA | ie::ET0 | ie::ET1);
+    machine.write_sfr(sfr::IPH, ip::PT1 | ip::PT0);
+    machine.write_sfr(sfr::TCON, tcon::TF0 | tcon::TF1);
+    machine.step().unwrap();
+    assert_eq!(
+        machine.pc(),
+        0x000B,
+        "Timer 0 polls first within an equal level"
     );
 }
 
@@ -313,6 +343,27 @@ fn timer2_captures_on_t2ex() {
     assert_eq!(machine.read_sfr(sfr::RCAP2H), 0x12);
     assert_eq!(machine.read_sfr(sfr::RCAP2L), 0x34);
     assert_ne!(machine.read_sfr(sfr::T2CON) & t2con::EXF2, 0);
+}
+
+#[test]
+fn timer2_baud_mode_raises_exf2_without_reloading() {
+    let mut machine = nop_machine();
+    machine.write_sfr(sfr::T2CON, t2con::TR2 | t2con::TCLK | t2con::EXEN2);
+    machine.write_sfr(sfr::RCAP2H, 0x12);
+    machine.write_sfr(sfr::RCAP2L, 0x34);
+    machine.write_sfr(sfr::TH2, 0x56);
+    machine.write_sfr(sfr::TL2, 0x78);
+
+    machine.set_input(T2EX_GPIO, true);
+    machine.set_input(T2EX_GPIO, false);
+
+    assert_ne!(
+        machine.read_sfr(sfr::T2CON) & t2con::EXF2,
+        0,
+        "the edge still raises EXF2 as an extra interrupt"
+    );
+    assert_eq!(machine.read_sfr(sfr::TH2), 0x56, "no reload in baud mode");
+    assert_eq!(machine.read_sfr(sfr::TL2), 0x78, "no reload in baud mode");
 }
 
 #[test]

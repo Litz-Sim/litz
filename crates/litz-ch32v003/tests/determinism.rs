@@ -11,7 +11,7 @@ fn program() -> Image {
     let [c1, c2] = li32(2, 0x2008); // UE | TE
     let [t1, t2] = li32(4, 0x4000_0000); // TIM2
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(
         0x10,
         &[

@@ -133,6 +133,7 @@ impl Machine {
 
         self.cpu = Core::new();
         let _ = self.cpu.reset(&mut self.mem);
+        self.mem.take_access_cycles();
         self.cycles = 0;
         self.fault = None;
         self.console.clear();
@@ -248,7 +249,7 @@ impl Machine {
         self.present_inputs();
         self.deliver_interrupt()?;
         if self.cpu.waiting {
-            if self.mem.periph.pfic.any_pending() {
+            if self.mem.periph.pfic.any_pending() || self.mem.periph.systick.irq() {
                 // A pending line wakes `wfi` even when interrupts are masked;
                 // the instruction after it runs next.
                 self.cpu.waiting = false;
@@ -257,7 +258,21 @@ impl Machine {
                 return Ok(1);
             }
         }
-        let cycles = self.cpu.step(&mut self.mem)?;
+        let instruction = self.cpu.step(&mut self.mem);
+        // `mret` may have left a handler this step; the active view drops it
+        // after the return, matching the hardware's IACTR.
+        if let Some(returned) = self.cpu.returned_irq.take() {
+            if returned >= irq::FIRST {
+                self.mem.periph.pfic.deactivate(returned);
+            }
+        }
+        // Charge the bus access latency the instruction's loads, stores and
+        // fetches went through. The cpu's own count is the pipeline cost.
+        let stall = self.mem.take_access_cycles();
+        let cycles = match instruction {
+            Ok(cycles) => cycles.saturating_add(stall),
+            Err(fault) => return Err(fault),
+        };
         if cycles == 0 {
             // `wfi` does not return cycles; the clock still has to move.
             self.advance(1);
@@ -270,6 +285,10 @@ impl Machine {
 
     /// Run until `budget` cycles have passed or something stops the core.
     pub fn run(&mut self, budget: u64) -> Stop {
+        // Latch the pads before deciding the core has nothing to do: a level
+        // the host changed since the last run must be able to wake `wfi`
+        // through an EXTI line instead of reporting [`Stop::Idle`] forever.
+        self.present_inputs();
         let start = self.cycles;
         while self.cycles - start < budget {
             if self.cycles > start
@@ -311,7 +330,9 @@ impl Machine {
     }
 
     fn any_pending(&self) -> bool {
-        self.mem.periph.pfic.any_pending()
+        // SysTick is core exception 12, not a PFIC line, so it is not in the
+        // pending mask; `wfi` still wakes on it.
+        self.mem.periph.pfic.any_pending() || self.mem.periph.systick.irq()
     }
 
     fn cycles_to_next_event(&self) -> Option<u64> {
@@ -323,7 +344,8 @@ impl Machine {
             periph.tim2.cycles_to_next(CPU_HZ, tim2_hz),
             periph.systick.cycles_to_next(),
             periph.iwdg.cycles_to_next(CPU_HZ),
-            periph.wwdg.cycles_to_next(),
+            periph.wwdg.cycles_to_next(CPU_HZ, periph.rcc.apb1_hz()),
+            periph.rcc.cycles_to_next_ready(),
         ]
         .into_iter()
         .flatten()
@@ -338,18 +360,27 @@ impl Machine {
                 .set_external(gpio, self.inputs.get(&gpio).copied());
         }
         self.mem.periph.sample_exti();
+        // Publish the external lines to the PFIC immediately, so an edge the
+        // host just drove is delivered before the next instruction rather
+        // than one instruction late, and so the idle path below can see it.
+        let exti = self.mem.periph.exti.irq();
+        self.mem.periph.pfic.set_line(irq::EXTI7_0, exti);
     }
 
     fn advance(&mut self, cycles: u64) {
         self.cycles += cycles;
+        // The oscillators settle against the same wall clock the core runs on,
+        // so a ready flag appears after the startup time the manual gives.
+        self.mem.periph.rcc.tick(cycles);
         let tim1_hz = self.mem.periph.rcc.timer_hz(self.mem.periph.rcc.apb2_hz());
         let tim2_hz = self.mem.periph.rcc.timer_hz(self.mem.periph.rcc.apb1_hz());
+        let pclk1_hz = self.mem.periph.rcc.apb1_hz();
         self.mem.periph.tim1.tick(cycles, tim1_hz, CPU_HZ);
         self.mem.periph.tim2.tick(cycles, tim2_hz, CPU_HZ);
         self.mem.periph.systick.tick(cycles);
         self.mem.periph.adc.tick(cycles);
         let iwdg = self.mem.periph.iwdg.tick(cycles, CPU_HZ);
-        let wwdg = self.mem.periph.wwdg.tick(cycles);
+        let wwdg = self.mem.periph.wwdg.tick(cycles, pclk1_hz, CPU_HZ);
         if iwdg || wwdg {
             self.reset_requested = true;
         }
@@ -373,7 +404,6 @@ impl Machine {
             (irq::I2C1_ER, periph.i2c.irq_error()),
             (irq::SPI1, periph.spi.irq()),
             (irq::ADC1, periph.adc.irq()),
-            (irq::SYSTICK, periph.systick.irq()),
             (irq::WWDG, periph.wwdg.irq()),
         ];
         for (source, high) in lines {
@@ -425,6 +455,16 @@ impl Machine {
         {
             self.mem.periph.pfic.acknowledge(source);
             self.cpu.enter_interrupt(&mut self.mem, source, priority)?;
+            // IACTR marks the source as in service until its handler returns.
+            self.mem.periph.pfic.activate(source);
+            return Ok(());
+        }
+        // SysTick is core exception 12. Its pending flag is the count flag the
+        // handler clears by reading `CTLR`, so the level is re-checked on the
+        // next instruction rather than acknowledged here. Priority 1 keeps a
+        // more urgent PFIC handler running to completion.
+        if self.cpu.current_priority > 1 && self.mem.periph.systick.irq() {
+            self.cpu.enter_interrupt(&mut self.mem, 12, 1)?;
         }
         Ok(())
     }
@@ -459,13 +499,14 @@ impl Machine {
 mod tests {
     use super::*;
 
-    /// Entry 0 is the reset vector; the code is `lui sp, 0x20000;
-    /// addi x1, x0, 1; addi x2, x0, 2; jal x0, 0` at 0x10.
+    /// Entry 0 is `j handle_reset`, as WCH's startup lays it out; the code is
+    /// `lui sp, 0x20000; addi x1, x0, 1; addi x2, x0, 2; jal x0, 0` at 0x10.
     fn machine() -> Machine {
         let mut machine = Machine::new();
         let program: [u32; 4] = [0x2000_0137, 0x0010_0093, 0x0020_0113, 0x0000_006f];
         let mut image = Vec::new();
-        image.extend_from_slice(&0x10u32.to_le_bytes());
+        // `jal x0, 0x10` from address zero.
+        image.extend_from_slice(&0x0100_006fu32.to_le_bytes());
         image.extend_from_slice(&[0u8; 12]);
         for word in program {
             image.extend_from_slice(&word.to_le_bytes());
@@ -478,7 +519,7 @@ mod tests {
     #[test]
     fn the_machine_runs_a_straight_line_program() {
         let mut machine = machine();
-        assert_eq!(machine.pc(), 0x10);
+        assert_eq!(machine.pc(), 0, "the table's first entry is a jump");
         let stop = machine.run(10);
         assert_eq!(stop, Stop::Budget);
         assert_eq!(machine.cpu.reg(1), 1);
@@ -491,8 +532,26 @@ mod tests {
         machine.run(4);
         assert_eq!(machine.cpu.reg(1), 1);
         machine.reset();
-        assert_eq!(machine.pc(), 0x10);
+        assert_eq!(machine.pc(), 0, "reset starts at the first table entry");
         assert_eq!(machine.cpu.reg(1), 0);
-        assert_eq!(machine.mem.flash[0x00], 0x10);
+        assert_eq!(machine.mem.flash[0x00], 0x6f, "`j handle_reset`");
+    }
+
+    #[test]
+    fn a_pad_edge_wakes_a_waiting_core() {
+        let mut machine = Machine::new();
+        // Two `nop`s where the woken core resumes; no reset vector is read here.
+        let nops = [0x13u8, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00];
+        machine.load_flash(0, &nops).unwrap();
+        // EXTI line 6 watches port C, rising edge, unmasked.
+        machine.mem.periph.afio.write(0x0c, 1 << 8);
+        machine.mem.periph.exti.write(0x00, 1 << 6);
+        machine.mem.periph.exti.write(0x08, 1 << 6);
+        machine.set_input(6, false);
+        machine.cpu.waiting = true;
+        assert_eq!(machine.run(2), Stop::Idle, "no edge yet");
+        machine.set_input(6, true);
+        assert_eq!(machine.run(2), Stop::Budget, "the host's edge woke it");
+        assert!(!machine.cpu.waiting, "wfi resumed on the pad edge");
     }
 }

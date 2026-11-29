@@ -1,16 +1,24 @@
-//! The PL011 UART: TX/RX FIFOs, baud divisors, line control and the maskable
-//! interrupt set.
+//! The PL011 UART: TX/RX FIFOs, baud divisors, the frame format `LCR_H`
+//! selects and the maskable interrupt set.
 //!
 //! A byte written to `DR` waits in the 16-entry transmit FIFO until the shifter
 //! takes it, then leaves one bit at a time at the baud rate `IBRD`/`FBRD`
-//! divide out of `clk_peri`. [`Uart::tx`] collects a byte once its stop bit has
-//! been on the line, which is when the host hears it, and [`Uart::line_level`]
-//! is the level the transmitter drives onto its pin — start bit, eight data
-//! bits low bit first, stop bit — so a scope on a UART pin sees the frame the
-//! console received. A byte the host pushes into [`Uart::rx`] is visible to the
-//! guest only while the receiver is enabled, which is what the real block
-//! does: bytes that arrive with `RXE` clear are lost; reception itself is not
-//! timed.
+//! divide out of `clk_peri`. [`Uart::tx`] collects a byte once its last stop
+//! bit has been on the line, which is when the host hears it, and
+//! [`Uart::line_level`] is the level the transmitter drives onto its pin. The
+//! frame is the one `LCR_H` asks for: a start bit, five to eight data bits low
+//! bit first, an even or odd parity bit when `PEN` is set, and one or two stop
+//! bits, so a scope on a UART pin decodes the frame a receiver is configured
+//! for. `LCR_H.BRK` holds the line low instead of sending.
+//!
+//! The receiver runs on the same clock and the same frame format: a byte the
+//! host puts on the wire ([`Uart::push_wire`]) reaches the receive FIFO only
+//! after every bit of its frame has occupied its period at the programmed baud
+//! rate. The parity and framing checks run on the sampled frame, so a wire that
+//! carries a bad parity bit or a missing stop bit raises `PE` or `FE` and is
+//! visible in `RSR`; [`Uart::push_wire_errors`] is the entry for a line that is
+//! not clean. A byte that completes while `RXE` is clear is lost, and a byte
+//! that lands on a full FIFO raises `OE`, which is what the real block does.
 
 use std::collections::VecDeque;
 
@@ -53,6 +61,66 @@ pub mod cr {
     pub const RXE: u32 = 1 << 9;
 }
 
+/// `LCR_H` bits: the frame format.
+pub mod lcr_h {
+    /// Send a break: hold the line low instead of transmitting.
+    pub const BRK: u32 = 1 << 0;
+    /// Parity enable.
+    pub const PEN: u32 = 1 << 1;
+    /// Even parity when set, odd when clear.
+    pub const EPS: u32 = 1 << 2;
+    /// Two stop bits rather than one.
+    pub const STP2: u32 = 1 << 3;
+    /// FIFO enable.
+    pub const FEN: u32 = 1 << 4;
+    /// Word length: 0..3 select five to eight data bits.
+    pub const WLEN_SHIFT: u32 = 5;
+    pub const WLEN_MASK: u32 = 3 << WLEN_SHIFT;
+}
+
+/// `RSR` bits, the errors of the byte at the head of the receive FIFO.
+pub mod rsr {
+    pub const FE: u32 = 1 << 0;
+    pub const PE: u32 = 1 << 1;
+    pub const BE: u32 = 1 << 2;
+    pub const OE: u32 = 1 << 3;
+}
+
+/// A byte on the receive line, with the errors a receiver would find in its
+/// frame.
+#[derive(Clone, Copy, Debug)]
+struct LineByte {
+    byte: u8,
+    errors: u32,
+}
+
+/// The frame `LCR_H` describes, resolved once per frame.
+#[derive(Clone, Copy, Debug)]
+struct Format {
+    data_bits: u32,
+    parity: bool,
+    even: bool,
+    two_stop: bool,
+}
+
+impl Format {
+    /// Bits in a frame: start, data, parity, stop.
+    fn frame_bits(self) -> u8 {
+        (1 + self.data_bits + u32::from(self.parity) + 1 + u32::from(self.two_stop)) as u8
+    }
+
+    fn data_mask(self) -> u8 {
+        ((1u16 << self.data_bits) - 1) as u8
+    }
+
+    /// The parity bit for `data` under this format.
+    fn parity_bit(self, data: u8) -> bool {
+        let ones = data.count_ones() & 1 == 1;
+        // Even parity makes the number of ones even; odd makes it odd.
+        if self.even { ones } else { !ones }
+    }
+}
+
 /// The 125 MHz peripheral clock the unit tests feed the divider.
 #[cfg(test)]
 const PERI_HZ: u32 = 125_000_000;
@@ -68,8 +136,8 @@ pub struct Uart {
     pub rx: VecDeque<u8>,
     /// The transmit FIFO: bytes the guest wrote, waiting for the shifter.
     wire: VecDeque<u8>,
-    /// The frame on the line, shifted out low bit first: a zero start bit,
-    /// eight data bits and a one stop bit.
+    /// The frame on the line, shifted out low bit first: the start bit, the
+    /// data bits, the optional parity bit and the stop bit(s).
     frame: u16,
     /// Bits of `frame` still to come, including the one on the line.
     frame_bits: u8,
@@ -77,10 +145,21 @@ pub struct Uart {
     frame_byte: u8,
     /// Cycles spent in the current bit of the frame.
     bit_cycles: u64,
+    /// Bytes the host has put on the line, waiting for the receiver.
+    line: VecDeque<LineByte>,
+    /// Bits of the incoming frame still to sample, and the byte it carries.
+    rx_bits: u8,
+    rx_byte: u8,
+    /// Errors the incoming frame carries, latched into `RSR` when it lands.
+    rx_errors: u32,
+    /// Cycles spent in the current receive bit.
+    rx_bit_cycles: u64,
     ibrd: u32,
     fbrd: u32,
+    /// The errors of the frames that have landed since `RSR` was last read.
+    rsr: u32,
     /// Latched raw interrupt status. Receive and transmit bits are refreshed
-    /// when their condition changes; error bits are not modelled and stay low.
+    /// when their condition changes; the error bits latch when a frame lands.
     ris: u32,
     ims: u32,
     /// A byte left the transmit FIFO since the interrupt was last
@@ -98,7 +177,7 @@ impl Default for Uart {
 
 impl Uart {
     pub fn new() -> Self {
-        Uart {
+        let mut uart = Uart {
             regs: RegisterFile::new(0x100 / 4),
             tx: Vec::new(),
             rx: VecDeque::new(),
@@ -107,12 +186,25 @@ impl Uart {
             frame_bits: 0,
             frame_byte: 0,
             bit_cycles: 0,
+            line: VecDeque::new(),
+            rx_bits: 0,
+            rx_byte: 0,
+            rx_errors: 0,
+            rx_bit_cycles: 0,
             ibrd: 0,
             fbrd: 0,
+            rsr: 0,
             ris: 0,
             ims: 0,
             tx_ready: false,
-        }
+        };
+        // The silicon resets to five data bits and no parity, which no board's
+        // console ever uses; every firmware that talks writes `LCR_H` first.
+        // The model starts at the eight-bit, one-stop frame those firmwares
+        // program so a channel that is only switched on still carries bytes,
+        // and `LCR_H` is live for a firmware that wants another format.
+        uart.regs.write(reg::LCR_H, 3 << lcr_h::WLEN_SHIFT);
+        uart
     }
 
     fn enabled(&self) -> bool {
@@ -129,6 +221,21 @@ impl Uart {
         cr & cr::UARTEN != 0 && cr & cr::RXE != 0
     }
 
+    /// The frame format `LCR_H` names.
+    fn format(&self) -> Format {
+        let lcr = self.regs.read(reg::LCR_H);
+        Format {
+            data_bits: 5 + ((lcr & lcr_h::WLEN_MASK) >> lcr_h::WLEN_SHIFT),
+            parity: lcr & lcr_h::PEN != 0,
+            even: lcr & lcr_h::EPS != 0,
+            two_stop: lcr & lcr_h::STP2 != 0,
+        }
+    }
+
+    fn break_set(&self) -> bool {
+        self.regs.read(reg::LCR_H) & lcr_h::BRK != 0
+    }
+
     fn framebuf(&self) -> u32 {
         let mut word = 0;
         if self.tx.is_empty() && self.wire.is_empty() {
@@ -143,7 +250,7 @@ impl Uart {
         if self.rx.len() >= FIFO_DEPTH {
             word |= 1 << 6; // RXFF
         }
-        if self.frame_bits != 0 || !self.wire.is_empty() {
+        if self.frame_bits != 0 || !self.wire.is_empty() || self.break_set() {
             word |= 1 << 3; // BUSY
         }
         word
@@ -184,7 +291,13 @@ impl Uart {
                     0
                 }
             }
-            reg::RSR_ECR => 0,
+            reg::RSR_ECR => {
+                // The errors belong to the frame at the head of the FIFO and
+                // clear when a firmware reads them.
+                let value = self.rsr;
+                self.rsr = 0;
+                value
+            }
             reg::FR => self.framebuf(),
             reg::IBRD => self.ibrd,
             reg::FBRD => self.fbrd,
@@ -247,13 +360,121 @@ impl Uart {
     /// independently of `clk_sys` — which is what MicroPython does.
     pub fn tick(&mut self, cycles: u64, sys_hz: u32, peri_hz: u32) {
         self.shift(cycles, sys_hz, peri_hz);
+        self.receive(cycles, sys_hz, peri_hz);
         self.refresh_tx();
     }
 
+    /// Put bytes on the receive line. Each spends its frame's bit periods on the
+    /// wire before the receiver hands it to the FIFO.
+    pub fn push_wire(&mut self, bytes: &[u8]) {
+        self.line
+            .extend(bytes.iter().map(|&byte| LineByte { byte, errors: 0 }));
+    }
+
+    /// Put a byte on the wire with the errors its frame will show: `rsr::PE`
+    /// for a parity bit that disagrees with the data, `rsr::FE` for a missing
+    /// stop bit, `rsr::BE` for a break.
+    pub fn push_wire_errors(&mut self, byte: u8, errors: u32) {
+        let errors = errors & (rsr::FE | rsr::PE | rsr::BE);
+        self.line.push_back(LineByte { byte, errors });
+    }
+
+    /// Clock the receiver over `cycles`, delivering every frame whose stop bit
+    /// has finished.
+    fn receive(&mut self, cycles: u64, sys_hz: u32, peri_hz: u32) {
+        let per_bit = self.cycles_per_bit(sys_hz, peri_hz);
+        let mut left = cycles;
+        loop {
+            if self.rx_bits == 0 {
+                let Some(frame) = self.line.front().copied() else {
+                    self.rx_bit_cycles = 0;
+                    return;
+                };
+                self.line.pop_front();
+                let format = self.format();
+                self.rx_byte = frame.byte & format.data_mask();
+                self.rx_errors = frame.errors;
+                // Start bit, the data bits, parity, stop bit(s).
+                self.rx_bits = format.frame_bits();
+                self.rx_bit_cycles = 0;
+            }
+            let until_next = per_bit - self.rx_bit_cycles;
+            if left < until_next {
+                self.rx_bit_cycles += left;
+                return;
+            }
+            left -= until_next;
+            self.rx_bit_cycles = 0;
+            self.rx_bits -= 1;
+            if self.rx_bits == 0 {
+                self.deliver_rx();
+            }
+        }
+    }
+
+    /// Move a finished frame into the receive FIFO, or drop it when the
+    /// receiver is off.
+    fn deliver_rx(&mut self) {
+        if !self.rx_enabled() {
+            return;
+        }
+        if self.rx.len() >= FIFO_DEPTH {
+            // The FIFO keeps the oldest bytes and reports the overrun.
+            self.ris |= irq::OEIM;
+            self.rsr |= rsr::OE;
+            self.rx.pop_front();
+        }
+        // A break delivers a zero for the byte the line never carried.
+        let byte = if self.rx_errors & rsr::BE != 0 {
+            0
+        } else {
+            self.rx_byte
+        };
+        self.rx.push_back(byte);
+        if self.rx_errors != 0 {
+            self.rsr |= self.rx_errors;
+            let lines = [
+                (rsr::FE, irq::FEIM),
+                (rsr::PE, irq::PEIM),
+                (rsr::BE, irq::BEIM),
+            ];
+            for (error, line) in lines {
+                if self.rx_errors & error != 0 {
+                    self.ris |= line;
+                }
+            }
+        }
+        self.refresh_rx();
+    }
+
     /// The level the transmitter drives onto its pin: high between frames,
-    /// which is the stop bit and the idle line.
+    /// which is the stop bit and the idle line, and low for the whole of a
+    /// `LCR_H.BRK` break.
     pub fn line_level(&self) -> bool {
+        if self.break_set() {
+            return false;
+        }
         self.frame_bits == 0 || self.frame & 1 != 0
+    }
+
+    /// Lay `byte` into a frame of the current format, lowest bit first.
+    fn load_frame(&mut self, byte: u8) {
+        let format = self.format();
+        let data = byte & format.data_mask();
+        let mut frame = u16::from(data) << 1;
+        let mut bit = 1 + u32::from(format.data_bits);
+        if format.parity {
+            frame |= u16::from(format.parity_bit(data)) << bit;
+            bit += 1;
+        }
+        frame |= 1 << bit;
+        if format.two_stop {
+            frame |= 1 << (bit + 1);
+        }
+        self.frame = frame;
+        self.frame_bits = format.frame_bits();
+        self.frame_byte = byte;
+        self.bit_cycles = 0;
     }
 
     /// Clock the current frame out over `cycles`, starting the next queued
@@ -263,18 +484,19 @@ impl Uart {
         let mut left = cycles;
         loop {
             if self.frame_bits == 0 {
-                // Draining the FIFO needs the transmitter on; a frame already
-                // in the shifter always finishes.
-                let Some(byte) = self.wire.front().copied().filter(|_| self.tx_enabled()) else {
+                // Draining the FIFO needs the transmitter on and no break
+                // asserted; a frame already in the shifter always finishes.
+                let Some(byte) = self
+                    .wire
+                    .front()
+                    .copied()
+                    .filter(|_| self.tx_enabled() && !self.break_set())
+                else {
                     self.bit_cycles = 0;
                     return;
                 };
                 self.wire.pop_front();
-                // Start bit, the byte low bit first, stop bit.
-                self.frame_byte = byte;
-                self.frame = 0x200 | (u16::from(byte) << 1);
-                self.frame_bits = 10;
-                self.bit_cycles = 0;
+                self.load_frame(byte);
             }
             let until_next = per_bit - self.bit_cycles;
             if left < until_next {
@@ -363,9 +585,10 @@ impl Uart {
         self.rx_enabled()
     }
 
-    /// How many bytes the receive FIFO takes before it is full.
+    /// How many bytes the receive FIFO takes before it is full. Bytes already on
+    /// the wire are committed to arriving, so they count against the room.
     pub fn receive_room(&self) -> usize {
-        FIFO_DEPTH.saturating_sub(self.rx.len())
+        FIFO_DEPTH.saturating_sub(self.rx.len() + self.line.len())
     }
 }
 
@@ -434,6 +657,35 @@ mod tests {
         assert_eq!(uart.tx, b"A", "the host hears the byte after the stop bit");
         assert!(uart.line_level());
         assert_eq!(uart.read(reg::FR) & (1 << 3), 0, "BUSY drops when idle");
+    }
+
+    #[test]
+    fn the_receiver_takes_a_byte_only_after_its_frame() {
+        let mut uart = enabled_tx_rx();
+        // IBRD 1: one bit every 16 peripheral cycles.
+        uart.write(reg::IBRD, 1);
+        uart.push_wire(b"AB");
+
+        uart.tick(10 * 16 - 1, PERI_HZ, PERI_HZ);
+        assert!(uart.rx.is_empty(), "the stop bit has not finished");
+        uart.tick(1, PERI_HZ, PERI_HZ);
+        assert_eq!(
+            uart.rx.iter().copied().collect::<Vec<_>>(),
+            b"A",
+            "the first frame lands"
+        );
+        uart.tick(10 * 16, PERI_HZ, PERI_HZ);
+        assert_eq!(uart.rx.iter().copied().collect::<Vec<_>>(), b"AB");
+    }
+
+    #[test]
+    fn a_disabled_receiver_drops_a_completed_frame() {
+        let mut uart = Uart::new();
+        uart.write(reg::CR, cr::UARTEN | cr::TXE);
+        uart.write(reg::IBRD, 1);
+        uart.push_wire(b"x");
+        uart.tick(10 * 16, PERI_HZ, PERI_HZ);
+        assert!(uart.rx.is_empty(), "RXE is clear, so the byte is lost");
     }
 
     #[test]
@@ -524,6 +776,92 @@ mod tests {
         uart.write(reg::IBRD, 1);
         uart.write(reg::FBRD, 0);
         assert_eq!(uart.baud_hz(u64::from(PERI_HZ)), 7_812_500);
+    }
+
+    #[test]
+    fn parity_and_two_stop_bits_extend_the_frame() {
+        let mut uart = enabled_tx_rx();
+        uart.write(reg::IBRD, 1);
+        // Odd parity and two stop bits: ten bits become twelve.
+        uart.write(
+            reg::LCR_H,
+            (3 << lcr_h::WLEN_SHIFT) | lcr_h::PEN | lcr_h::STP2,
+        );
+        // 'A' is 0x41, two bits set, so an odd frame needs the parity bit high.
+        uart.write(reg::DR, u32::from(b'A'));
+
+        uart.tick(1, PERI_HZ, PERI_HZ);
+        assert!(!uart.line_level(), "start bit");
+        let mut levels = Vec::new();
+        for _ in 0..12 {
+            uart.tick(16, PERI_HZ, PERI_HZ);
+            levels.push(uart.line_level());
+        }
+        // data bits 1,0,0,0,0,0,1,0, then parity 1, then two stop bits.
+        assert_eq!(
+            levels,
+            vec![
+                true, false, false, false, false, false, true, false, true, true, true, true
+            ]
+        );
+        assert_eq!(uart.tx, b"A", "the host hears the byte after both stops");
+    }
+
+    #[test]
+    fn a_five_bit_frame_carries_only_its_low_bits() {
+        let mut uart = enabled_tx_rx();
+        uart.write(reg::IBRD, 1);
+        uart.write(reg::LCR_H, 0); // WLEN 0: five data bits, no parity.
+        uart.write(reg::DR, u32::from(b'A')); // 0x41 -> 0b00001
+
+        // Seven bits per frame: start, five data, stop.
+        uart.tick(7 * 16 - 1, PERI_HZ, PERI_HZ);
+        assert!(uart.tx.is_empty());
+        uart.tick(1, PERI_HZ, PERI_HZ);
+        assert_eq!(uart.tx, b"A", "the host still gets the byte it wrote");
+
+        uart.push_wire(&[b'A']);
+        uart.tick(6 * 16, PERI_HZ, PERI_HZ);
+        assert!(uart.rx.is_empty(), "the five-bit frame is still arriving");
+        uart.tick(16, PERI_HZ, PERI_HZ);
+        assert_eq!(
+            uart.rx.front().copied(),
+            Some(0x01),
+            "only the five data bits cross the wire"
+        );
+    }
+
+    #[test]
+    fn a_bad_frame_raises_its_error_bit() {
+        let mut uart = enabled_tx_rx();
+        uart.write(reg::IBRD, 1);
+        uart.write(reg::IMS, irq::PEIM | irq::FEIM | irq::BEIM);
+        uart.push_wire_errors(b'A', rsr::PE);
+        uart.tick(10 * 16, PERI_HZ, PERI_HZ);
+
+        assert_ne!(uart.read(reg::RIS) & irq::PEIM, 0);
+        assert_eq!(uart.read(reg::RSR_ECR), rsr::PE, "RSR names the error");
+        assert_eq!(uart.read(reg::RSR_ECR), 0, "reading RSR clears it");
+        uart.write(reg::ICR, irq::PEIM);
+        assert!(!uart.irq(), "the interrupt clears with ICR");
+        assert_eq!(uart.rx.front().copied(), Some(b'A'), "the byte still lands");
+    }
+
+    #[test]
+    fn a_break_holds_the_line_low_and_holds_the_fifo() {
+        let mut uart = enabled_tx_rx();
+        uart.write(reg::IBRD, 1);
+        uart.write(reg::LCR_H, (3 << lcr_h::WLEN_SHIFT) | lcr_h::BRK);
+        uart.write(reg::DR, u32::from(b'z'));
+        uart.tick(10 * 16, PERI_HZ, PERI_HZ);
+
+        assert!(!uart.line_level(), "a break is a low line");
+        assert!(uart.tx.is_empty(), "no frame starts while the break holds");
+        uart.write(reg::LCR_H, 3 << lcr_h::WLEN_SHIFT);
+        uart.tick(1, PERI_HZ, PERI_HZ);
+        assert!(!uart.line_level(), "the held byte starts now");
+        uart.tick(9 * 16 + 15, PERI_HZ, PERI_HZ);
+        assert_eq!(uart.tx, b"z");
     }
 
     #[test]

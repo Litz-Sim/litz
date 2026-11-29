@@ -1,12 +1,18 @@
 //! The ADC: a 4-channel 12-bit successive-approximation converter with a
 //! temperature sensor and a byte-wide FIFO.
 //!
-//! A conversion is instantaneous once started: `START_ONCE` clears, the result
-//! appears in `RESULT`, and the sample is pushed into the four-entry FIFO when
-//! `FCS.EN` is set. `READY` stays high because there is never a conversion in
-//! flight. `START_MANY` converts once per [`Adc::tick`], which is fast enough
-//! that a firmware polling the FIFO sees samples appear without the model
-//! having to invent an ADC clock.
+//! A conversion runs for 96 ADC clocks, as the SAR does: the input is sampled
+//! when the conversion starts, `CS.READY` reads low until the result lands in
+//! `RESULT`, and the sample enters the FIFO at that moment. `START_ONCE`
+//! converts one channel and clears itself; `START_MANY` starts the next
+//! conversion as the previous one finishes, so a firmware polling the FIFO
+//! sees one sample every 96 ADC clocks.
+//!
+//! The ADC clock is `clk_peri` divided by `DIV + 1`, and the chip's system
+//! clock drives `clk_peri` at whatever `clk_adc` divisor the firmware chose, so
+//! [`Adc::tick`] takes both rates and converts the core's cycles into ADC
+//! clocks exactly, including a `DIV` that is not a round number of system
+//! cycles.
 //!
 //! The host supplies the voltage per channel in microvolts through
 //! [`Adc::set_input`]. A full-scale 3.3 V input reads 4095; the conversion is
@@ -57,6 +63,17 @@ pub const REFERENCE_UV: u64 = 3_300_000;
 pub const CHANNELS: usize = 5;
 /// The FIFO holds four samples.
 const FIFO_DEPTH: usize = 4;
+/// One conversion takes 96 ADC clocks, the SAR's fixed conversion time.
+pub const CONVERSION_CLOCKS: u32 = 96;
+
+/// A conversion the SAR has started and not finished.
+#[derive(Clone, Copy, Debug)]
+struct Conversion {
+    /// The input latched when the conversion started.
+    sample: u16,
+    /// ADC clocks still to run.
+    clocks_left: u32,
+}
 
 #[derive(Debug)]
 pub struct Adc {
@@ -69,6 +86,12 @@ pub struct Adc {
     inputs: [u32; CHANNELS],
     overrun: bool,
     start_many: bool,
+    /// The conversion in flight, if any.
+    conversion: Option<Conversion>,
+    /// Fractional ADC clocks: system cycles × `clk_peri`, so a `clk_adc`
+    /// period that is not a whole number of system cycles still advances at
+    /// the right rate.
+    clock_acc: u64,
 }
 
 impl Default for Adc {
@@ -89,6 +112,8 @@ impl Adc {
             inputs: [0; CHANNELS],
             overrun: false,
             start_many: false,
+            conversion: None,
+            clock_acc: 0,
         }
     }
 
@@ -108,13 +133,57 @@ impl Adc {
         (((self.fcs & fcs::THRESH_MASK) >> fcs::THRESH_SHIFT) as usize) + 1
     }
 
+    fn enabled(&self) -> bool {
+        self.cs & cs::EN != 0
+    }
+
+    /// Start a conversion, latching the channel's input now. A conversion
+    /// already in flight keeps the result it will deliver.
+    fn start(&mut self) {
+        if self.conversion.is_some() || !self.enabled() {
+            return;
+        }
+        let channel = ((self.cs & cs::AINSEL_MASK) >> cs::AINSEL_SHIFT) as usize;
+        let microvolts = self.inputs.get(channel).copied().unwrap_or(0);
+        let sample = (u64::from(microvolts) * 4095 / REFERENCE_UV).min(4095);
+        self.conversion = Some(Conversion {
+            sample: sample as u16,
+            clocks_left: CONVERSION_CLOCKS,
+        });
+    }
+
+    /// Finish the conversion in flight: the result becomes readable and the
+    /// sample enters the FIFO.
+    fn finish(&mut self) {
+        let Some(conversion) = self.conversion.take() else {
+            return;
+        };
+        self.result = conversion.sample;
+        if self.fcs & fcs::EN != 0 {
+            let value = if self.fcs & fcs::SHIFT != 0 {
+                self.result >> 4
+            } else {
+                self.result
+            };
+            if self.fifo.len() >= FIFO_DEPTH {
+                self.overrun = true;
+                self.fifo.pop_front();
+            }
+            self.fifo.push_back(value);
+        }
+    }
+
     pub fn read(&mut self, off: u32) -> u32 {
         match off {
             reg::CS => {
-                // Conversions finish in the same cycle, so the block is always
-                // ready.
+                // START_ONCE is a command, not state; READY follows the SAR.
+                let ready = if self.conversion.is_none() {
+                    cs::READY
+                } else {
+                    0
+                };
                 self.cs & !(cs::START_ONCE | cs::READY | cs::ERR)
-                    | cs::READY
+                    | ready
                     | if self.overrun { cs::ERR } else { 0 }
             }
             reg::RESULT => u32::from(self.result),
@@ -131,9 +200,12 @@ impl Adc {
                 self.cs = value & !(cs::START_ONCE | cs::START_MANY | cs::READY | cs::ERR);
                 let enabled = self.cs & cs::EN != 0;
                 if enabled && value & cs::START_ONCE != 0 {
-                    self.convert();
+                    self.start();
                 }
                 self.start_many = enabled && value & cs::START_MANY != 0;
+                if self.start_many {
+                    self.start();
+                }
             }
             reg::RESULT => {}
             reg::FCS => {
@@ -144,38 +216,52 @@ impl Adc {
                 }
             }
             reg::FIFO => {}
-            reg::DIV => self.div = value & 0xffff,
+            reg::DIV => {
+                self.div = value & 0xffff;
+                // A new divider applies to the conversion that is already
+                // running, because the SAR counts its own clock.
+                self.clock_acc = 0;
+            }
             off => self.regs.write(off, value),
         }
     }
 
-    pub fn tick(&mut self, _cycles: u64) {
-        if self.start_many && self.cs & cs::EN != 0 {
-            self.convert();
+    /// Advance the converter by `cycles` of the system clock.
+    pub fn tick(&mut self, cycles: u64, sys_hz: u32, peri_hz: u32) {
+        if self.conversion.is_none() && self.start_many {
+            self.start();
         }
+        let Some(mut conversion) = self.conversion else {
+            return;
+        };
+        // One ADC clock is (DIV + 1) peripheral clocks, and one peripheral
+        // clock is sys_hz / peri_hz system cycles.
+        let divisor = u64::from(self.div) + 1;
+        let peri = u64::from(peri_hz.max(1));
+        let threshold = u64::from(sys_hz.max(1)).saturating_mul(divisor);
+        self.clock_acc = self.clock_acc.saturating_add(cycles.saturating_mul(peri));
+        while conversion.clocks_left > 0 && self.clock_acc >= threshold {
+            self.clock_acc -= threshold;
+            conversion.clocks_left -= 1;
+            if conversion.clocks_left == 0 {
+                self.conversion = Some(conversion);
+                self.finish();
+                if self.start_many {
+                    self.start();
+                }
+                return;
+            }
+        }
+        self.conversion = Some(conversion);
     }
 
     pub fn irq(&self) -> bool {
         self.overrun || self.fifo.len() >= self.threshold()
     }
 
-    fn convert(&mut self) {
-        let channel = ((self.cs & cs::AINSEL_MASK) >> cs::AINSEL_SHIFT) as usize;
-        let microvolts = self.inputs.get(channel).copied().unwrap_or(0);
-        let sample = (u64::from(microvolts) * 4095 / REFERENCE_UV).min(4095);
-        self.result = sample as u16;
-        if self.fcs & fcs::EN != 0 {
-            let value = if self.fcs & fcs::SHIFT != 0 {
-                self.result >> 4
-            } else {
-                self.result
-            };
-            if self.fifo.len() >= FIFO_DEPTH {
-                self.overrun = true;
-                self.fifo.pop_front();
-            }
-            self.fifo.push_back(value);
-        }
+    /// Whether a conversion is in flight, which is what `CS.READY` reports.
+    pub fn busy(&self) -> bool {
+        self.conversion.is_some()
     }
 }
 
@@ -183,11 +269,22 @@ impl Adc {
 mod tests {
     use super::*;
 
+    /// One ADC clock per system clock: `clk_peri` equals `clk_sys`, no divide.
+    fn tick(adc: &mut Adc, cycles: u64) {
+        adc.tick(cycles, 1, 1);
+    }
+
     #[test]
     fn conversion_scales_to_twelve_bits() {
         let mut adc = Adc::new();
         adc.set_input(0, 1_650_000);
         adc.write(reg::CS, cs::EN | cs::START_ONCE);
+        assert_eq!(adc.read(reg::CS) & cs::READY, 0, "the SAR is running");
+        assert_eq!(adc.read(reg::RESULT), 0, "the old result still reads back");
+
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS) - 1);
+        assert_eq!(adc.read(reg::RESULT), 0, "one clock short");
+        tick(&mut adc, 1);
         assert_eq!(adc.read(reg::RESULT), 2047);
         assert_eq!(adc.read(reg::CS) & cs::START_ONCE, 0);
         assert_ne!(adc.read(reg::CS) & cs::READY, 0);
@@ -199,9 +296,11 @@ mod tests {
         adc.set_input(0, 0);
         adc.set_input(3, 3_300_000);
         adc.write(reg::CS, cs::EN | (3 << cs::AINSEL_SHIFT) | cs::START_ONCE);
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS));
         assert_eq!(adc.read(reg::RESULT), 4095);
 
         adc.write(reg::CS, cs::EN | (0 << cs::AINSEL_SHIFT) | cs::START_ONCE);
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS));
         assert_eq!(adc.read(reg::RESULT), 0);
     }
 
@@ -211,8 +310,10 @@ mod tests {
         adc.set_input(0, 1_000_000);
         adc.write(reg::FCS, fcs::EN | (1 << fcs::THRESH_SHIFT));
         adc.write(reg::CS, cs::EN | cs::START_ONCE);
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS));
         assert!(!adc.irq(), "one sample is below a threshold of two");
         adc.write(reg::CS, cs::EN | cs::START_ONCE);
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS));
         assert!(adc.irq());
         assert_eq!(adc.read(reg::FIFO), 1240);
         assert_ne!(adc.read(reg::FIFO), 0);
@@ -225,6 +326,63 @@ mod tests {
         adc.set_input(1, 3_300_000);
         adc.write(reg::FCS, fcs::EN | fcs::SHIFT);
         adc.write(reg::CS, cs::EN | (1 << cs::AINSEL_SHIFT) | cs::START_ONCE);
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS));
         assert_eq!(adc.read(reg::FIFO), 255);
+    }
+
+    #[test]
+    fn start_many_converts_once_per_conversion_time() {
+        let mut adc = Adc::new();
+        adc.set_input(0, 3_300_000);
+        adc.write(reg::FCS, fcs::EN);
+        adc.write(reg::CS, cs::EN | cs::START_MANY);
+
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS) - 1);
+        assert_eq!(
+            adc.read(reg::FIFO),
+            0,
+            "no sample before the conversion ends"
+        );
+        tick(&mut adc, 1);
+        assert_eq!(adc.read(reg::FIFO), 4095);
+
+        // The next conversion starts as the first one finishes.
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS));
+        assert_eq!(adc.read(reg::FIFO), 4095);
+
+        // Clearing START_MANY lets the conversion in flight finish and stops.
+        adc.write(reg::CS, cs::EN);
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS));
+        let _ = adc.read(reg::FIFO);
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS) * 4);
+        assert_eq!(adc.read(reg::FIFO), 0, "no further conversions");
+    }
+
+    #[test]
+    fn the_divider_stretches_a_conversion() {
+        let mut adc = Adc::new();
+        adc.write(reg::DIV, 1);
+        adc.write(reg::CS, cs::EN | cs::START_ONCE);
+        // DIV 1 means two system cycles per ADC clock here.
+        tick(&mut adc, u64::from(CONVERSION_CLOCKS) * 2 - 1);
+        assert!(adc.busy());
+        tick(&mut adc, 1);
+        assert!(!adc.busy());
+    }
+
+    #[test]
+    fn a_fifth_sample_overruns_the_four_entry_fifo() {
+        let mut adc = Adc::new();
+        adc.set_input(0, 0);
+        adc.write(reg::FCS, fcs::EN);
+        for _ in 0..5 {
+            adc.write(reg::CS, cs::EN | cs::START_ONCE);
+            tick(&mut adc, u64::from(CONVERSION_CLOCKS));
+        }
+        assert_ne!(adc.read(reg::FCS) & fcs::ERR, 0, "the overrun is sticky");
+        assert_ne!(adc.read(reg::CS) & cs::ERR, 0);
+        // Clearing FCS.ERR drops it.
+        adc.write(reg::FCS, fcs::EN | fcs::ERR);
+        assert_eq!(adc.read(reg::FCS) & fcs::ERR, 0);
     }
 }

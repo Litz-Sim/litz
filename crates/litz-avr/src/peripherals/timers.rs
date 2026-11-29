@@ -299,7 +299,7 @@ impl Timer {
             Some(TimerKind::HighSpeed4) => match channel {
                 0 => (self.tccr_a >> 6) & 0x03,
                 1 => (self.tccr_a >> 4) & 0x03,
-                2 => (self.tccr_c >> 2) & 0x03, // COM4D
+                2 => (self.tccr_c >> 6) & 0x03, // COM4D
                 _ => 0,
             },
             None => 0,
@@ -496,6 +496,45 @@ impl Timer {
             return None;
         }
         self.oc_level(channel)
+    }
+
+    /// The Timer4 dead-time generator's delay, in timer clocks. `TCCR4B`'s
+    /// `DTPS1:0` selects 1, 2, 4 or 8 clocks; zero for every other timer.
+    pub fn dead_time(&self) -> u16 {
+        if self.kind() != Some(TimerKind::HighSpeed4) {
+            return 0;
+        }
+        1 << ((self.tccr_b >> 4) & 0x03)
+    }
+
+    /// Whether Timer4's complementary outputs are enabled (`TCCR4E.ENHC4`).
+    pub fn complementary_enabled(&self) -> bool {
+        self.kind() == Some(TimerKind::HighSpeed4) && self.tccr_e & 0x40 != 0
+    }
+
+    /// The level the inverted output `~OCxn` carries, or `None` when the
+    /// complementary stage is off. Around each switching edge the dead-time
+    /// generator holds both outputs low for [`Timer::dead_time`] clocks, so the
+    /// pair can never be high together.
+    pub fn oc_complementary_level_of(&self, channel: usize) -> Option<bool> {
+        if channel > 1 || !self.complementary_enabled() {
+            return None;
+        }
+        let level = self.oc_level(channel)?;
+        let dead = self.dead_time();
+        let ocr = self.output_register(channel);
+        let near_switch = self.count.abs_diff(ocr) < dead || self.count < dead;
+        Some(if near_switch { false } else { !level })
+    }
+
+    /// Level the timer wants on `OCxA`'s complementary pin.
+    pub fn oc_a_complementary_level(&self) -> Option<bool> {
+        self.oc_complementary_level_of(0)
+    }
+
+    /// Level the timer wants on `OCxB`'s complementary pin.
+    pub fn oc_b_complementary_level(&self) -> Option<bool> {
+        self.oc_complementary_level_of(1)
     }
 
     /// Level the timer wants on `OCxA`.

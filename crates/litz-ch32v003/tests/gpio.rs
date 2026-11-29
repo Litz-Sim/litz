@@ -36,7 +36,7 @@ fn diagram(connections: &[&str], parts: &[&str]) -> String {
 
 fn boot(chip: &mut Ch32v003, program: &[u32]) {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, program);
     chip.load_image(ImageKind::Firmware, 0, &image.bytes())
         .unwrap();

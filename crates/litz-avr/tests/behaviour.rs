@@ -57,7 +57,8 @@ fn a_store_to_sram_reads_back_through_ld() {
     load_words(&mut machine, 0, &[0xe402, 0xe0a0, 0xe0b1, 0x930c, 0x911c]);
     machine.boot();
 
-    assert_eq!(machine.run(5), Stop::Budget);
+    // Three one-cycle LDI instructions, then a two-cycle store and load.
+    assert_eq!(machine.run(7), Stop::Budget);
 
     assert_eq!(machine.cpu().reg(17), 0x42);
     assert_eq!(machine.sram()[0], 0x42, "0x0100 is the first SRAM byte");
@@ -70,17 +71,80 @@ fn a_call_and_ret_preserve_the_return_address() {
     load_words(&mut machine, 0, &[0xd002, 0xcfff, 0x0000, 0x9508]);
     machine.boot();
 
-    machine.step().expect("rcall");
+    assert_eq!(machine.step().expect("rcall"), 3, "RCALL is three cycles");
     assert_eq!(machine.pc(), 3, "the call reaches the subroutine");
     assert_eq!(machine.cpu().sp(), 0x08fd, "two bytes of return address");
 
-    machine.step().expect("ret");
+    assert_eq!(machine.step().expect("ret"), 4, "RET is four cycles");
     assert_eq!(
         machine.pc(),
         1,
         "ret returns to the instruction after rcall"
     );
     assert_eq!(machine.cpu().sp(), 0x08ff, "the stack is balanced again");
+}
+
+#[test]
+fn one_operand_instructions_execute() {
+    let mut machine = Machine::new();
+    // inc r16 ; dec r16 ; neg r16 ; swap r16
+    load_words(&mut machine, 0, &[0x9503, 0x950a, 0x9501, 0x9502]);
+    machine.boot();
+    machine.cpu_mut().set_reg(16, 0x0f);
+
+    machine.step().expect("inc");
+    assert_eq!(machine.cpu().reg(16), 0x10, "INC adds one");
+    machine.step().expect("dec");
+    assert_eq!(machine.cpu().reg(16), 0x0f, "DEC subtracts one");
+    machine.step().expect("neg");
+    assert_eq!(machine.cpu().reg(16), 0xf1, "NEG is two's complement");
+    machine.step().expect("swap");
+    assert_eq!(machine.cpu().reg(16), 0x1f, "SWAP exchanges the nibbles");
+}
+
+#[test]
+fn shifts_and_rotates_execute_and_move_the_carry() {
+    let mut machine = Machine::new();
+    // asr r16 ; lsr r16 ; ror r16
+    load_words(&mut machine, 0, &[0x9505, 0x9506, 0x9507]);
+    machine.boot();
+    machine.cpu_mut().set_reg(16, 0x81);
+    machine.cpu_mut().set_sreg(0);
+
+    machine.step().expect("asr");
+    assert_eq!(machine.cpu().reg(16), 0xc0, "ASR keeps the sign bit");
+    assert!(machine.cpu().sreg().carry(), "the shifted-out bit is set");
+
+    machine.step().expect("lsr");
+    assert_eq!(machine.cpu().reg(16), 0x60, "LSR shifts in a zero");
+    assert!(!machine.cpu().sreg().carry());
+
+    machine.step().expect("ror");
+    assert_eq!(machine.cpu().reg(16), 0x30, "ROR shifts the carry in");
+}
+
+#[test]
+fn a_reserved_one_operand_opcode_still_traps() {
+    let mut machine = Machine::new();
+    // 1001 010d dddd 0100 is not an instruction.
+    load_words(&mut machine, 0, &[0x9504]);
+    machine.boot();
+    assert_eq!(machine.run(2), Stop::Trap);
+}
+
+#[test]
+fn an_indirect_load_and_store_take_two_cycles() {
+    let mut machine = Machine::new();
+    // st X, r16 ; ld r17, X
+    load_words(&mut machine, 0, &[0x930c, 0x911c]);
+    machine.boot();
+    machine.cpu_mut().set_reg(16, 0x7e);
+    machine.cpu_mut().set_reg(26, 0x00);
+    machine.cpu_mut().set_reg(27, 0x01);
+
+    assert_eq!(machine.step().expect("st X"), 2, "ST is two cycles");
+    assert_eq!(machine.step().expect("ld X"), 2, "LD is two cycles");
+    assert_eq!(machine.cpu().reg(17), 0x7e);
 }
 
 #[test]
@@ -140,12 +204,15 @@ fn a_blink_program_toggles_pb5() {
 #[test]
 fn a_byte_written_to_udr0_reaches_the_console() {
     let mut machine = Machine::new();
-    // ldi r16, 'A' ; sts 0xc6, r16
-    load_words(&mut machine, 0, &[0xe401, 0x9300]);
-    machine.load_bin(&[0xc6, 0x00], 4).unwrap();
+    // ldi r16, 'A' ; sts 0xc6, r16 ; rjmp .
+    load_words(&mut machine, 0, &[0xe401, 0x9300, 0x00c6, 0xcfff]);
     machine.boot();
 
+    // The byte occupies a ten-bit frame at the reset baud rate, so it reaches
+    // the console after its frame time, not when firmware wrote `UDR0`.
     assert_eq!(machine.run(3), Stop::Budget);
+    assert!(machine.take_console().is_empty());
+    assert_eq!(machine.run(400), Stop::Budget);
 
     assert_eq!(machine.take_console(), b"A".to_vec());
 }
@@ -164,6 +231,55 @@ fn an_hex_record_with_a_bad_checksum_is_refused() {
         0xff,
         "a refused image writes nothing; erased flash reads 0xff"
     );
+}
+
+/// One Intel HEX record, with its checksum.
+fn hex_record(kind: u8, offset: u16, data: &[u8]) -> String {
+    let mut bytes = vec![data.len() as u8, (offset >> 8) as u8, offset as u8, kind];
+    bytes.extend_from_slice(data);
+    let sum = bytes.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+    bytes.push(0u8.wrapping_sub(sum));
+    let mut line = String::from(":");
+    for byte in bytes {
+        line.push_str(&format!("{byte:02X}"));
+    }
+    line.push('\n');
+    line
+}
+
+#[test]
+fn hex_bytes_with_no_record_are_erased_flash() {
+    // Two data records with a two-byte hole between them.
+    let mut hex = hex_record(0x00, 0x0000, &[0x11, 0x22]);
+    hex.push_str(&hex_record(0x00, 0x0004, &[0x55]));
+    let image = parse_hex(&hex).expect("the records are valid");
+
+    assert_eq!(image.len(), 5);
+    assert_eq!(&image[0..2], &[0x11, 0x22]);
+    assert_eq!(&image[2..4], &[0xff, 0xff], "a hole reads as erased flash");
+    assert_eq!(image[4], 0x55);
+}
+
+#[test]
+fn an_image_in_the_upper_flash_loads_on_the_2560() {
+    // Extended linear address 0x0001, so the data record is at byte 0x10000.
+    let mut hex = hex_record(0x04, 0x0000, &[0x00, 0x01]);
+    hex.push_str(&hex_record(0x00, 0x0000, &[0xaa, 0xbb]));
+
+    let image = parse_hex(&hex).expect("an image past 32 KiB is valid");
+    assert_eq!(image.len(), 0x10002);
+    assert_eq!(&image[0x10000..0x10002], &[0xaa, 0xbb]);
+    assert_eq!(image[0], 0xff, "everything below the record is erased");
+
+    let mut small = Machine::new();
+    let error = small
+        .load_hex(&hex)
+        .expect_err("the ATmega328P cannot hold it");
+    assert_eq!(error, litz_avr::LoadError::NotInFlash);
+
+    let mut large = Machine::for_device(&litz_avr::ATMEGA2560);
+    large.load_hex(&hex).expect("the ATmega2560 has the room");
+    assert_eq!(large.flash()[0x10000], 0xaa);
 }
 
 #[test]

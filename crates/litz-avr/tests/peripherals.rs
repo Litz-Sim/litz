@@ -214,6 +214,42 @@ fn a_pin_change_interrupt_reaches_pcint0() {
 }
 
 #[test]
+fn the_instruction_after_sei_runs_before_the_interrupt() {
+    let mut machine = Machine::new();
+    // sei ; cli ; rjmp .  The CLI is the instruction after SEI, so it executes
+    // before the pending interrupt; it clears I and the interrupt is never
+    // taken.
+    load_words(&mut machine, 0, &[SEI, 0x94f8, RJMP_SELF]);
+    let mut handler = vec![ldi(16, 1)];
+    handler.extend_from_slice(&sts(16, 0x0100));
+    handler.push(RETI);
+    load_vector(&mut machine, vector::PCINT0, &handler);
+
+    machine.boot();
+    {
+        let p = machine.peripherals_mut();
+        p.pcmsk[0] = 0x01;
+        p.pcicr = 0x01;
+    }
+    machine.set_input(8, true);
+    assert!(
+        machine.peripherals().pcifr & 0x01 != 0,
+        "PCIF0 is pending before the run"
+    );
+
+    assert_eq!(machine.run(40), Stop::Budget);
+    assert_eq!(
+        machine.sram()[0],
+        0,
+        "CLI ran before the interrupt could be taken"
+    );
+    assert!(
+        machine.peripherals().pcifr & 0x01 != 0,
+        "the interrupt is still pending"
+    );
+}
+
+#[test]
 fn timer1_captures_icp1_on_a_rising_edge() {
     let mut machine = Machine::new();
     load_words(&mut machine, 0, &[RJMP_SELF]);
@@ -261,6 +297,8 @@ fn a_timer_wakes_the_core_from_sleep() {
         p.timer0.tccr_b = 0x01;
         p.timer0.count = 0xfe;
         p.timer0.timsk = 0x01;
+        // SMCR: sleep enable, idle mode.
+        p.sleep_control = 0x01;
     }
 
     assert_eq!(machine.run(500), Stop::Budget);
@@ -296,6 +334,32 @@ fn an_adc_conversion_returns_the_injected_voltage() {
     assert_eq!(machine.sram()[0], 0x00);
     assert_eq!(machine.sram()[1], 0x02);
     assert_eq!(word_at(&machine, 0), 512);
+}
+
+#[test]
+fn writing_one_to_adif_clears_it() {
+    let mut machine = Machine::new();
+    let mut program = vec![ldi(16, 0x40)]; // AVcc reference, ADC0
+    program.extend_from_slice(&sts(16, addr::ADMUX));
+    program.push(ldi(16, 0xc7)); // ADEN | ADSC | /128
+    program.extend_from_slice(&sts(16, addr::ADCSRA));
+    let poll = program.len();
+    program.extend_from_slice(&lds(17, addr::ADCSRA)); // wait for ADSC to clear
+    program.push(sbrc(17, 6));
+    program.push(rjmp((poll as i16) - (program.len() as i16 + 1)));
+    program.push(ldi(16, 0x90)); // ADEN | ADIF: write one to clear ADIF
+    program.extend_from_slice(&sts(16, addr::ADCSRA));
+    program.extend_from_slice(&lds(17, addr::ADCSRA));
+    program.extend_from_slice(&sts(17, 0x0100));
+    program.push(RJMP_SELF);
+    load_words(&mut machine, 0, &program);
+
+    machine.set_analog_input(0, 2_500_000);
+    machine.boot();
+    assert_eq!(machine.run(5_000), Stop::Budget);
+
+    assert_eq!(machine.sram()[0] & 0x10, 0, "ADIF reads back clear");
+    assert_eq!(machine.sram()[0] & 0x80, 0x80, "ADEN stayed set");
 }
 
 // -- SPI -------------------------------------------------------------------
@@ -345,27 +409,19 @@ fn an_spi_transfer_sends_and_receives_a_byte() {
 fn a_wire_write_reaches_the_i2c_callback() {
     let mut machine = Machine::new();
     let mut program = Vec::new();
-    program.push(ldi(16, 0xa4)); // TWINT | TWSTA | TWEN: START
-    program.extend_from_slice(&sts(16, addr::TWCR));
-    let poll = program.len();
-    program.extend_from_slice(&lds(17, addr::TWCR));
-    program.push(sbrs(17, 7));
-    program.push(rjmp((poll as i16) - (program.len() as i16 + 1)));
-
+    twcr_write(&mut program, 0xa4); // TWINT | TWSTA | TWEN: START
+    twi_wait(&mut program);
     program.push(ldi(16, 0x84)); // SLA+W, address 0x42
     program.extend_from_slice(&sts(16, addr::TWDR));
-    program.push(ldi(16, 0x84)); // TWINT | TWEN: transmit
-    program.extend_from_slice(&sts(16, addr::TWCR));
-    program.push(ldi(16, b'h'));
-    program.extend_from_slice(&sts(16, addr::TWDR));
-    program.push(ldi(16, 0x84));
-    program.extend_from_slice(&sts(16, addr::TWCR));
-    program.push(ldi(16, b'i'));
-    program.extend_from_slice(&sts(16, addr::TWDR));
-    program.push(ldi(16, 0x84));
-    program.extend_from_slice(&sts(16, addr::TWCR));
-    program.push(ldi(16, 0x94)); // TWINT | TWSTO | TWEN: STOP
-    program.extend_from_slice(&sts(16, addr::TWCR));
+    twcr_write(&mut program, 0x84); // TWINT | TWEN: transmit
+    twi_wait(&mut program);
+    for &byte in b"hi" {
+        program.push(ldi(16, byte));
+        program.extend_from_slice(&sts(16, addr::TWDR));
+        twcr_write(&mut program, 0x84);
+        twi_wait(&mut program);
+    }
+    twcr_write(&mut program, 0x94); // TWINT | TWSTO | TWEN: STOP
     program.push(RJMP_SELF);
     load_words(&mut machine, 0, &program);
 
@@ -376,12 +432,139 @@ fn a_wire_write_reaches_the_i2c_callback() {
     }));
 
     machine.boot();
-    assert_eq!(machine.run(300), Stop::Budget);
+    assert_eq!(machine.run(4_000), Stop::Budget);
 
     let seen = seen.borrow();
     let (address, bytes) = seen.as_ref().expect("the STOP completed the write");
     assert_eq!(*address, 0x42);
     assert_eq!(bytes.as_slice(), b"hi");
+}
+
+/// Emit a TWCR write of `value` (the callers include TWINT) to `addr::TWCR`.
+fn twcr_write(program: &mut Vec<u16>, value: u8) {
+    program.push(ldi(16, value));
+    program.extend_from_slice(&sts(16, addr::TWCR));
+}
+
+/// Wait for TWINT in the polling loop the tests use.
+fn twi_wait(program: &mut Vec<u16>) {
+    let poll = program.len();
+    program.extend_from_slice(&lds(17, addr::TWCR));
+    program.push(sbrs(17, 7));
+    program.push(rjmp((poll as i16) - (program.len() as i16 + 1)));
+}
+
+#[test]
+fn a_multi_byte_read_returns_each_byte_in_order() {
+    let mut machine = Machine::new();
+    let mut program = Vec::new();
+    twcr_write(&mut program, 0xa4); // TWINT | TWSTA | TWEN: START
+    twi_wait(&mut program);
+    program.push(ldi(16, 0x85)); // SLA+R, address 0x42
+    program.extend_from_slice(&sts(16, addr::TWDR));
+    twcr_write(&mut program, 0x84); // TWINT | TWEN
+    twi_wait(&mut program);
+    // Three bytes: ACK, ACK, then NACK on the last.
+    for (index, control) in [0xc4u8, 0xc4, 0x84].into_iter().enumerate() {
+        twcr_write(&mut program, control);
+        twi_wait(&mut program);
+        program.extend_from_slice(&lds(17, addr::TWDR));
+        program.extend_from_slice(&sts(17, 0x0100 + index as u16));
+    }
+    twcr_write(&mut program, 0x94); // TWINT | TWSTO | TWEN: STOP
+    program.push(RJMP_SELF);
+    load_words(&mut machine, 0, &program);
+
+    let source = Rc::new(RefCell::new(vec![0x10u8, 0x11, 0x12].into_iter()));
+    let bytes = Rc::clone(&source);
+    machine.set_i2c_read_callback(Box::new(move |_address, _len| {
+        bytes.borrow_mut().next().unwrap_or(0xff)
+    }));
+
+    machine.boot();
+    assert_eq!(machine.run(4_000), Stop::Budget);
+
+    assert_eq!(machine.sram()[0], 0x10, "first byte");
+    assert_eq!(machine.sram()[1], 0x11, "second byte");
+    assert_eq!(machine.sram()[2], 0x12, "last byte");
+}
+
+#[test]
+fn a_repeated_start_delivers_the_register_pointer_write() {
+    let mut machine = Machine::new();
+    let mut program = Vec::new();
+    twcr_write(&mut program, 0xa4); // START
+    twi_wait(&mut program);
+    program.push(ldi(16, 0x84)); // SLA+W, address 0x42
+    program.extend_from_slice(&sts(16, addr::TWDR));
+    twcr_write(&mut program, 0x84);
+    twi_wait(&mut program);
+    program.push(ldi(16, 0x02)); // register pointer
+    program.extend_from_slice(&sts(16, addr::TWDR));
+    twcr_write(&mut program, 0x84);
+    twi_wait(&mut program);
+    twcr_write(&mut program, 0xa4); // repeated START
+    twi_wait(&mut program);
+    program.push(ldi(16, 0x85)); // SLA+R
+    program.extend_from_slice(&sts(16, addr::TWDR));
+    twcr_write(&mut program, 0x84);
+    twi_wait(&mut program);
+    twcr_write(&mut program, 0x84); // one byte, NACK
+    twi_wait(&mut program);
+    program.extend_from_slice(&lds(17, addr::TWDR));
+    program.extend_from_slice(&sts(17, 0x0100));
+    twcr_write(&mut program, 0x94); // STOP
+    program.push(RJMP_SELF);
+    load_words(&mut machine, 0, &program);
+
+    // A byte-addressable device: the write sets the cursor, the read advances
+    // it. If the repeated START swallows the pointer write, the read returns
+    // memory[0] instead of memory[2].
+    let mut memory = [0xffu8; 8];
+    memory[2] = 0x5a;
+    let state = Rc::new(RefCell::new((memory, 0usize)));
+    let writer = Rc::clone(&state);
+    machine.set_i2c_write_callback(Box::new(move |_address, bytes| {
+        if let Some(&register) = bytes.last() {
+            let mut inner = writer.borrow_mut();
+            inner.1 = usize::from(register);
+        }
+    }));
+    let reader = Rc::clone(&state);
+    machine.set_i2c_read_callback(Box::new(move |_address, _len| {
+        let mut inner = reader.borrow_mut();
+        let cursor = inner.1;
+        let byte = inner.0[cursor % 8];
+        inner.1 = cursor + 1;
+        byte
+    }));
+
+    machine.boot();
+    assert_eq!(machine.run(4_000), Stop::Budget);
+    assert_eq!(machine.sram()[0], 0x5a, "read the addressed register");
+}
+
+#[test]
+fn twsto_clears_once_the_stop_has_gone_out() {
+    let mut machine = Machine::new();
+    let mut program = Vec::new();
+    twcr_write(&mut program, 0xa4); // START
+    twi_wait(&mut program);
+    program.push(ldi(16, 0x84)); // SLA+W, address 0x42
+    program.extend_from_slice(&sts(16, addr::TWDR));
+    twcr_write(&mut program, 0x84);
+    twcr_write(&mut program, 0x94); // STOP
+    program.extend_from_slice(&lds(17, addr::TWCR));
+    program.extend_from_slice(&sts(17, 0x0100));
+    program.push(RJMP_SELF);
+    load_words(&mut machine, 0, &program);
+
+    machine.boot();
+    assert_eq!(machine.run(1_000), Stop::Budget);
+
+    let twcr = machine.sram()[0];
+    assert_eq!(twcr & 0x10, 0, "TWSTO is cleared by the completed STOP");
+    assert_eq!(twcr & 0x04, 0x04, "TWEN stays enabled");
 }
 
 // -- EEPROM ----------------------------------------------------------------
@@ -448,11 +631,12 @@ fn a_usart_rx_byte_sets_rxc_and_interrupts() {
     machine.peripherals_mut().usart0.ucsr_b = 0x80; // RXCIE0
     machine.write_console(b"Z");
 
+    // The frame has not been clocked in yet, so RXC0 is still clear.
     assert!(
-        machine.peripherals().usart0.rxc(),
-        "RXC0 follows the receive queue"
+        !machine.peripherals().usart0.rxc(),
+        "the byte is still on the wire"
     );
-    assert_eq!(machine.run(50), Stop::Budget);
+    assert_eq!(machine.run(300), Stop::Budget);
 
     assert_eq!(machine.sram()[0], b'Z', "the RX ISR read UDR0");
     assert!(

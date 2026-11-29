@@ -6,8 +6,16 @@
 //! selected; the CPU itself is always stepped at the 48 MHz the [`Chip`]
 //! contract advertises, so simulated time is the same whatever the tree says.
 //!
-//! Every oscillator is instantly ready (`HSIRDY`, `HSERDY`, `PLLRDY` read
-//! high) and the switch-complete bits (`SWS`) follow `SW` in the same write.
+//! # Oscillator startup
+//!
+//! A ready flag does not follow its enable bit in the same store. The datasheet
+//! gives the stabilisation times the model uses: HSI 10 µs, LSI 80 µs and HSE
+//! 2 ms (`tSU(HSI)`, `tSU(LSI)`, `tSU(HSE)`). The PLL has no published lock
+//! figure, so the model takes a typical 100 µs. `SWS` reports the source
+//! actually driving the system clock: a switch requested with `SW` takes
+//! effect only when the target is ready, and until then `SWS` and the derived
+//! bus rates stay on the previous source.
+//!
 //! The clock-gate registers are storage: the model does not stop a peripheral
 //! whose gate is closed, so hand-written firmware need not enable a peripheral
 //! it uses.
@@ -38,6 +46,12 @@ pub mod ctlr {
     pub const PLLRDY: u32 = 1 << 25;
 }
 
+/// `RSTSCKR` bits: the low-speed oscillator lives here.
+pub mod rstsckr {
+    pub const LSION: u32 = 1 << 0;
+    pub const LSIRDY: u32 = 1 << 1;
+}
+
 pub mod cfgr0 {
     pub const SW_MASK: u32 = 0b11;
     pub const SWS_SHIFT: u32 = 2;
@@ -52,9 +66,29 @@ pub mod cfgr0 {
 /// The HSI frequency the part resets to.
 pub const HSI_HZ: u64 = 24_000_000;
 
+/// HSI stabilisation, `tSU(HSI)` = 10 µs at the model's 48 MHz nominal clock.
+pub const HSI_STARTUP_CYCLES: u64 = 480;
+/// LSI stabilisation, `tSU(LSI)` = 80 µs.
+pub const LSI_STARTUP_CYCLES: u64 = 3_840;
+/// HSE stabilisation, `tSU(HSE)` = 2 ms for a 24 MHz crystal.
+pub const HSE_STARTUP_CYCLES: u64 = 96_000;
+/// A typical PLL lock time; the reference manual gives no figure.
+pub const PLL_LOCK_CYCLES: u64 = 4_800;
+
 #[derive(Debug)]
 pub struct Rcc {
     regs: RegisterFile,
+    hsi_ready: bool,
+    /// Cycles left before the oscillator stabilises, zero when settled.
+    hsi_startup: u64,
+    hse_ready: bool,
+    hse_startup: u64,
+    pll_ready: bool,
+    pll_startup: u64,
+    lsi_ready: bool,
+    lsi_startup: u64,
+    /// The source actually driving SYSCLK.
+    sws: u32,
 }
 
 impl Default for Rcc {
@@ -66,12 +100,80 @@ impl Default for Rcc {
 impl Rcc {
     pub fn new() -> Self {
         let mut regs = RegisterFile::new(0x100 / 4);
-        regs.write(reg::CTLR, ctlr::HSION);
-        Rcc { regs }
+        // The reset value has the HSI running and already stable; firmware
+        // boots from it, so there is no startup wait after reset.
+        regs.write(reg::CTLR, ctlr::HSION | 0x80);
+        Rcc {
+            regs,
+            hsi_ready: true,
+            hsi_startup: 0,
+            hse_ready: false,
+            hse_startup: 0,
+            pll_ready: false,
+            pll_startup: 0,
+            lsi_ready: false,
+            lsi_startup: 0,
+            sws: 0,
+        }
     }
 
     fn config(&self) -> u32 {
         self.regs.read(reg::CFGR0)
+    }
+
+    fn source_ready(&self, source: u32) -> bool {
+        match source {
+            0 => self.hsi_ready,
+            1 => self.hse_ready,
+            2 => self.pll_ready,
+            _ => false,
+        }
+    }
+
+    /// Adopt a requested clock source once it is ready.
+    fn update_sws(&mut self) {
+        let requested = self.config() & cfgr0::SW_MASK;
+        if self.source_ready(requested) {
+            self.sws = requested;
+        }
+    }
+
+    /// Advance the oscillator startup timers.
+    pub fn tick(&mut self, cycles: u64) {
+        if cycles == 0 {
+            return;
+        }
+        let elapsed = cycles;
+        Self::count_down(&mut self.hsi_startup, &mut self.hsi_ready, elapsed);
+        Self::count_down(&mut self.hse_startup, &mut self.hse_ready, elapsed);
+        Self::count_down(&mut self.pll_startup, &mut self.pll_ready, elapsed);
+        Self::count_down(&mut self.lsi_startup, &mut self.lsi_ready, elapsed);
+        self.update_sws();
+    }
+
+    fn count_down(startup: &mut u64, ready: &mut bool, cycles: u64) {
+        if *startup == 0 {
+            return;
+        }
+        if *startup <= cycles {
+            *startup = 0;
+            *ready = true;
+        } else {
+            *startup -= cycles;
+        }
+    }
+
+    /// Cycles until the next oscillator becomes ready, for the idle-time skip.
+    pub fn cycles_to_next_ready(&self) -> Option<u64> {
+        [
+            self.hsi_startup,
+            self.hse_startup,
+            self.pll_startup,
+            self.lsi_startup,
+        ]
+        .into_iter()
+        .filter(|pending| *pending != 0)
+        .min()
     }
 
     /// The four-bit `HPRE` field, in the STM32F0 encoding where 0–7 means
@@ -92,9 +194,11 @@ impl Rcc {
         }
     }
 
-    /// The system clock in hertz.
+    /// The system clock in hertz. This is the source `SWS` reports, not the
+    /// one `SW` requests, so a switch that is still waiting for its oscillator
+    /// keeps the old rate.
     pub fn sysclk_hz(&self) -> u64 {
-        let source = self.config() & cfgr0::SW_MASK;
+        let source = self.sws;
         match source {
             // HSE is not fitted on the bare part; a firmware that selects it
             // still gets a clock, but at the crystal the model knows.
@@ -135,25 +239,17 @@ impl Rcc {
         match off {
             reg::CTLR => {
                 let value = self.regs.read(reg::CTLR);
-                // Every oscillator is instantly ready.
                 value
-                    | ctlr::HSIRDY
-                    | if value & ctlr::HSEON != 0 {
-                        ctlr::HSERDY
-                    } else {
-                        0
-                    }
-                    | if value & ctlr::PLLON != 0 {
-                        ctlr::PLLRDY
-                    } else {
-                        0
-                    }
+                    | if self.hsi_ready { ctlr::HSIRDY } else { 0 }
+                    | if self.hse_ready { ctlr::HSERDY } else { 0 }
+                    | if self.pll_ready { ctlr::PLLRDY } else { 0 }
             }
             reg::CFGR0 => {
                 let config = self.config();
-                // SWS reports the source actually selected.
-                (config & !cfgr0::SWS_MASK) | ((config & cfgr0::SW_MASK) << cfgr0::SWS_SHIFT)
+                // SWS reports the source actually driving SYSCLK.
+                (config & !cfgr0::SWS_MASK) | (self.sws << cfgr0::SWS_SHIFT)
             }
+            reg::RSTSCKR => self.regs.read(off) | if self.lsi_ready { rstsckr::LSIRDY } else { 0 },
             reg::INTR => 0,
             off => self.regs.read(off),
         }
@@ -161,8 +257,50 @@ impl Rcc {
 
     pub fn write(&mut self, off: u32, value: u32) {
         match off {
-            reg::CTLR => self.regs.write(reg::CTLR, value),
-            reg::CFGR0 => self.regs.write(reg::CFGR0, value),
+            reg::CTLR => {
+                let old = self.regs.read(reg::CTLR);
+                self.regs.write(reg::CTLR, value);
+                let enabled = |bit: u32| old & bit == 0 && value & bit != 0;
+                let disabled = |bit: u32| value & bit == 0;
+                if enabled(ctlr::HSION) {
+                    self.hsi_ready = false;
+                    self.hsi_startup = HSI_STARTUP_CYCLES;
+                } else if disabled(ctlr::HSION) {
+                    self.hsi_ready = false;
+                    self.hsi_startup = 0;
+                }
+                if enabled(ctlr::HSEON) {
+                    self.hse_ready = false;
+                    self.hse_startup = HSE_STARTUP_CYCLES;
+                } else if disabled(ctlr::HSEON) {
+                    self.hse_ready = false;
+                    self.hse_startup = 0;
+                }
+                if enabled(ctlr::PLLON) {
+                    self.pll_ready = false;
+                    self.pll_startup = PLL_LOCK_CYCLES;
+                } else if disabled(ctlr::PLLON) {
+                    self.pll_ready = false;
+                    self.pll_startup = 0;
+                }
+                self.update_sws();
+            }
+            reg::CFGR0 => {
+                // SWS is read-only; a store only changes SW and the dividers.
+                self.regs.write(reg::CFGR0, value & !cfgr0::SWS_MASK);
+                self.update_sws();
+            }
+            reg::RSTSCKR => {
+                let old = self.regs.read(reg::RSTSCKR);
+                self.regs.write(reg::RSTSCKR, value & (rstsckr::LSION));
+                if old & rstsckr::LSION == 0 && value & rstsckr::LSION != 0 {
+                    self.lsi_ready = false;
+                    self.lsi_startup = LSI_STARTUP_CYCLES;
+                } else if value & rstsckr::LSION == 0 {
+                    self.lsi_ready = false;
+                    self.lsi_startup = 0;
+                }
+            }
             reg::INTR => {}
             off => self.regs.write(off, value),
         }
@@ -216,13 +354,44 @@ mod tests {
     fn the_pll_doubles_the_hsi_to_the_48_mhz_maximum() {
         let mut rcc = Rcc::new();
         rcc.write(reg::CTLR, ctlr::HSION | ctlr::PLLON);
-        // SW = PLL, PLLMUL field = 0 (x2).
+        // SW = PLL, PLLMUL field = 0 (x2). The switch waits for the PLL.
         rcc.write(reg::CFGR0, 2);
+        assert_eq!(rcc.sysclk_hz(), 24_000_000, "PLL is not locked yet");
+        rcc.tick(PLL_LOCK_CYCLES);
         assert_eq!(rcc.sysclk_hz(), 48_000_000);
         assert_eq!(
             rcc.read(reg::CFGR0) & cfgr0::SWS_MASK,
             2 << cfgr0::SWS_SHIFT
         );
+    }
+
+    #[test]
+    fn ready_flags_follow_enable_with_the_startup_time() {
+        let mut rcc = Rcc::new();
+        assert_ne!(rcc.read(reg::CTLR) & ctlr::HSIRDY, 0, "reset HSI ready");
+        assert_eq!(rcc.read(reg::CTLR) & ctlr::PLLRDY, 0);
+
+        // A PLL enable goes 0 -> 1, then locks after the startup time.
+        rcc.write(reg::CTLR, ctlr::HSION | ctlr::PLLON);
+        assert_eq!(rcc.read(reg::CTLR) & ctlr::PLLRDY, 0);
+        rcc.tick(PLL_LOCK_CYCLES - 1);
+        assert_eq!(rcc.read(reg::CTLR) & ctlr::PLLRDY, 0);
+        rcc.tick(1);
+        assert_ne!(rcc.read(reg::CTLR) & ctlr::PLLRDY, 0);
+
+        // Turning the HSI off and on again costs its startup time.
+        rcc.write(reg::CTLR, 0);
+        assert_eq!(rcc.read(reg::CTLR) & ctlr::HSIRDY, 0);
+        rcc.write(reg::CTLR, ctlr::HSION);
+        assert_eq!(rcc.read(reg::CTLR) & ctlr::HSIRDY, 0);
+        rcc.tick(HSI_STARTUP_CYCLES);
+        assert_ne!(rcc.read(reg::CTLR) & ctlr::HSIRDY, 0);
+
+        // LSI lives in RSTSCKR.
+        rcc.write(reg::RSTSCKR, rstsckr::LSION);
+        assert_eq!(rcc.read(reg::RSTSCKR) & rstsckr::LSIRDY, 0);
+        rcc.tick(LSI_STARTUP_CYCLES);
+        assert_ne!(rcc.read(reg::RSTSCKR) & rstsckr::LSIRDY, 0);
     }
 
     #[test]

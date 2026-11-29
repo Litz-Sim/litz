@@ -23,7 +23,9 @@
 //! it a pull-up/pull-down selected by `OUTDR`, and an input with no external
 //! drive and no pull reads low. `CNF >= 10` on an output selects alternate
 //! function, which releases the pad from the GPIO block so the timer's PWM
-//! publication can own it.
+//! publication can own it. `CNF = 01` on an output is open-drain: a high
+//! `OUTDR` releases the pad for the board or a pull-up to set, and only a low
+//! drives it.
 
 use super::RegisterFile;
 
@@ -107,6 +109,11 @@ impl GpioPort {
         self.is_output(bit) && self.cnf(bit) < 2
     }
 
+    /// An open-drain output releases the pad when `OUTDR` is high.
+    pub fn is_open_drain(&self, bit: u8) -> bool {
+        self.is_output(bit) && self.cnf(bit) == 1
+    }
+
     pub fn out(&self, bit: u8) -> bool {
         self.regs.read(0x0c) & (1 << bit) != 0
     }
@@ -120,6 +127,15 @@ impl GpioPort {
     /// The pin's level as the input register reports it.
     pub fn level(&self, bit: u8) -> bool {
         if self.is_output(bit) {
+            if self.is_open_drain(bit) && self.out(bit) {
+                // Released: the pad follows whatever else pulls on it.
+                return self
+                    .external
+                    .get(usize::from(bit))
+                    .copied()
+                    .flatten()
+                    .unwrap_or(false);
+            }
             return self.out(bit);
         }
         if let Some(level) = self.external.get(usize::from(bit)).copied().flatten() {
@@ -231,7 +247,14 @@ impl Gpio {
     pub fn drive(&self, gpio: u8) -> Option<bool> {
         let (port, bit) = locate(gpio)?;
         let port = self.port(port);
-        port.drives_gpio(bit).then(|| port.out(bit))
+        if !port.drives_gpio(bit) {
+            return None;
+        }
+        // An open-drain output only pulls the pad low; a high releases it.
+        if port.is_open_drain(bit) && port.out(bit) {
+            return None;
+        }
+        Some(port.out(bit))
     }
 }
 
@@ -255,7 +278,8 @@ impl Afio {
     pub fn new() -> Self {
         Afio {
             regs: RegisterFile::new(0x100 / 4),
-            exti_port: [1; 8],
+            // AFIO_EXTICR resets to zero, which selects port A.
+            exti_port: [0; 8],
         }
     }
 
@@ -281,7 +305,7 @@ impl Afio {
 
     /// The port an EXTI line watches.
     pub fn exti_port(&self, line: u8) -> Port {
-        match self.exti_port.get(usize::from(line)).copied().unwrap_or(1) {
+        match self.exti_port.get(usize::from(line)).copied().unwrap_or(0) {
             0 => Port::A,
             2 => Port::D,
             _ => Port::C,
@@ -407,6 +431,26 @@ mod tests {
         port.set_external(0, Some(false));
         port.write(0x0c, 1);
         assert!(!port.level(0), "the board's drive wins over the pull");
+    }
+
+    #[test]
+    fn an_open_drain_output_releases_the_pad_when_high() {
+        let mut gpio = Gpio::new();
+        // PC0: output (MODE = 01), open-drain (CNF = 01).
+        gpio.c.write(0x00, 0x4444_4445);
+        gpio.c.write(0x0c, 1);
+        assert_eq!(gpio.drive(0), None, "a high output releases the pad");
+        assert!(!gpio.level(0), "nothing holds the released pad high");
+        gpio.set_external(0, Some(true));
+        assert!(gpio.level(0), "an external pull-up is visible");
+        gpio.c.write(0x0c, 0);
+        assert_eq!(gpio.drive(0), Some(false), "a low output still drives");
+    }
+
+    #[test]
+    fn exti_lines_watch_port_a_after_reset() {
+        let afio = Afio::new();
+        assert_eq!(afio.exti_port(1), Port::A, "AFIO_EXTICR resets to port A");
     }
 
     #[test]

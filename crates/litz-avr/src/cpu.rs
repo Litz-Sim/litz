@@ -160,6 +160,14 @@ pub trait DataBus {
     /// `WDR`: clear the watchdog counter. A bare memory has no watchdog, so
     /// the default is a no-op.
     fn watchdog_reset(&mut self) {}
+
+    /// Whether `SMCR` (or the ATtiny's `MCUCR`) has sleep enabled. `SLEEP` is
+    /// a no-op when it is clear, so a bare memory, which has no control
+    /// register, reports `true` and keeps the instruction meaningful in unit
+    /// tests.
+    fn sleep_enabled(&mut self) -> bool {
+        true
+    }
 }
 
 /// The AVR8 register file and instruction interpreter.
@@ -169,9 +177,15 @@ pub struct Cpu {
     sp: u16,
     /// Program counter in words.
     pc: u32,
-    /// Retired cycles since reset.
+    /// Retired clock cycles since reset. The system clock prescaler multiplies
+    /// every instruction's core cycles by `divisor`, so this counter is in
+    /// oscillator cycles and is what the board turns into wall time.
     cycles: u64,
+    /// `CLKPR` prescaler: one core cycle occupies this many oscillator cycles.
+    divisor: u32,
     flash: Vec<u8>,
+    /// The temporary page buffer `SPM` fills before a page write.
+    spm_buffer: Vec<u8>,
     device: &'static Device,
     /// `RAMPZ` on parts with more than 64 KiB of flash.
     rampz: u8,
@@ -179,6 +193,9 @@ pub struct Cpu {
     eind: u8,
     sleeping: bool,
     halted: bool,
+    /// The instruction just executed enabled `I`, so the next instruction must
+    /// still run before a pending interrupt is taken.
+    interrupt_delay: bool,
     /// Set by [`Cpu::step`] when the instruction traps.
     fault: Option<Fault>,
 }
@@ -203,15 +220,18 @@ impl Cpu {
             sp: device.ramend,
             pc: 0,
             cycles: 0,
+            divisor: 1,
             // Erased AVR flash reads as 0xffff, which is not a valid
             // instruction, so running off the end of a small image traps
             // instead of silently executing NOPs.
             flash: vec![0xff; device.flash_size],
+            spm_buffer: vec![0xff; device.spm_page_size.max(1)],
             device,
             rampz: 0,
             eind: 0,
             sleeping: false,
             halted: false,
+            interrupt_delay: false,
             fault: None,
         }
     }
@@ -229,10 +249,13 @@ impl Cpu {
         self.sp = self.device.ramend;
         self.pc = 0;
         self.cycles = 0;
+        self.divisor = 1;
+        self.spm_buffer.fill(0xff);
         self.rampz = 0;
         self.eind = 0;
         self.sleeping = false;
         self.halted = false;
+        self.interrupt_delay = false;
         self.fault = None;
     }
 
@@ -314,6 +337,32 @@ impl Cpu {
         self.cycles
     }
 
+    /// Set the retired-cycle counter, used when a watchdog reset restarts the
+    /// core while the board keeps its own clock.
+    pub fn set_cycles(&mut self, cycles: u64) {
+        self.cycles = cycles;
+    }
+
+    /// Oscillator cycles per CPU cycle, from `CLKPR`.
+    pub fn clock_divisor(&self) -> u32 {
+        self.divisor
+    }
+
+    /// Set the system clock prescaler. The divider only changes how many
+    /// oscillator cycles an instruction occupies; the instruction's own cycle
+    /// count is unchanged.
+    pub fn set_clock_divisor(&mut self, divisor: u32) {
+        self.divisor = divisor.max(1);
+    }
+
+    /// Charge `core` CPU cycles at the current prescaler, returning the
+    /// oscillator cycles they occupy.
+    fn charge(&mut self, core: u64) -> u64 {
+        let scaled = core.saturating_mul(u64::from(self.divisor));
+        self.cycles = self.cycles.wrapping_add(scaled);
+        scaled
+    }
+
     /// Whether `SLEEP` has stopped the core.
     pub fn sleeping(&self) -> bool {
         self.sleeping
@@ -341,6 +390,12 @@ impl Cpu {
         self.sreg.interrupt()
     }
 
+    /// Whether the instruction just executed enabled `I`; the next instruction
+    /// must execute before any pending interrupt is taken.
+    pub(crate) fn interrupt_delayed(&self) -> bool {
+        self.interrupt_delay
+    }
+
     /// Enter an interrupt handler: push the return address, clear `I`, jump to
     /// the vector's word address and retire the vector-entry cycles.
     ///
@@ -363,14 +418,14 @@ impl Cpu {
         self.pc = (u32::from(vector) * u32::from(self.device.vector_words))
             & (self.device.flash_words() - 1);
         let cycles = self.device.interrupt_cycles;
-        self.cycles = self.cycles.wrapping_add(u64::from(cycles));
+        self.charge(u64::from(cycles));
         Ok(cycles)
     }
 
-    /// Retire one idle cycle while the core is in `SLEEP`, so a peripheral
-    /// clock driven by the host or a timer can still make progress.
+    /// Retire one idle core cycle while the core is in `SLEEP`, so a
+    /// peripheral clock driven by the host or a timer can still make progress.
     pub fn idle_cycle(&mut self) {
-        self.cycles = self.cycles.wrapping_add(1);
+        self.charge(1);
     }
 
     // -- stepping -----------------------------------------------------------
@@ -382,11 +437,15 @@ impl Cpu {
         if self.sleeping || self.halted {
             return Ok(0);
         }
+        let was_enabled = self.sreg.interrupt();
         let at = self.pc_bytes();
         let opcode = self.fetch_word()?;
         match self.execute(opcode, at, bus) {
             Ok(cycles) => {
-                self.cycles = self.cycles.wrapping_add(u64::from(cycles));
+                self.charge(u64::from(cycles));
+                // The instruction after one that sets `I` (SEI, RETI or a
+                // write to SREG) still runs before a pending interrupt.
+                self.interrupt_delay = !was_enabled && self.sreg.interrupt();
                 Ok(cycles)
             }
             Err(fault) => {
@@ -569,7 +628,10 @@ impl Cpu {
             0x9419 if self.device.features.jmp_call => return self.eijmp(),     // EIJMP
             0x9519 if self.device.features.jmp_call => return self.eicall(bus), // EICALL
             0x9588 => {
-                self.sleeping = true;
+                // SLEEP is a no-op unless SMCR's SE bit is set.
+                if bus.sleep_enabled() {
+                    self.sleeping = true;
+                }
                 return Ok(1);
             }
             0x9598 => {
@@ -580,7 +642,9 @@ impl Cpu {
                 bus.watchdog_reset();
                 return Ok(1);
             }
-            0x95c8 => return self.lpm(None, bus), // LPM
+            0x95e8 if self.device.features.spm => return self.spm(false, bus), // SPM
+            0x95f8 if self.device.features.spm => return self.spm(true, bus),  // SPM Z+
+            0x95c8 => return self.lpm(None, bus),                              // LPM
             0x95d8 if self.device.features.elpm => return self.elpm(None, false, bus), // ELPM
             _ => {}
         }
@@ -770,7 +834,10 @@ impl Cpu {
             self.pc = target;
             return Ok(self.device.call_cycles);
         }
-        if opcode & 0xfe0f == 0x9400 {
+        // The one-register group: low nibble 0..3 and 5..7 (COM, NEG, SWAP,
+        // INC, ASR, LSR, ROR) plus DEC at 0xa. Low nibble 4 is reserved, and
+        // 8/9 are the BSET/BCLR and RET/IJMP forms matched above.
+        if opcode & 0xfe08 == 0x9400 || opcode & 0xfe0f == 0x940a {
             let reg = usize::from(d);
             match opcode & 0x000f {
                 0x0 => {
@@ -878,7 +945,7 @@ impl Cpu {
             let offset = sign_extend(opcode & 0x0fff, 12);
             self.push_return_address(bus)?;
             self.pc = self.wrap_pc(self.pc as i32 + offset);
-            return Ok(3);
+            return Ok(self.device.call_cycles - 1);
         }
 
         // Bit and branch instructions.
@@ -1115,7 +1182,7 @@ impl Cpu {
         bus: &mut B,
     ) -> Result<u8, Fault> {
         let (address, mode_cycles) = match mode {
-            PtrMode::Plain => (self.pair(base), 1),
+            PtrMode::Plain => (self.pair(base), 2),
             PtrMode::Post => {
                 let address = self.pair(base);
                 self.set_pair(base, address.wrapping_add(1));
@@ -1139,7 +1206,7 @@ impl Cpu {
         bus: &mut B,
     ) -> Result<u8, Fault> {
         let (address, mode_cycles) = match mode {
-            PtrMode::Plain => (self.pair(base), 1),
+            PtrMode::Plain => (self.pair(base), 2),
             PtrMode::Post => {
                 let address = self.pair(base);
                 self.set_pair(base, address.wrapping_add(1));
@@ -1191,6 +1258,59 @@ impl Cpu {
             }
         }
         Ok(3)
+    }
+
+    /// `SPM`: act on the operation `SPMCSR` selects, then clear `SPMEN` and the
+    /// operation bit. The temporary page buffer holds `R1:R0` for a fill and is
+    /// copied into flash by a page write.
+    fn spm<B: DataBus + ?Sized>(&mut self, post_increment: bool, bus: &mut B) -> Result<u8, Fault> {
+        let control = bus.read_data(self.device.regs.spm_control)?;
+        let page = self.device.spm_page_size;
+        if control & 0x01 != 0 && page > 0 {
+            // Z is a word address; the flash byte it names is Z * 2.
+            let byte = (u32::from(self.rampz) << 17) | (u32::from(self.pair(30)) << 1);
+            let base = (byte as usize) & !(page - 1);
+            let next = if control & 0x02 != 0 {
+                // Page erase.
+                if base < self.flash.len() {
+                    let end = (base + page).min(self.flash.len());
+                    self.flash[base..end].fill(0xff);
+                }
+                self.spm_buffer.fill(0xff);
+                (control & !0x3f) | 0x40
+            } else if control & 0x04 != 0 {
+                // Page write: the whole temporary buffer becomes the page.
+                for offset in 0..page {
+                    if base + offset < self.flash.len() {
+                        self.flash[base + offset] = self.spm_buffer[offset];
+                    }
+                }
+                (control & !0x3f) | 0x40
+            } else if control & 0x10 != 0 {
+                // RWWSRE: re-enable the read-while-write section.
+                (control & !0x3f) & !0x40
+            } else if control & 0x08 != 0 || control & 0x20 != 0 {
+                // Lock-bit set and signature read: accepted, not modelled.
+                control & !0x3f
+            } else {
+                // Fill the temporary page buffer with R1:R0 at the byte Z
+                // names inside the page.
+                let offset = byte as usize & (page - 1);
+                let word = (u16::from(self.regs[1]) << 8) | u16::from(self.regs[0]);
+                let bytes = word.to_le_bytes();
+                self.spm_buffer[offset] = bytes[0];
+                if offset + 1 < page {
+                    self.spm_buffer[offset + 1] = bytes[1];
+                }
+                control & !0x3f
+            };
+            bus.write_data(self.device.regs.spm_control, next)?;
+        }
+        if post_increment {
+            let z = self.pair(30).wrapping_add(1);
+            self.set_pair(30, z);
+        }
+        Ok(4)
     }
 
     fn flash_byte(&self, address: usize) -> Result<u8, Fault> {
@@ -1269,7 +1389,7 @@ impl Cpu {
         let target = u32::from(self.pair(30)) & (self.device.flash_words() - 1);
         self.push_return_address(bus)?;
         self.pc = target;
-        Ok(3)
+        Ok(self.device.call_cycles - 1)
     }
 
     fn eicall<B: DataBus + ?Sized>(&mut self, bus: &mut B) -> Result<u8, Fault> {
@@ -1281,7 +1401,7 @@ impl Cpu {
         let target = (u32::from(self.pair(30)) | high) & (self.device.flash_words() - 1);
         self.push_return_address(bus)?;
         self.pc = target;
-        Ok(self.device.call_cycles)
+        Ok(self.device.call_cycles - 1)
     }
 
     fn ret<B: DataBus + ?Sized>(&mut self, bus: &mut B, interrupt: bool) -> Result<u8, Fault> {

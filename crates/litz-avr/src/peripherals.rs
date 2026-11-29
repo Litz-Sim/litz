@@ -15,11 +15,13 @@
 //! core asks [`Peripherals::pending_interrupt`] before every instruction; when
 //! the `I` flag is set and a pending vector exists, the core pushes the return
 //! address, clears `I` and jumps to the vector's address. The entry cost and
-//! the PC width come from the device, so an ATmega2560 pushes three bytes and
-//! retires five cycles. `RETI` restores `I`. Sources that have a flag cleared
-//! by hardware on vector entry clear it in [`Peripherals::acknowledge`];
-//! `RXC`/`UDRE` are level conditions and stay pending until the ISR reads or
-//! writes the data register.
+//! the return-address width come from the device, so an ATmega2560 pushes
+//! three bytes and retires five cycles; the ATmega32U4 pushes three bytes as
+//! well, though its program counter is 16 bits. The instruction after one that
+//! sets `I` runs before the vector is taken. `RETI` restores `I`. Sources that
+//! have a flag cleared by hardware on vector entry clear it in
+//! [`Peripherals::acknowledge`]; `RXC`/`UDRE` are level conditions and stay
+//! pending until the ISR reads or writes the data register.
 //!
 //! # GPIO and timer outputs
 //!
@@ -35,17 +37,19 @@ pub mod spi;
 pub mod timers;
 pub mod twi;
 pub mod usart;
+pub mod usb;
 pub mod usi;
 
 use std::fmt;
 
-use crate::device::{ATMEGA328P, Device, NONE, Port};
+use crate::device::{ATMEGA328P, Device, NONE, Port, PowerGate};
 pub use adc::Adc;
 pub use eeprom::Eeprom;
 pub use spi::{Spi, SpiTransfer};
 pub use timers::{Timer, Timer0, Timer1, Timer2};
 pub use twi::{I2cRead, I2cWrite, Twi};
 pub use usart::Usart0;
+pub use usb::Usb;
 pub use usi::Usi;
 
 /// Data-space addresses of the ATmega328P registers this module answers.
@@ -424,9 +428,10 @@ impl Gpio {
     }
 }
 
-/// The watchdog timer. Only the interrupt mode is modelled: a timeout sets
-/// `WDIF`, and `WDR` clears the counter. A watchdog configured for system
-/// reset does not reset the core.
+/// The watchdog timer. A timeout sets `WDIF` when `WDIE` is set, resets the
+/// core when `WDE` is set, and in the combined mode raises the interrupt, then
+/// resets on the next timeout if firmware has not serviced it. `WDR` clears the
+/// counter.
 #[derive(Default)]
 pub struct Watchdog {
     control: u8,
@@ -466,15 +471,30 @@ impl Watchdog {
         (2048u64 << u32::from(code)) * cpu_hz / 128_000
     }
 
-    fn advance(&mut self, cycles: u64, cpu_hz: u64) {
+    /// Returns `true` when the timeout demands a system reset.
+    fn advance(&mut self, cycles: u64, cpu_hz: u64) -> bool {
         if !self.enabled() {
             self.counter = 0;
-            return;
+            return false;
         }
         self.counter = self.counter.saturating_add(cycles);
         if self.counter >= self.timeout_cycles(cpu_hz) {
             self.counter = 0;
-            self.flag = true;
+            let interrupt = self.control & 0x40 != 0;
+            let system_reset = self.control & 0x08 != 0;
+            if interrupt {
+                if self.flag && system_reset {
+                    // Combined mode: the interrupt was not serviced before
+                    // the next timeout, so the device resets.
+                    return true;
+                }
+                self.flag = true;
+                false
+            } else {
+                system_reset
+            }
+        } else {
+            false
         }
     }
 
@@ -511,6 +531,20 @@ pub struct Peripherals {
     pub usi: Usi,
     pub eeprom: Eeprom,
     pub watchdog: Watchdog,
+    pub usb: Usb,
+    /// `CLKPR` divider bits (`CLKPS`); the CPU clock is the oscillator
+    /// frequency divided by `1 << clock_prescale`.
+    pub clock_prescale: u8,
+    clock_prescale_armed: bool,
+    /// `PRR`/`PRR0`, and `PRR1` on the parts that split it.
+    pub power_reduction: u8,
+    pub power_reduction1: u8,
+    /// `SMCR`, or the ATtiny85's `MCUCR` where the sleep bits live.
+    pub sleep_control: u8,
+    /// `SPM_READY` is raised after an `SPM` operation clears `SPMEN`.
+    spm_ready: bool,
+    /// A watchdog timeout that demands a system reset.
+    watchdog_reset_requested: bool,
     pub eicra: u8,
     pub eicrb: u8,
     pub eimsk: u8,
@@ -573,6 +607,14 @@ impl Peripherals {
             usi: Usi::new(),
             eeprom: Eeprom::new(device.eeprom_size, write_cycles),
             watchdog: Watchdog::default(),
+            usb: Usb::new(),
+            clock_prescale: 0,
+            clock_prescale_armed: false,
+            power_reduction: 0,
+            power_reduction1: 0,
+            sleep_control: 0,
+            spm_ready: false,
+            watchdog_reset_requested: false,
             eicra: 0,
             eicrb: 0,
             eimsk: 0,
@@ -595,6 +637,132 @@ impl Peripherals {
     /// The device this peripheral set belongs to.
     pub fn device(&self) -> &'static Device {
         self.device
+    }
+
+    /// Oscillator clocks per CPU clock, from `CLKPR.CLKPS`.
+    pub fn clock_divisor(&self) -> u32 {
+        1u32 << u32::from(self.clock_prescale.min(8))
+    }
+
+    fn sleep_register(&self) -> u8 {
+        if self.device.sleep_control == self.device.regs.mcu_control {
+            self.mcucr
+        } else {
+            self.sleep_control
+        }
+    }
+
+    /// Whether `SLEEP` will put the core to sleep (`SE` in `SMCR`, or in the
+    /// ATtiny's `MCUCR`).
+    pub fn sleep_enabled(&self) -> bool {
+        self.sleep_register() & (1 << self.device.sleep_enable_bit) != 0
+    }
+
+    /// The selected sleep mode: 0 Idle, 1 ADC noise reduction, 2 Power-down,
+    /// 3 Power-save or, on the ATtiny, Standby, 6 Standby, 7 Extended standby.
+    pub fn sleep_mode(&self) -> u8 {
+        let width = if self.device.sleep_control == self.device.regs.mcu_control {
+            0x03
+        } else {
+            0x07
+        };
+        (self.sleep_register() >> self.device.sleep_mode_shift) & width
+    }
+
+    /// Whether `gate`'s `PRR` bit is set and the peripheral's clock stopped.
+    pub fn gated(&self, gate: PowerGate) -> bool {
+        for spec in self.device.gates {
+            if spec.gate != gate {
+                continue;
+            }
+            let value = if spec.register == self.device.power_reduction1 {
+                self.power_reduction1
+            } else {
+                self.power_reduction
+            };
+            if value & (1 << spec.bit) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn write_power_reduction(&mut self, value: u8, second: bool) {
+        let register = if second {
+            self.device.power_reduction1
+        } else {
+            self.device.power_reduction
+        };
+        let old = if second {
+            self.power_reduction1
+        } else {
+            self.power_reduction
+        };
+        if second {
+            self.power_reduction1 = value;
+        } else {
+            self.power_reduction = value;
+        }
+        // A peripheral whose clock is stopped comes back at its reset values.
+        let gates = self.device.gates;
+        for spec in gates {
+            if spec.register == register
+                && old & (1 << spec.bit) == 0
+                && value & (1 << spec.bit) != 0
+            {
+                self.reset_gated(spec.gate);
+            }
+        }
+    }
+
+    fn reset_gated(&mut self, gate: PowerGate) {
+        match gate {
+            PowerGate::Adc => {
+                let device: &'static Device = self.device;
+                self.adc = Adc::new(&device.adc);
+            }
+            PowerGate::Spi => {
+                let callback = self.spi.take_callback();
+                let cs_pin = self.spi.cs_pin();
+                self.spi = Spi::new();
+                self.spi.set_cs_pin(cs_pin);
+                if let Some(callback) = callback {
+                    self.spi.set_callback(callback);
+                }
+            }
+            PowerGate::Twi => {
+                let (write, read) = self.twi.take_callbacks();
+                self.twi = Twi::new();
+                if let Some(write) = write {
+                    self.twi.set_write_callback(write);
+                }
+                if let Some(read) = read {
+                    self.twi.set_read_callback(read);
+                }
+            }
+            PowerGate::Usart(number) => {
+                *self.usart_mut(number) = Usart0::default();
+            }
+            PowerGate::Timer(number) => {
+                let index = usize::from(number);
+                if let Some(spec) = self.timer(index).spec() {
+                    *self.timer_mut(index) = Timer::new(spec);
+                }
+            }
+            PowerGate::Usb => self.usb = Usb::new(),
+        }
+    }
+
+    fn write_clock_prescale(&mut self, value: u8) {
+        if value & 0x80 != 0 {
+            // CLKPCE must be written alone to arm the change.
+            self.clock_prescale_armed = value & 0x7f == 0;
+            return;
+        }
+        if self.clock_prescale_armed {
+            self.clock_prescale = value & 0x0f;
+            self.clock_prescale_armed = false;
+        }
     }
 
     fn timer(&self, index: usize) -> &Timer {
@@ -813,6 +981,22 @@ impl Peripherals {
             }
         }
 
+        if self.device.usb && addr >= regs.usb && addr < regs.usb + regs.usb_len as u16 {
+            return self.usb.read(addr);
+        }
+        if addr == self.device.clock_prescale {
+            return self.clock_prescale & 0x0f;
+        }
+        if addr == self.device.power_reduction {
+            return self.power_reduction;
+        }
+        if self.device.power_reduction1 != NONE && addr == self.device.power_reduction1 {
+            return self.power_reduction1;
+        }
+        if self.device.sleep_control != regs.mcu_control && addr == self.device.sleep_control {
+            return self.sleep_control;
+        }
+
         self.io[index]
     }
 
@@ -825,6 +1009,11 @@ impl Peripherals {
         let regs = self.device.regs;
         let ports = self.device.ports;
         let usarts = self.device.usarts;
+
+        if self.device.usb && addr >= regs.usb && addr < regs.usb + regs.usb_len as u16 {
+            self.usb.write(addr, value);
+            return;
+        }
 
         let mut handled = true;
         let mut port_written = None;
@@ -859,6 +1048,9 @@ impl Peripherals {
         }
         if !handled {
             for counter in 0..6 {
+                if self.gated(PowerGate::Timer(counter as u8)) {
+                    continue;
+                }
                 if self.timer_mut(counter).write_register(addr, value) {
                     handled = true;
                     break;
@@ -868,6 +1060,9 @@ impl Peripherals {
 
         if !handled {
             for (number, usart) in usarts.iter().enumerate() {
+                if self.gated(PowerGate::Usart(number)) {
+                    continue;
+                }
                 if usart.control_a != NONE && addr == usart.control_a {
                     self.usart_mut(number).write_status(value);
                     handled = true;
@@ -893,7 +1088,7 @@ impl Peripherals {
             }
         }
 
-        if !handled {
+        if !handled && !self.gated(PowerGate::Adc) {
             let adc = self.device.adc;
             if addr == adc.control {
                 self.adc.write_control(value);
@@ -907,7 +1102,7 @@ impl Peripherals {
             }
         }
 
-        if !handled {
+        if !handled && !self.gated(PowerGate::Spi) {
             if regs.spi_control != NONE && addr == regs.spi_control {
                 self.spi.spcr = value;
                 handled = true;
@@ -917,31 +1112,58 @@ impl Peripherals {
             } else if regs.spi_data != NONE && addr == regs.spi_data {
                 self.spi.write_data(value);
                 handled = true;
-            } else if addr == regs.analog_comparator {
+            }
+        }
+
+        if !handled {
+            if addr == regs.analog_comparator {
                 self.write_acsr(value);
                 handled = true;
             } else if addr == regs.spm_control {
+                // SPMEN clears when an operation finishes, and that raises
+                // SPM_READY.
+                let was_busy = self.spmcsr & 0x01 != 0;
                 self.spmcsr = value;
+                if was_busy && value & 0x01 == 0 {
+                    self.spm_ready = true;
+                }
+                if value & 0x80 == 0 {
+                    self.spm_ready = false;
+                }
                 handled = true;
             } else if addr == regs.watchdog_control {
                 self.watchdog.write_control(value);
                 handled = true;
-            } else if regs.twi_bit_rate != NONE && addr == regs.twi_bit_rate {
+            } else if !self.gated(PowerGate::Twi)
+                && regs.twi_bit_rate != NONE
+                && addr == regs.twi_bit_rate
+            {
                 self.twi.twbr = value;
                 handled = true;
-            } else if regs.twi_status != NONE && addr == regs.twi_status {
+            } else if !self.gated(PowerGate::Twi)
+                && regs.twi_status != NONE
+                && addr == regs.twi_status
+            {
                 self.twi.write_status(value);
                 handled = true;
-            } else if regs.twi_address != NONE && addr == regs.twi_address {
+            } else if !self.gated(PowerGate::Twi)
+                && regs.twi_address != NONE
+                && addr == regs.twi_address
+            {
                 self.twi.twar = value;
                 handled = true;
-            } else if regs.twi_data != NONE && addr == regs.twi_data {
+            } else if !self.gated(PowerGate::Twi) && regs.twi_data != NONE && addr == regs.twi_data
+            {
                 self.twi.twdr = value;
                 handled = true;
-            } else if regs.twi_control != NONE && addr == regs.twi_control {
+            } else if !self.gated(PowerGate::Twi)
+                && regs.twi_control != NONE
+                && addr == regs.twi_control
+            {
                 self.twi.write_control(value);
                 handled = true;
-            } else if regs.twi_mask != NONE && addr == regs.twi_mask {
+            } else if !self.gated(PowerGate::Twi) && regs.twi_mask != NONE && addr == regs.twi_mask
+            {
                 self.twi.twamr = value;
                 handled = true;
             } else if regs.eeprom_control != NONE && addr == regs.eeprom_control {
@@ -990,6 +1212,16 @@ impl Peripherals {
                 self.pcicr = value;
             } else if regs.pin_change_flags != NONE && addr == regs.pin_change_flags {
                 self.pcifr &= !value;
+            } else if addr == self.device.clock_prescale {
+                self.write_clock_prescale(value);
+            } else if addr == self.device.power_reduction {
+                self.write_power_reduction(value, false);
+            } else if self.device.power_reduction1 != NONE && addr == self.device.power_reduction1 {
+                self.write_power_reduction(value, true);
+            } else if self.device.sleep_control != regs.mcu_control
+                && addr == self.device.sleep_control
+            {
+                self.sleep_control = value;
             } else {
                 for (slot, &mask) in regs.pin_change_mask.iter().enumerate() {
                     if mask != NONE && addr == mask {
@@ -1019,37 +1251,146 @@ impl Peripherals {
     /// Advance every peripheral by the cycles one instruction (or one
     /// interrupt entry) retired.
     pub fn advance(&mut self, cycles: u8) {
-        let cycles = u64::from(cycles);
+        let core = u64::from(cycles);
+        let oscillator = core * u64::from(self.clock_divisor());
         for counter in 0..6 {
-            self.timer_mut(counter).advance(cycles);
+            if !self.gated(PowerGate::Timer(counter as u8)) {
+                self.timer_mut(counter).advance(core);
+            }
         }
-        self.adc.advance(cycles);
-        self.spi.advance(cycles);
-        self.eeprom.advance(cycles);
-        self.watchdog.advance(cycles, self.device.cpu_hz);
+        for number in 0..4 {
+            if !self.gated(PowerGate::Usart(number)) {
+                self.usart_mut(number).advance(core);
+            }
+        }
+        if !self.gated(PowerGate::Adc) {
+            self.adc.advance(core);
+        }
+        if !self.gated(PowerGate::Spi) {
+            self.spi.advance(core);
+        }
+        if !self.gated(PowerGate::Twi) {
+            self.twi.advance(core);
+        }
+        if !self.gated(PowerGate::Usb) {
+            self.usb.advance(oscillator);
+        }
+        self.eeprom.advance(oscillator);
+        if self.watchdog.advance(oscillator, self.device.cpu_hz) {
+            self.watchdog_reset_requested = true;
+        }
         self.sync_oc();
         self.sample_pins();
         self.update_comparator();
+    }
+
+    /// Advance a sleeping core. Idle and standby keep the oscillator and every
+    /// peripheral running; ADC noise reduction keeps only the ADC; power-down
+    /// and power-save stop the system clock, leaving the asynchronous watchdog
+    /// and the EEPROM's own timer.
+    pub fn advance_sleep(&mut self, cycles: u8) {
+        let core = u64::from(cycles);
+        let oscillator = core * u64::from(self.clock_divisor());
+        let mode = self.sleep_mode();
+        let all = matches!(mode, 0 | 6 | 7);
+        if all {
+            for counter in 0..6 {
+                if !self.gated(PowerGate::Timer(counter as u8)) {
+                    self.timer_mut(counter).advance(core);
+                }
+            }
+            for number in 0..4 {
+                if !self.gated(PowerGate::Usart(number)) {
+                    self.usart_mut(number).advance(core);
+                }
+            }
+            if !self.gated(PowerGate::Spi) {
+                self.spi.advance(core);
+            }
+            if !self.gated(PowerGate::Twi) {
+                self.twi.advance(core);
+            }
+            if !self.gated(PowerGate::Usb) {
+                self.usb.advance(oscillator);
+            }
+        }
+        if all || mode == 1 {
+            if !self.gated(PowerGate::Adc) {
+                self.adc.advance(core);
+            }
+        }
+        self.eeprom.advance(oscillator);
+        if self.watchdog.advance(oscillator, self.device.cpu_hz) {
+            self.watchdog_reset_requested = true;
+        }
+        self.sync_oc();
+    }
+
+    /// CPU cycles the core spends waking from the selected sleep mode.
+    pub fn wake_cycles(&self) -> u8 {
+        match self.sleep_mode() {
+            0 | 1 | 6 | 7 => 4,
+            _ => 16,
+        }
+    }
+
+    /// Whether a watchdog timeout has asked for a system reset. Cleared by the
+    /// machine when it performs the reset.
+    pub fn take_watchdog_reset(&mut self) -> bool {
+        core::mem::take(&mut self.watchdog_reset_requested)
     }
 
     /// Drive the compare-output pins from the timer state. Called after every
     /// advance and every register write so `analogWrite` takes effect on the
     /// very next edge.
     pub(crate) fn sync_oc(&mut self) {
-        let mut levels = [(0usize, 0u8, None); 24];
+        let mut levels = [(0usize, 0u8, None); 64];
         let mut count = 0;
         let timers = self.device.timers;
         for spec in timers {
             let timer = self.timer(usize::from(spec.index));
             for (channel, output) in spec.outputs.iter().enumerate() {
                 if let Some(pin) = output {
-                    levels[count] = (pin.port, pin.bit, timer.oc_level_of(channel));
-                    count += 1;
+                    Self::add_level(&mut levels, &mut count, *pin, timer.oc_level_of(channel));
+                }
+            }
+            for (channel, output) in spec.complementary.iter().enumerate() {
+                if let Some(pin) = output {
+                    Self::add_level(
+                        &mut levels,
+                        &mut count,
+                        *pin,
+                        timer.oc_complementary_level_of(channel),
+                    );
                 }
             }
         }
         for (port, bit, level) in &levels[..count] {
             self.gpio.set_override(*port, *bit, *level);
+        }
+    }
+
+    /// Several timers can share one pin (Timer3's and Timer4's outputs meet on
+    /// PC6 on the 32U4). A timer whose compare output is disconnected must not
+    /// erase the level a connected timer drives, so a `Some` level replaces an
+    /// entry and a `None` only creates one.
+    fn add_level(
+        levels: &mut [(usize, u8, Option<bool>)],
+        count: &mut usize,
+        pin: crate::device::ComparePin,
+        level: Option<bool>,
+    ) {
+        for entry in &mut levels[..*count] {
+            if entry.0 == pin.port && entry.1 == pin.bit {
+                if level.is_some() {
+                    entry.2 = level;
+                }
+                return;
+            }
+        }
+        if let Some(slot) = levels.get_mut(*count) {
+            *slot = (pin.port, pin.bit, level);
+            *count += 1;
         }
     }
 
@@ -1253,9 +1594,22 @@ impl Peripherals {
             take(vector);
         }
         if let Some(vector) = self.device.vectors.spm
+            && self.spm_ready
             && self.spmcsr & 0x80 != 0
         {
             take(vector);
+        }
+        if !self.gated(PowerGate::Usb) {
+            if let Some(vector) = self.device.vectors.usb_general
+                && self.usb.general_interrupt_pending()
+            {
+                take(vector);
+            }
+            if let Some(vector) = self.device.vectors.usb_endpoint
+                && self.usb.endpoint_interrupt_pending()
+            {
+                take(vector);
+            }
         }
         if let Some(vector) = self.device.vectors.usi_start
             && self.usi.start_pending()
@@ -1267,8 +1621,6 @@ impl Peripherals {
         {
             take(vector);
         }
-        // The USB controller's registers are storage only, so its two vectors
-        // never become pending.
         best
     }
 
@@ -1340,6 +1692,10 @@ impl Peripherals {
             self.twi.acknowledge();
             return;
         }
+        if vectors.spm == Some(vector) {
+            self.spm_ready = false;
+            return;
+        }
         if let (Some(start), Some(overflow)) = (vectors.usi_start, vectors.usi_overflow) {
             self.usi.acknowledge(vector, start, overflow);
         }
@@ -1349,30 +1705,53 @@ impl Peripherals {
     /// enabled but has no way to change state on its own (a stopped timer, an
     /// idle ADC) is not counted.
     pub fn any_interrupt_enabled(&self) -> bool {
+        let mode = self.sleep_mode();
+        let clocked = matches!(mode, 0 | 6 | 7);
+        let adc_running = clocked || mode == 1;
+        // The watchdog and EEPROM run from their own oscillators in every
+        // mode; external and pin-change interrupts do not need the clock.
+        // A watchdog set for system reset is not an interrupt, but it still
+        // ends the sleep by restarting the part.
         let mut enabled = self.watchdog.can_wake()
-            || self.spi.can_wake()
-            || self.adc.can_wake()
+            || self.watchdog.enabled()
             || self.eeprom.can_wake()
             || self.acsr & 0x08 != 0
-            || self.twi.can_wake()
-            || self.spmcsr & 0x80 != 0
             || self.usi.any_enabled();
+        if adc_running && !self.gated(PowerGate::Adc) {
+            enabled |= self.adc.can_wake();
+        }
+        if clocked {
+            if !self.gated(PowerGate::Spi) {
+                enabled |= self.spi.can_wake();
+            }
+            if !self.gated(PowerGate::Twi) {
+                enabled |= self.twi.can_wake();
+            }
+            if !self.gated(PowerGate::Usb) {
+                enabled |=
+                    self.usb.general_interrupt_pending() || self.usb.endpoint_interrupt_pending();
+            }
+            for spec in self.device.timers {
+                if self.gated(PowerGate::Timer(spec.index)) {
+                    continue;
+                }
+                let timer = self.timer(usize::from(spec.index));
+                enabled |= timer.running() && timer.timsk != 0;
+            }
+            for (number, usart) in self.device.usarts.iter().enumerate() {
+                if self.gated(PowerGate::Usart(number)) {
+                    continue;
+                }
+                let state = self.usart(number);
+                enabled |=
+                    (usart.vector_rx.is_some() || usart.vector_tx.is_some()) && state.can_wake();
+            }
+        }
         for interrupt in self.device.ext_ints {
             enabled |= self.ext_enabled(1 << interrupt.mask_bit);
         }
         for change in self.device.pin_changes {
             enabled |= self.pin_change_enabled(change.enable_mask);
-        }
-        for spec in self.device.timers {
-            let timer = self.timer(usize::from(spec.index));
-            enabled |= timer.running() && timer.timsk != 0;
-        }
-        for (number, usart) in self.device.usarts.iter().enumerate() {
-            let state = self.usart(number);
-            enabled |= usart.vector_rx.is_some() && state.rx_interrupt_enabled();
-            enabled |=
-                usart.vector_udre.is_some() && state.udre_interrupt_enabled() && state.udre();
-            enabled |= usart.vector_tx.is_some() && state.tx_interrupt_enabled() && state.txc();
         }
         enabled
     }

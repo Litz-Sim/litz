@@ -25,7 +25,7 @@ fn flat_board(diagram: &str) -> Board {
 
 fn boot_chip(chip: &mut Ch32v003, program: &[u32]) {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, program);
     chip.load_image(ImageKind::Firmware, 0, &image.bytes())
         .unwrap();
@@ -34,7 +34,7 @@ fn boot_chip(chip: &mut Ch32v003, program: &[u32]) {
 
 fn boot_machine(machine: &mut Machine, program: &[u32]) {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, program);
     machine.load_flash(0, &image.bytes()).unwrap();
     machine.boot();

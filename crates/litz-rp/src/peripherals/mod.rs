@@ -171,8 +171,6 @@ pub struct Peripherals {
     /// TBMAN. Its platform register tells the SDK whether it is running on an
     /// FPGA; a zero here is silicon, which is what the model stands for.
     pub tbman: RegisterFile,
-    /// Registers of blocks that are present in the map but not modelled yet.
-    pub unmapped: RegisterFile,
 }
 
 impl Default for Peripherals {
@@ -217,7 +215,6 @@ impl Peripherals {
             rosc: RegisterFile::new(0x100 / 4),
             vreg: RegisterFile::new(0x100 / 4),
             tbman: RegisterFile::new(0x100 / 4),
-            unmapped: RegisterFile::new(0x1000 / 4),
         }
     }
 
@@ -226,9 +223,9 @@ impl Peripherals {
     /// The sources whose model keeps a queue answer from it: a PIO FIFO, the
     /// UART receiver. A transmit-side trigger reads ready while the model's
     /// byte queue has room, which for these blocks is always. The sources
-    /// whose model has no queue of its own — timer alarms, PWM wraps, the bus
-    /// controllers and the ADC — report ready, which makes a channel paced by
-    /// them transfer at the engine's rate.
+    /// whose trigger the block presents as a level — timer alarms, PWM wraps, the
+    /// bus controllers and the ADC — report ready, so a channel paced by them
+    /// transfers at the engine's rate.
     pub fn dreq_ready(&self, sel: u32) -> bool {
         match sel {
             13 => !self.uart[0].rx.is_empty(),
@@ -281,8 +278,8 @@ impl Peripherals {
             Block::IoQspi => 0,
             Block::PadsBank0 => self.pads.read(offset),
             Block::PadsQspi => 0,
-            // XOSC.STATUS (0x04) reads STABLE (bit 31) as soon as the block
-            // is asked; the crystal is instantaneous in this model.
+            // XOSC.STATUS (0x04) reports STABLE (bit 31) once the block is
+            // enabled, which is the level a firmware's startup poll waits on.
             Block::Xosc => {
                 let value = self.xosc.read(offset);
                 if offset == 0x04 {

@@ -13,35 +13,44 @@
 //! same moments the hardware does:
 //!
 //! * a byte written without `STOP` is queued in the TX FIFO;
-//! * `STOP` on a write flushes the queue to the write callback and raises
-//!   `STOP_DET`;
-//! * a read command request is counted; `STOP` on the last one calls the read
-//!   callback once for the whole run, so a device that serves a register read
-//!   with an auto-incrementing cursor (an LM75, a 24C02) is replayed once, not
-//!   once per byte;
+//! * `STOP` on a write schedules the queued bytes for the bus, and the write
+//!   callback runs when the address and data bytes have been clocked out;
+//! * a read command request is counted; `STOP` on the last one schedules one
+//!   read of the whole run, so a device that serves a register read with an
+//!   auto-incrementing cursor (an LM75, a 24C02) is replayed once, not once
+//!   per byte;
 //! * a repeated start — an explicit `RESTART`, a read that follows queued
-//!   writes, or a new `IC_TAR` — first flushes the pending write phase, which
-//!   is what lets a driver send a register pointer with `nostop` and then read.
+//!   writes, or a new `IC_TAR` — schedules the pending write phase ahead of
+//!   the read, which is what lets a driver send a register pointer with
+//!   `nostop` and then read.
+//!
+//! Time on the bus is counted in SCL periods of `HCNT + LCNT + 2` peripheral
+//! clocks, with nine SCL periods per address or data byte and a start and stop
+//! on top. A transaction occupies `STATUS.ACTIVITY` for that whole span and
+//! raises `STOP_DET` when the last stop bit has been on the wire.
 //!
 //! The board bridge installed by [`crate::chip`] replays the write phase before
 //! the read itself, so a read callback only has to return `len` bytes from an
 //! address.
 //!
-//! # What is approximated
+//! # The controller on the board
 //!
-//! Bus timing, clock stretching and arbitration are not modelled: the
-//! transaction completes on the register write that ends it. Clearing
-//! `IC_ENABLE.ENABLE` does not flush a queued write, because drivers sandwich
+//! Each instance is the master of the bus the board wires to its pins. The
+//! enable register is a gate, not a flush: drivers sandwich
 //! `enable = 0; tar = addr; enable = 1` between a `nostop` write and its
-//! repeated-start read; `ABORT` is the explicit flush. Slave mode is absent,
-//! so `RX_DONE`, `RD_REQ` and `GEN_CALL` stay clear and their clear registers
-//! are still readable. The write callback returns no acknowledgement, so a
-//! device that does not answer cannot be told apart from one that does;
-//! `TX_ABRT` with `ABRT_7B_ADDR_NOACK` and `MST_ON_HOLD` is raised when the
-//! controller has no usable target (master disabled, or a reserved/absent
-//! address in `IC_TAR`). A real NACK from a populated-looking address needs an
-//! acknowledgement from the bus, which the `FnMut(u8, &[u8])` callback in
-//! [`crate::chip`] does not carry.
+//! repeated-start read, so clearing `ENABLE` keeps a queued write and `ABORT`
+//! is the explicit discard. `TX_ABRT` with `ABRT_7B_ADDR_NOACK` and
+//! `MST_ON_HOLD` reports a controller with no usable target — master
+//! disabled, or a reserved/absent address in `IC_TAR` — which is the same
+//! handshake an unmapped part produces through the `FnMut(u8, &[u8])`
+//! callback in [`crate::chip`].
+//!
+//! The same instance serves as a bus target when `CON` clears `MASTER_MODE`
+//! and `SLAVE_DISABLE`: [`I2c::slave_transaction`] acknowledges `IC_SAR` — or a
+//! general call the block accepts — fills the receive FIFO with what the other
+//! master writes, drains the transmit FIFO for what it reads, and raises
+//! `RD_REQ`, `RX_DONE`, `GEN_CALL`, `START_DET` and `STOP_DET` across the
+//! transaction. The two roles share the RX and TX FIFOs, as the hardware does.
 
 use std::collections::VecDeque;
 
@@ -194,6 +203,23 @@ const COMP_PARAM_1: u32 = 0x00e0_0383;
 /// The design version the block reads back.
 const COMP_VERSION: u32 = 0x3132_302a;
 
+/// One phase the bus still has to clock out.
+#[derive(Debug)]
+enum BusOp {
+    Write {
+        address: u8,
+        bytes: Vec<u8>,
+        stopped: bool,
+    },
+    Read {
+        address: u8,
+        len: usize,
+        stopped: bool,
+    },
+    /// A stop with no data behind it.
+    Stop,
+}
+
 pub struct I2c {
     regs: RegisterFile,
     /// The board's write phase, installed by the chip adapter.
@@ -206,6 +232,11 @@ pub struct I2c {
     rx: VecDeque<u8>,
     /// Read commands issued since the last transaction boundary.
     read_pending: usize,
+    /// Phases scheduled on the bus, oldest first, each with the peripheral
+    /// clocks it still owes.
+    pending: VecDeque<(BusOp, u64)>,
+    /// Fractional peripheral clocks: system cycles × `clk_peri`.
+    clock_acc: u64,
     /// Sticky interrupt bits: everything except the level-sensitive
     /// `RX_FULL`, `TX_EMPTY` and `ACTIVITY`, which are computed on read.
     sticky: u32,
@@ -240,6 +271,8 @@ impl I2c {
             tx: VecDeque::new(),
             rx: VecDeque::new(),
             read_pending: 0,
+            pending: VecDeque::new(),
+            clock_acc: 0,
             sticky: 0,
             abort_source: 0,
             busy: false,
@@ -255,6 +288,59 @@ impl I2c {
     /// board bridge across the rebuild that replaces every block.
     pub fn take_callbacks(&mut self) -> (Option<I2cWrite>, Option<I2cRead>) {
         (self.write_cb.take(), self.read_cb.take())
+    }
+
+    /// Serve one transaction from another master on the bus, with the instance
+    /// in target mode.
+    ///
+    /// `write` is the data the master sends after the address and `read` is
+    /// how many bytes it clocks back out. The address is acknowledged when it
+    /// matches `IC_SAR` (or is a general call the block accepts); otherwise the
+    /// method returns `None`, which is the NACK the master sees. A write fills
+    /// the receive FIFO, a read drains the transmit FIFO, and the handshake
+    /// raises `RD_REQ`, `RX_DONE`, `GEN_CALL`, `START_DET` and `STOP_DET` the
+    /// way the block does. The FIFOs are the same two the master path uses,
+    /// because the hardware shares them between the two roles.
+    pub fn slave_transaction(&mut self, address: u8, write: &[u8], read: usize) -> Option<Vec<u8>> {
+        if !self.enabled()
+            || self.master_mode()
+            || self.regs.read(reg::CON) & con::SLAVE_DISABLE != 0
+        {
+            return None;
+        }
+        let address = address & 0x7f;
+        let general_call = address == 0 && self.regs.read(reg::ACK_GENERAL_CALL) & 1 != 0;
+        let sar = (self.regs.read(reg::SAR) & 0x7f) as u8;
+        if !general_call && address != sar {
+            return None;
+        }
+
+        self.busy = true;
+        self.sticky |= intr::START_DET;
+        if general_call {
+            self.sticky |= intr::GEN_CALL;
+        }
+        if !write.is_empty() {
+            for &byte in write {
+                if self.rx.len() >= FIFO_DEPTH {
+                    self.sticky |= intr::RX_OVER;
+                    self.rx.pop_front();
+                }
+                self.rx.push_back(byte);
+            }
+            self.sticky |= intr::RX_DONE;
+        }
+        let out = if read == 0 {
+            Vec::new()
+        } else {
+            self.sticky |= intr::RD_REQ;
+            (0..read)
+                .map(|_| self.tx.pop_front().unwrap_or(0xff))
+                .collect()
+        };
+        self.busy = false;
+        self.sticky |= intr::STOP_DET;
+        Some(out)
     }
 
     fn call_write(&mut self, address: u8, bytes: &[u8]) {
@@ -351,16 +437,50 @@ impl I2c {
         self.abort_source = source | (flushed << abrt::TX_FLUSH_SHIFT);
         self.tx.clear();
         self.read_pending = 0;
+        self.pending.clear();
+        self.clock_acc = 0;
         self.busy = false;
     }
 
-    /// Complete the queued write phase. `stopped` says whether the byte that
+    /// Clocks in one SCL period: the high and low counts plus the two edges.
+    fn scl_clocks(&self) -> u64 {
+        let con = self.regs.read(reg::CON);
+        let (high, low) = match (con & con::SPEED_MASK) >> 1 {
+            2 => (
+                self.regs.read(reg::FS_SCL_HCNT),
+                self.regs.read(reg::FS_SCL_LCNT),
+            ),
+            3 => (
+                self.regs.read(reg::HS_SCL_HCNT),
+                self.regs.read(reg::HS_SCL_LCNT),
+            ),
+            _ => (
+                self.regs.read(reg::SS_SCL_HCNT),
+                self.regs.read(reg::SS_SCL_LCNT),
+            ),
+        };
+        u64::from(high.max(1)) + u64::from(low.max(1)) + 2
+    }
+
+    /// Queue a phase behind whatever the bus is already doing. A phase with N
+    /// data bytes costs an address byte, the data and the stop: `9 × (N + 1)`
+    /// SCL periods, plus two for start and stop.
+    fn queue(&mut self, op: BusOp) {
+        let periods = match &op {
+            BusOp::Write { bytes, .. } => 9 * (bytes.len() as u64 + 1) + 2,
+            BusOp::Read { len, .. } => 9 * (*len as u64 + 1) + 2,
+            BusOp::Stop => 2,
+        };
+        let clocks = periods.saturating_mul(self.scl_clocks());
+        self.pending.push_back((op, clocks.max(1)));
+    }
+
+    /// Schedule the queued write phase. `stopped` says whether the byte that
     /// ended it carried `STOP` (as opposed to a repeated START).
     fn flush_write(&mut self, stopped: bool) {
         if self.tx.is_empty() {
             if stopped {
-                self.busy = false;
-                self.sticky |= intr::STOP_DET;
+                self.queue(BusOp::Stop);
             }
             return;
         }
@@ -369,14 +489,14 @@ impl I2c {
             return;
         };
         let bytes: Vec<u8> = self.tx.drain(..).collect();
-        self.call_write(address, &bytes);
-        self.busy = false;
-        if stopped {
-            self.sticky |= intr::STOP_DET;
-        }
+        self.queue(BusOp::Write {
+            address,
+            bytes,
+            stopped,
+        });
     }
 
-    /// Complete the queued read phase: one callback for the whole run, so a
+    /// Schedule the queued read phase: one callback for the whole run, so a
     /// device's register cursor advances once.
     fn flush_read(&mut self, stopped: bool) {
         let len = self.read_pending;
@@ -387,22 +507,52 @@ impl I2c {
             self.abort(abrt::ABRT_7B_ADDR_NOACK, true);
             return;
         };
-        // With no far end, the bus floats high.
-        let mut bytes = self.call_read(address, len);
-        bytes.resize(len, 0xff);
-        for byte in bytes.into_iter().take(len) {
-            if self.rx.len() < FIFO_DEPTH {
-                self.rx.push_back(byte);
-            } else {
-                // The real block holds SCL low; the instant model drops the
-                // surplus and reports the overrun.
-                self.sticky |= intr::RX_OVER;
-            }
-        }
         self.read_pending = 0;
-        self.busy = false;
-        if stopped {
-            self.sticky |= intr::STOP_DET;
+        self.queue(BusOp::Read {
+            address,
+            len,
+            stopped,
+        });
+    }
+
+    /// Run a phase whose time on the bus has elapsed.
+    fn complete(&mut self, op: BusOp) {
+        match op {
+            BusOp::Write {
+                address,
+                bytes,
+                stopped,
+            } => {
+                self.call_write(address, &bytes);
+                if stopped {
+                    self.sticky |= intr::STOP_DET;
+                }
+            }
+            BusOp::Read {
+                address,
+                len,
+                stopped,
+            } => {
+                // With no far end, the bus floats high.
+                let mut bytes = self.call_read(address, len);
+                bytes.resize(len, 0xff);
+                for byte in bytes.into_iter().take(len) {
+                    if self.rx.len() < FIFO_DEPTH {
+                        self.rx.push_back(byte);
+                    } else {
+                        // The block holds SCL low in this case; the model
+                        // drops the surplus and reports the overrun.
+                        self.sticky |= intr::RX_OVER;
+                    }
+                }
+                if stopped {
+                    self.sticky |= intr::STOP_DET;
+                }
+            }
+            BusOp::Stop => self.sticky |= intr::STOP_DET,
+        }
+        if self.pending.is_empty() {
+            self.busy = false;
         }
     }
 
@@ -600,9 +750,38 @@ impl I2c {
         }
     }
 
-    pub fn tick(&mut self, _cycles: u64) {
-        // Transactions complete on the register write that ends them, so the
-        // clock has no work to do.
+    /// Advance the bus by `cycles` of the system clock. A queued phase runs
+    /// when the SCL periods it needs have elapsed.
+    pub fn tick(&mut self, cycles: u64, sys_hz: u32, peri_hz: u32) {
+        if self.pending.is_empty() {
+            return;
+        }
+        // The block counts peripheral clocks; one is sys_hz / peri_hz system
+        // cycles, and keeping the fraction in the accumulator makes an odd
+        // ratio exact over the whole transaction.
+        let peri = u64::from(peri_hz.max(1));
+        let threshold = u64::from(sys_hz.max(1));
+        // `clock_acc` counts peripheral clocks scaled by `sys_hz`, so a
+        // `clk_peri` that is not a whole fraction of `clk_sys` still adds up
+        // exactly.
+        let mut acc = self.clock_acc.saturating_add(cycles.saturating_mul(peri));
+        loop {
+            let Some(front) = self.pending.front_mut() else {
+                break;
+            };
+            let need = front.1.saturating_mul(threshold);
+            if acc >= need {
+                acc -= need;
+                let (op, _) = self.pending.pop_front().expect("the front exists");
+                self.complete(op);
+                continue;
+            }
+            let whole = acc / threshold;
+            front.1 -= whole;
+            acc -= whole * threshold;
+            break;
+        }
+        self.clock_acc = acc;
     }
 
     pub fn irq(&self) -> bool {
@@ -628,6 +807,12 @@ mod tests {
 
     type WriteLog = Rc<RefCell<Vec<(u8, Vec<u8>)>>>;
 
+    /// Let every queued bus phase run to completion. The model's clocks are
+    /// one system cycle each, and a full transaction is a few hundred.
+    fn settle(i2c: &mut I2c) {
+        i2c.tick(100_000, 1, 1);
+    }
+
     fn record_write(i2c: &mut I2c) -> WriteLog {
         let log = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&log);
@@ -649,8 +834,12 @@ mod tests {
         assert!(log.borrow().is_empty(), "no callback before STOP");
         // The last byte carries STOP.
         i2c.write(reg::DATA_CMD, 0x03u32 | data_cmd::STOP);
+        assert!(log.borrow().is_empty(), "the bytes are still on the wire");
+        assert_ne!(i2c.read(reg::STATUS) & status::ACTIVITY, 0);
 
+        settle(&mut i2c);
         assert_eq!(*log.borrow(), vec![(0x48, vec![0x01, 0x02, 0x03])]);
+        assert_eq!(i2c.read(reg::STATUS) & status::ACTIVITY, 0);
         assert_ne!(i2c.read(reg::RAW_INTR_STAT) & intr::STOP_DET, 0);
         assert_ne!(i2c.read(reg::STATUS) & status::TFE, 0);
     }
@@ -671,7 +860,9 @@ mod tests {
         i2c.write(reg::DATA_CMD, data_cmd::READ);
         assert_eq!(i2c.read(reg::RXFLR), 0, "the run completes at STOP");
         i2c.write(reg::DATA_CMD, data_cmd::READ | data_cmd::STOP);
+        assert_eq!(i2c.read(reg::RXFLR), 0, "the read is still on the wire");
 
+        settle(&mut i2c);
         assert_eq!(i2c.read(reg::RXFLR), 2);
         assert_ne!(i2c.read(reg::RAW_INTR_STAT) & intr::RX_FULL, 0);
         assert_eq!(i2c.read(reg::DATA_CMD), 0x19);
@@ -692,6 +883,7 @@ mod tests {
         // The read's first command is a repeated start: flush the pointer.
         i2c.write(reg::DATA_CMD, data_cmd::READ | data_cmd::STOP);
 
+        settle(&mut i2c);
         assert_eq!(*log.borrow(), vec![(0x48, vec![0x00])]);
         assert_eq!(i2c.read(reg::RXFLR), 1);
     }
@@ -709,8 +901,10 @@ mod tests {
         i2c.write(reg::TAR, 0x48);
         i2c.write(reg::ENABLE, enable::ENABLE);
 
+        settle(&mut i2c);
         assert_eq!(*log.borrow(), vec![(0x48, vec![0x01])]);
         i2c.write(reg::DATA_CMD, data_cmd::READ | data_cmd::STOP);
+        settle(&mut i2c);
         assert_eq!(i2c.read(reg::RXFLR), 1);
     }
 
@@ -765,11 +959,41 @@ mod tests {
         i2c.set_callbacks(Box::new(|_, _| {}), Box::new(|_, len| vec![0; len]));
         i2c.write(reg::TAR, 0x48);
         i2c.write(reg::DATA_CMD, data_cmd::READ | data_cmd::STOP);
+        settle(&mut i2c);
         assert!(!i2c.irq(), "mask is clear");
         i2c.write(reg::INTR_MASK, intr::RX_FULL);
         assert!(i2c.irq());
         assert_ne!(i2c.read(reg::INTR_STAT) & intr::RX_FULL, 0);
         i2c.write(reg::CLR_INTR, 0);
         assert_eq!(i2c.read(reg::INTR_STAT) & intr::RX_FULL, intr::RX_FULL);
+    }
+
+    #[test]
+    fn a_master_can_address_the_instance_as_a_target() {
+        let mut i2c = I2c::new();
+        i2c.write(reg::CON, con::RESTART_EN);
+        i2c.write(reg::SAR, 0x42);
+        i2c.write(reg::ENABLE, enable::ENABLE);
+
+        assert_eq!(
+            i2c.slave_transaction(0x43, &[1], 0),
+            None,
+            "another address is not acknowledged"
+        );
+        assert_eq!(
+            i2c.slave_transaction(0x42, &[0xa5, 0x5a], 0),
+            Some(Vec::new())
+        );
+        assert_eq!(i2c.read(reg::DATA_CMD) & 0xff, 0xa5);
+        assert_eq!(i2c.read(reg::DATA_CMD) & 0xff, 0x5a);
+        assert_ne!(i2c.read(reg::RAW_INTR_STAT) & intr::RX_DONE, 0);
+
+        i2c.tx.push_back(0x3c);
+        assert_eq!(
+            i2c.slave_transaction(0x42, &[], 2),
+            Some(vec![0x3c, 0xff]),
+            "the target sends what firmware queued, then the idle level"
+        );
+        assert_ne!(i2c.read(reg::RAW_INTR_STAT) & intr::RD_REQ, 0);
     }
 }

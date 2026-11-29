@@ -15,10 +15,13 @@
 //! the machine asks when it builds each pin's level, so a PIO output reaches
 //! the board only while `GPIOx_CTRL.FUNCSEL` names this block.
 //!
-//! One piece of the silicon is simplified: the two-cycle input synchroniser is
-//! bypassed, so a pin read by `IN`, `WAIT` or `JMP PIN` is the level the
-//! machine last saw rather than the level two cycles ago. `INPUT_SYNC_BYPASS`
-//! asks for exactly that, and the delayed path changes no program's result.
+//! # Pin inputs
+//!
+//! The block samples every pad when the machine advances it, and a state
+//! machine reads those sampled levels in `IN`, `WAIT`, `JMP PIN` and the
+//! side-set enable path. A level the board changes between two advances is
+//! seen from the next advance, which is the two-clock input synchroniser the
+//! datasheet places in front of every GPIO.
 
 use std::collections::VecDeque;
 
@@ -693,21 +696,24 @@ impl Pio {
     /// again on the next clock.
     fn execute(&mut self, sm: usize, instr: u16) -> bool {
         let sideset_count = self.sm[sm].sideset_count();
+        // The side-set is decoded first but written last: when it overlaps a
+        // pin an OUT or SET touches on the same cycle, the datasheet gives the
+        // side-set priority (§3.5.6).
+        let mut side = None;
         if sideset_count > 0 {
             let field = u32::from((instr >> 8) & 0x1f);
-            let side = field >> (5 - sideset_count);
+            let bits = field >> (5 - sideset_count);
             let data_bits =
                 sideset_count - u32::from(self.sm[sm].execctrl & execctrl::SIDE_EN != 0);
             let (enabled, data) = if self.sm[sm].execctrl & execctrl::SIDE_EN != 0 {
                 let enable_bit = 1u32 << data_bits;
-                (side & enable_bit != 0, side & (enable_bit - 1))
+                (bits & enable_bit != 0, bits & (enable_bit - 1))
             } else {
-                (true, side)
+                (true, bits)
             };
             if enabled {
                 let directions = self.sm[sm].execctrl & execctrl::SIDE_PINDIR != 0;
-                let base = self.sm[sm].sideset_base();
-                self.write_pins(base, data, data_bits, directions);
+                side = Some((self.sm[sm].sideset_base(), data, data_bits, directions));
             }
         }
         let delay_bits = 5 - sideset_count;
@@ -732,6 +738,12 @@ impl Pio {
                 false
             }
         };
+        if let Some((base, data, count, directions)) = side {
+            // A stalled instruction holds the side-set on the pins for every
+            // clock it waits, which is how a side-set clock pulses under a
+            // WAIT.
+            self.write_pins(base, data, count, directions);
+        }
         self.sm[sm].stalled = stalled;
         if !stalled {
             self.sm[sm].delay = delay;
@@ -1053,6 +1065,24 @@ mod tests {
         enable(&mut pio, 0);
         pio.tick(1, 0);
         assert_eq!(pio.pad_out & 0xf, 0b1010, "OUT put the word on GP0..GP3");
+    }
+
+    #[test]
+    fn a_side_set_wins_over_an_out_on_the_same_pin() {
+        let mut pio = Pio::new();
+        // OUT PINS, 4 writes 0b1111 to GP0..GP3; the two-bit side-set writes
+        // 0b00 across GP0..GP1 in the same cycle, and takes priority.
+        pio.program[0] = 0x6004;
+        pio.sm[0].pinctrl = (4 << pinctrl::OUT_COUNT_SHIFT) | (2 << pinctrl::SIDESET_COUNT_SHIFT);
+        pio.sm[0].shiftctrl |= shiftctrl::AUTOPULL;
+        pio.tx[0].push_back(0b1111);
+        enable(&mut pio, 0);
+        pio.tick(1, 0);
+        assert_eq!(
+            pio.pad_out & 0xf,
+            0b1100,
+            "the side-set drove GP0 and GP1 low after the OUT"
+        );
     }
 
     #[test]

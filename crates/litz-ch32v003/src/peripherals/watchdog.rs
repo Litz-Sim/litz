@@ -5,9 +5,11 @@
 //! `0x5555` unlocks the prescaler and reload registers. A counter that reaches
 //! zero asks the machine for a reset.
 //!
-//! WWDG counts down from its 7-bit window value at a divided APB clock. When
-//! the counter falls below `CFR.W` it raises its early-wakeup interrupt; when
-//! it falls out of the 7-bit range it asks for a reset.
+//! WWDG counts down from its 7-bit window value at `PCLK1 / 4096`, further
+//! divided by the `WDGTB` field of `CFR[8:7]`. `PCLK1` is whatever the RCC
+//! `CFGR0` prescaler selects, so a firmware that halves APB1 halves the
+//! watchdog too. When the counter falls to `CFR.W` the early-wakeup interrupt
+//! fires; when it falls out of the 7-bit range it asks for a reset.
 //!
 //! Both watchdogs only request a reset: the machine turns that into
 //! [`crate::machine::Stop::Reset`] and the adapter reports it, the same way a
@@ -162,17 +164,21 @@ impl Wwdg {
         self.regs.read(wwdg_reg::CFR) & 0x7f
     }
 
-    /// Advance by `cycles`; returns `true` when the watchdog asks for a reset.
-    pub fn tick(&mut self, cycles: u64) -> bool {
-        if !self.running || cycles == 0 {
+    /// Advance by `cycles` CPU cycles with the watchdog clocked from `pclk1_hz`;
+    /// returns `true` when it asks for a reset.
+    pub fn tick(&mut self, cycles: u64, pclk1_hz: u64, cpu_hz: u64) -> bool {
+        if !self.running || cycles == 0 || pclk1_hz == 0 {
             return false;
         }
-        // The window counter runs from PCLK1 divided by 4096 and the prescaler.
+        // PCLK1 is the CPU clock's peer; convert the CPU cycles into PCLK1
+        // cycles before dividing by 4096 and the WDGTB prescaler.
+        let scaled = cycles.saturating_mul(pclk1_hz);
+        let total = self.accumulator.saturating_add(scaled);
+        let pclk_cycles = total / cpu_hz.max(1);
+        self.accumulator = total % cpu_hz.max(1);
         let prescaler = 1u64 << ((self.regs.read(wwdg_reg::CFR) >> 7) & 0x3);
         let period = 4096 * prescaler;
-        self.accumulator = self.accumulator.saturating_add(cycles);
-        let steps = self.accumulator / period;
-        self.accumulator %= period;
+        let steps = pclk_cycles / period;
         if steps == 0 {
             return false;
         }
@@ -192,12 +198,13 @@ impl Wwdg {
     }
 
     /// CPU cycles until the counter reaches zero, for the idle-time skip.
-    pub fn cycles_to_next(&self) -> Option<u64> {
-        if !self.running {
+    pub fn cycles_to_next(&self, cpu_hz: u64, pclk1_hz: u64) -> Option<u64> {
+        if !self.running || pclk1_hz == 0 {
             return None;
         }
         let prescaler = 1u64 << ((self.regs.read(wwdg_reg::CFR) >> 7) & 0x3);
-        Some(u64::from(self.counter).max(1) * 4096 * prescaler)
+        let pclk_cycles = u64::from(self.counter).max(1) * 4096 * prescaler;
+        Some(pclk_cycles.saturating_mul(cpu_hz) / pclk1_hz + 1)
     }
 
     pub fn read(&mut self, off: u32) -> u32 {
@@ -261,6 +268,35 @@ mod tests {
     fn the_wwdg_counts_down_from_its_window() {
         let mut wwdg = Wwdg::new();
         wwdg.write(wwdg_reg::CTLR, 0x80 | 0x40);
-        assert!(wwdg.tick(4096 * 10_000));
+        assert!(wwdg.tick(4096 * 10_000, 48_000_000, 48_000_000));
+    }
+
+    #[test]
+    fn the_wwdg_is_clocked_from_pclk1() {
+        // 4096 * 100 CPU cycles is 100 counter steps at PCLK1 = 48 MHz, past
+        // the 64-step count, but only 50 steps at PCLK1 = 24 MHz.
+        let mut fast = Wwdg::new();
+        fast.write(wwdg_reg::CTLR, 0x80 | 0x40);
+        assert!(fast.tick(4096 * 100, 48_000_000, 48_000_000));
+
+        let mut slow = Wwdg::new();
+        slow.write(wwdg_reg::CTLR, 0x80 | 0x40);
+        assert!(!slow.tick(4096 * 100, 24_000_000, 48_000_000));
+    }
+
+    #[test]
+    fn the_early_wakeup_interrupt_fires_at_the_window() {
+        let mut wwdg = Wwdg::new();
+        wwdg.write(wwdg_reg::CTLR, 0x80 | 0x40);
+        // W = 0x20 and EWI (bit 9) enabled. The counter starts at 0x40, so 31
+        // steps leave it at 0x21, one above the window, and the 32nd reaches W.
+        wwdg.write(wwdg_reg::CFR, 0x20 | (1 << 9));
+        assert!(!wwdg.irq());
+        wwdg.tick(4096 * 31, 48_000_000, 48_000_000);
+        assert!(!wwdg.irq(), "0x21 is still above the window");
+        wwdg.tick(4096, 48_000_000, 48_000_000);
+        assert!(wwdg.irq(), "counter reached the window");
+        wwdg.write(wwdg_reg::SR, 1);
+        assert!(!wwdg.irq());
     }
 }

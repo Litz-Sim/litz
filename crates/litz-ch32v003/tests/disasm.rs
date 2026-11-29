@@ -17,7 +17,7 @@ fn chip_with(image: &Image) -> Ch32v003 {
 #[test]
 fn the_disassembler_prints_the_program_it_is_given() {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(
         0x10,
         &[
@@ -57,10 +57,12 @@ fn the_disassembler_prints_the_program_it_is_given() {
 #[test]
 fn the_register_file_keeps_rv32e_at_sixteen_words() {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, &[addi(1, 0, 5), SELF]);
     let mut chip = chip_with(&image);
     assert!(chip.debug_available());
+    assert_eq!(chip.debug_pc(), Some(0), "reset starts at the table");
+    chip.debug_step(); // `j handle_reset`
     assert_eq!(chip.debug_pc(), Some(0x10));
 
     assert_eq!(chip.debug_step(), Some(litz_board::Stop::Idle));
@@ -77,7 +79,7 @@ fn the_register_file_keeps_rv32e_at_sixteen_words() {
 #[test]
 fn breakpoints_stop_the_run_before_the_instruction() {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, &[addi(1, 0, 1), addi(2, 0, 2), SELF]);
     let mut chip = chip_with(&image);
     chip.debug_set_breakpoints(&[0x14]);
@@ -92,7 +94,7 @@ fn breakpoints_stop_the_run_before_the_instruction() {
 #[test]
 fn memory_reads_and_the_flash_image_agree() {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, &[addi(1, 0, 5), SELF]);
     let mut chip = chip_with(&image);
 
@@ -109,7 +111,7 @@ fn only_a_firmware_image_loads_and_an_illegal_word_traps() {
     assert!(error.contains("firmware"), "{error}");
 
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, &[mul(1, 2, 3)]);
     let mut chip = chip_with(&image);
     assert_eq!(chip.run(20).stop, litz_board::Stop::Trap);

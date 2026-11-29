@@ -1,7 +1,8 @@
 //! RV32EC instruction semantics, proved with hand-assembled words.
 //!
 //! Every program here is laid out the way the part boots: word 0 of flash is
-//! the reset vector, and the code itself starts at the address it names.
+//! `j handle_reset`, as WCH's startup lays it out, and the code itself starts
+//! where that jump lands.
 
 mod common;
 
@@ -9,14 +10,16 @@ use common::*;
 use litz_ch32v003::{Machine, Stop};
 
 /// Load `program` at `0x10` behind a reset vector, boot, and return the
-/// machine ready to run.
+/// machine ready to run. The tests here measure the instructions they wrote,
+/// so the boot jump into `0x10` is not left to charge cycles of its own.
 fn boot(program: &[u32]) -> Machine {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.place(0x10, program);
     let mut machine = Machine::new();
     machine.load_flash(0, &image.bytes()).unwrap();
     machine.boot();
+    machine.cpu.pc = 0x10;
     machine
 }
 
@@ -194,7 +197,7 @@ fn loads_and_stores_move_bytes_halfwords_and_words() {
 #[test]
 fn the_compressed_encodings_execute() {
     let mut image = Image::new();
-    image.word(0, 0x10);
+    image.word(0, jal(0, 0x10));
     image.half(0x10, c_li(8, 5));
     image.half(0x12, c_addi(8, 3));
     image.half(0x14, c_slli(8, 2));
@@ -300,8 +303,9 @@ fn instruction_costs_are_visible_in_cycles() {
 
     let [hi, lo] = li32(1, 0x2000_0000);
     let mut machine = boot(&[hi, lo, lw(2, 1, 0)]);
-    machine.run(4); // lui + addi are one cycle each; the load is two
-    assert_eq!(machine.cycles(), 4);
+    machine.run(5); // lui + addi are one cycle each; the load is two plus its
+    // one SRAM bus cycle from the machine's memory.
+    assert_eq!(machine.cycles(), 5);
 
     let mut machine = boot(&[beq(0, 0, 8), NOP]);
     machine.run(1);

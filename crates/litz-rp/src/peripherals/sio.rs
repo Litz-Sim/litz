@@ -350,8 +350,9 @@ pub struct Sio {
     /// The last word a core wrote to a FIFO, with the core that wrote it.
     pending_write: Option<(u8, u32)>,
     /// The hardware divider: both operands for each signedness, the last
-    /// result, and the dirty flag. The divide completes on the operand write
-    /// here, so `READY` is always set.
+    /// result, and the dirty flag. The result is computed when the operand is
+    /// written, and `DIV_CSR.READY` stays low for the eight cycles the
+    /// silicon's restore-and-complement divider takes.
     div_udividend: u32,
     div_udivisor: u32,
     div_sdividend: u32,
@@ -360,6 +361,8 @@ pub struct Sio {
     div_remainder: u32,
     div_dirty: bool,
     div_signed: bool,
+    /// Cycles the divider still needs before `READY` sets.
+    div_cycles: u64,
     pub regs: RegisterFile,
 }
 
@@ -387,16 +390,18 @@ impl Sio {
             div_remainder: 0,
             div_dirty: false,
             div_signed: false,
+            div_cycles: 0,
             regs: RegisterFile::new(0x100 / 4),
         }
     }
 
-    /// Complete the divide the operand write just started. The silicon takes
-    /// eight cycles; here the result is ready before the write returns, which
-    /// is indistinguishable to software that polls `READY` or reads after the
-    /// documented delay.
+    /// Complete the divide the operand write just started. The result is
+    /// computed now, but `READY` reports it only after the eight cycles the
+    /// silicon's divider runs, which is what a firmware polling `DIV_CSR`
+    /// waits for.
     fn divide(&mut self) {
         self.div_dirty = true;
+        self.div_cycles = 8;
         if self.div_signed {
             let dividend = self.div_sdividend as i32;
             let divisor = self.div_sdivisor as i32;
@@ -414,6 +419,11 @@ impl Sio {
             self.div_quotient = u32::MAX;
             self.div_remainder = self.div_udividend;
         }
+    }
+
+    /// Advance the divider by `cycles`. `DIV_CSR.READY` follows it.
+    pub fn tick(&mut self, cycles: u64) {
+        self.div_cycles = self.div_cycles.saturating_sub(cycles);
     }
 
     /// The word a core wrote to a FIFO, for the machine to act on.
@@ -469,7 +479,7 @@ impl Sio {
                 self.div_quotient
             }
             reg::DIV_REMAINDER => self.div_remainder,
-            reg::DIV_CSR => 1 | u32::from(self.div_dirty) << 1,
+            reg::DIV_CSR => u32::from(self.div_cycles == 0) | u32::from(self.div_dirty) << 1,
             off if (reg::INTERP0..reg::SPINLOCK0).contains(&off) => {
                 let index = ((off - reg::INTERP0) / reg::INTERP_STRIDE) as usize;
                 let inner = (off - reg::INTERP0) % reg::INTERP_STRIDE;
@@ -656,6 +666,19 @@ mod tests {
             0xffff_e800,
             "the same value the datasheet prints for simple_blend3"
         );
+    }
+
+    #[test]
+    fn the_divider_reports_not_ready_for_eight_clocks() {
+        let mut sio = Sio::new();
+        sio.write(reg::DIV_UDIVIDEND, 100, 0);
+        sio.write(reg::DIV_UDIVISOR, 5, 0);
+        assert_eq!(sio.read(reg::DIV_CSR, 0) & 1, 0, "READY drops on the write");
+        sio.tick(7);
+        assert_eq!(sio.read(reg::DIV_CSR, 0) & 1, 0);
+        sio.tick(1);
+        assert_eq!(sio.read(reg::DIV_CSR, 0) & 1, 1);
+        assert_eq!(sio.read(reg::DIV_QUOTIENT, 0), 20);
     }
 
     #[test]

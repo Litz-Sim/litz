@@ -36,6 +36,40 @@ pub struct Features {
     pub spm: bool,
 }
 
+/// One peripheral a `PRR` bit can stop the clock to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerGate {
+    Adc,
+    Spi,
+    Twi,
+    Usart(usize),
+    Timer(u8),
+    Usb,
+}
+
+/// One `PRR` bit and the peripheral it gates.
+#[derive(Clone, Copy, Debug)]
+pub struct PowerGateSpec {
+    pub gate: PowerGate,
+    /// `PRR`, `PRR0` or `PRR1`.
+    pub register: u16,
+    /// Bit within that register.
+    pub bit: u8,
+}
+
+/// How a part encodes its analog multiplexer, and whether that encoding
+/// includes differential channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DifferentialKind {
+    /// Single-ended channels only (ATmega328P).
+    None,
+    /// The ATtiny85's four-bit code: pairs with 1x/20x gain.
+    Tiny,
+    /// The 64-entry `MUX5:0` table of the ATmega2560 and ATmega32U4: pairs with
+    /// 1x/10x/200x gain.
+    Mega,
+}
+
 /// How a host-facing pin number is derived from a port bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinNumbering {
@@ -160,6 +194,9 @@ pub struct TimerSpec {
     pub masks: FlagMasks,
     /// Compare output for channels A, B and C.
     pub outputs: [Option<ComparePin>; 3],
+    /// Inverted (complementary) compare outputs, on parts whose timer has
+    /// them. The ATmega32U4's Timer4 is the only one here.
+    pub complementary: [Option<ComparePin>; 3],
     /// The input-capture pin, when the timer has a capture unit.
     pub capture_pin: Option<ComparePin>,
 }
@@ -206,6 +243,9 @@ pub struct AdcConfig {
     pub ground_mux: Option<u8>,
     /// Channels the host can inject a voltage into.
     pub channels: u8,
+    /// Whether the MUX codes include differential pairs and a gain stage, and
+    /// which encoding they use.
+    pub differential: DifferentialKind,
 }
 
 /// One external interrupt: its vector, pin, sense register and enable bit.
@@ -349,6 +389,23 @@ pub struct Device {
     /// brings both out.
     pub comparator: Option<(ComparePin, ComparePin)>,
     pub usb: bool,
+    /// Bytes in one flash page for `SPM`/`SPM Z+`; zero when the part has no
+    /// self-programming.
+    pub spm_page_size: usize,
+    /// `CLKPR`, the system clock prescaler.
+    pub clock_prescale: u16,
+    /// `PRR`, or `PRR0` on parts that split the register.
+    pub power_reduction: u16,
+    /// `PRR1` on the parts that have a second power-reduction register.
+    pub power_reduction1: u16,
+    /// `SMCR`, or the ATtiny85's `MCUCR` where the sleep bits live.
+    pub sleep_control: u16,
+    /// Bit in the sleep-control register that enables `SLEEP`.
+    pub sleep_enable_bit: u8,
+    /// Bit position of the three sleep-mode bits.
+    pub sleep_mode_shift: u8,
+    /// Which `PRR` bits gate which peripheral.
+    pub gates: &'static [PowerGateSpec],
 }
 
 impl Device {
@@ -469,6 +526,185 @@ const fn usart(
         vector_tx,
     }
 }
+
+const NO_COMPLEMENTARY: [Option<ComparePin>; 3] = [None; 3];
+
+static GATES_328P: &[PowerGateSpec] = &[
+    PowerGateSpec {
+        gate: PowerGate::Adc,
+        register: 0x64,
+        bit: 0,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Usart(0),
+        register: 0x64,
+        bit: 1,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Spi,
+        register: 0x64,
+        bit: 2,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(1),
+        register: 0x64,
+        bit: 3,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(0),
+        register: 0x64,
+        bit: 5,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(2),
+        register: 0x64,
+        bit: 6,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Twi,
+        register: 0x64,
+        bit: 7,
+    },
+];
+
+static GATES_2560: &[PowerGateSpec] = &[
+    PowerGateSpec {
+        gate: PowerGate::Adc,
+        register: 0x64,
+        bit: 0,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Usart(0),
+        register: 0x64,
+        bit: 1,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Spi,
+        register: 0x64,
+        bit: 2,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(1),
+        register: 0x64,
+        bit: 3,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(0),
+        register: 0x64,
+        bit: 5,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(2),
+        register: 0x64,
+        bit: 6,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Twi,
+        register: 0x64,
+        bit: 7,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Usart(1),
+        register: 0x65,
+        bit: 0,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Usart(2),
+        register: 0x65,
+        bit: 1,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Usart(3),
+        register: 0x65,
+        bit: 2,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(3),
+        register: 0x65,
+        bit: 3,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(4),
+        register: 0x65,
+        bit: 4,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(5),
+        register: 0x65,
+        bit: 5,
+    },
+];
+
+static GATES_TINY: &[PowerGateSpec] = &[
+    PowerGateSpec {
+        gate: PowerGate::Adc,
+        register: 0x40,
+        bit: 0,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(0),
+        register: 0x40,
+        bit: 2,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(1),
+        register: 0x40,
+        bit: 3,
+    },
+];
+
+static GATES_32U4: &[PowerGateSpec] = &[
+    PowerGateSpec {
+        gate: PowerGate::Adc,
+        register: 0x64,
+        bit: 0,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Usart(1),
+        register: 0x64,
+        bit: 1,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Spi,
+        register: 0x64,
+        bit: 2,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(1),
+        register: 0x64,
+        bit: 3,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(0),
+        register: 0x64,
+        bit: 5,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(2),
+        register: 0x64,
+        bit: 6,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Twi,
+        register: 0x64,
+        bit: 7,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(3),
+        register: 0x65,
+        bit: 3,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Timer(4),
+        register: 0x65,
+        bit: 4,
+    },
+    PowerGateSpec {
+        gate: PowerGate::Usb,
+        register: 0x65,
+        bit: 2,
+    },
+];
 
 const NO_USART: UsartSpec = UsartSpec {
     control_a: NONE,
@@ -662,6 +898,7 @@ pub static ATMEGA328P: Device = Device {
                 Some(ComparePin { port: 2, bit: 5 }),
                 None,
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 1,
@@ -699,6 +936,7 @@ pub static ATMEGA328P: Device = Device {
                 Some(ComparePin { port: 0, bit: 2 }),
                 None,
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 2,
@@ -735,6 +973,7 @@ pub static ATMEGA328P: Device = Device {
                 Some(ComparePin { port: 2, bit: 3 }),
                 None,
             ],
+            complementary: NO_COMPLEMENTARY,
         },
     ],
     usarts: [
@@ -770,6 +1009,8 @@ pub static ATMEGA328P: Device = Device {
         bandgap_mux: Some(14),
         ground_mux: Some(15),
         channels: 16,
+        // The ATmega328P's MUX is single-ended only.
+        differential: DifferentialKind::None,
     },
     ext_ints: &[
         ExtIntSpec {
@@ -817,6 +1058,14 @@ pub static ATMEGA328P: Device = Device {
         ComparePin { port: 2, bit: 7 },
     )),
     usb: false,
+    spm_page_size: 128,
+    clock_prescale: 0x61,
+    power_reduction: 0x64,
+    power_reduction1: NONE,
+    sleep_control: 0x53,
+    sleep_enable_bit: 0,
+    sleep_mode_shift: 1,
+    gates: GATES_328P,
 };
 
 const EMPTY_MASKS: FlagMasks = FlagMasks {
@@ -1118,6 +1367,7 @@ pub static ATMEGA2560: Device = Device {
                 Some(ComparePin { port: 6, bit: 5 }),
                 None,
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 1,
@@ -1155,6 +1405,7 @@ pub static ATMEGA2560: Device = Device {
                 Some(ComparePin { port: 1, bit: 6 }),
                 Some(ComparePin { port: 1, bit: 7 }),
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 2,
@@ -1191,6 +1442,7 @@ pub static ATMEGA2560: Device = Device {
                 Some(ComparePin { port: 7, bit: 6 }),
                 None,
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 3,
@@ -1228,6 +1480,7 @@ pub static ATMEGA2560: Device = Device {
                 Some(ComparePin { port: 4, bit: 4 }),
                 Some(ComparePin { port: 4, bit: 5 }),
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 4,
@@ -1265,6 +1518,7 @@ pub static ATMEGA2560: Device = Device {
                 Some(ComparePin { port: 7, bit: 4 }),
                 Some(ComparePin { port: 7, bit: 5 }),
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 5,
@@ -1302,6 +1556,7 @@ pub static ATMEGA2560: Device = Device {
                 Some(ComparePin { port: 10, bit: 4 }),
                 Some(ComparePin { port: 10, bit: 5 }),
             ],
+            complementary: NO_COMPLEMENTARY,
         },
     ],
     usarts: [
@@ -1367,6 +1622,7 @@ pub static ATMEGA2560: Device = Device {
         bandgap_mux: Some(0x1e),
         ground_mux: Some(0x1f),
         channels: 16,
+        differential: DifferentialKind::Mega,
     },
     ext_ints: &[
         ExtIntSpec {
@@ -1462,6 +1718,14 @@ pub static ATMEGA2560: Device = Device {
         ComparePin { port: 4, bit: 3 },
     )),
     usb: false,
+    spm_page_size: 256,
+    clock_prescale: 0x61,
+    power_reduction: 0x64,
+    power_reduction1: 0x65,
+    sleep_control: 0x53,
+    sleep_enable_bit: 0,
+    sleep_mode_shift: 1,
+    gates: GATES_2560,
 };
 
 // -- ATtiny85 --------------------------------------------------------------
@@ -1605,6 +1869,7 @@ pub static ATTINY85: Device = Device {
                 Some(ComparePin { port: 0, bit: 1 }),
                 None,
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 1,
@@ -1641,6 +1906,7 @@ pub static ATTINY85: Device = Device {
                 Some(ComparePin { port: 0, bit: 4 }),
                 None,
             ],
+            complementary: NO_COMPLEMENTARY,
         },
     ],
     usarts: [NO_USART, NO_USART, NO_USART, NO_USART],
@@ -1661,6 +1927,7 @@ pub static ATTINY85: Device = Device {
         bandgap_mux: Some(0x0c),
         ground_mux: Some(0x0d),
         channels: 4,
+        differential: DifferentialKind::Tiny,
     },
     ext_ints: &[ExtIntSpec {
         vector: 1,
@@ -1682,6 +1949,15 @@ pub static ATTINY85: Device = Device {
         ComparePin { port: 0, bit: 1 },
     )),
     usb: false,
+    spm_page_size: 64,
+    // The ATtiny85 keeps the sleep-enable and mode bits in MCUCR.
+    clock_prescale: 0x46,
+    power_reduction: 0x40,
+    power_reduction1: NONE,
+    sleep_control: 0x55,
+    sleep_enable_bit: 5,
+    sleep_mode_shift: 3,
+    gates: GATES_TINY,
 };
 
 // -- ATmega32U4 ------------------------------------------------------------
@@ -1696,7 +1972,10 @@ pub static ATMEGA32U4: Device = Device {
     eeprom_size: 1024,
     sram_start: 0x0100,
     ramend: 0x0aff,
-    pc_bytes: 2,
+    // The ATmega32U4 keeps the 3-byte return-address frame of its ABI even
+    // though its program counter is only 16 bits (datasheet: the stack pointer
+    // is decremented by three on a call or interrupt).
+    pc_bytes: 3,
     vector_words: 2,
     interrupt_cycles: 5,
     call_cycles: 5,
@@ -1904,6 +2183,7 @@ pub static ATMEGA32U4: Device = Device {
                 Some(ComparePin { port: 2, bit: 0 }),
                 None,
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 1,
@@ -1941,6 +2221,7 @@ pub static ATMEGA32U4: Device = Device {
                 Some(ComparePin { port: 0, bit: 6 }),
                 Some(ComparePin { port: 0, bit: 7 }),
             ],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 3,
@@ -1974,6 +2255,7 @@ pub static ATMEGA32U4: Device = Device {
             },
             capture_pin: Some(ComparePin { port: 1, bit: 7 }),
             outputs: [Some(ComparePin { port: 1, bit: 6 }), None, None],
+            complementary: NO_COMPLEMENTARY,
         },
         TimerSpec {
             index: 4,
@@ -2007,7 +2289,18 @@ pub static ATMEGA32U4: Device = Device {
                 capture: 0,
             },
             capture_pin: None,
-            outputs: [None, None, Some(ComparePin { port: 2, bit: 7 })],
+            // OC4A = PC7, OC4B = PB6, OC4D = PD7.
+            outputs: [
+                Some(ComparePin { port: 1, bit: 7 }),
+                Some(ComparePin { port: 0, bit: 6 }),
+                Some(ComparePin { port: 2, bit: 7 }),
+            ],
+            // The complementary outputs, ~OC4A = PC6 and ~OC4B = PB5.
+            complementary: [
+                Some(ComparePin { port: 1, bit: 6 }),
+                Some(ComparePin { port: 0, bit: 5 }),
+                None,
+            ],
         },
     ],
     usarts: [
@@ -2043,6 +2336,7 @@ pub static ATMEGA32U4: Device = Device {
         bandgap_mux: Some(0x1e),
         ground_mux: Some(0x1f),
         channels: 12,
+        differential: DifferentialKind::Mega,
     },
     ext_ints: &[
         ExtIntSpec {
@@ -2095,6 +2389,14 @@ pub static ATMEGA32U4: Device = Device {
     }],
     comparator: None,
     usb: true,
+    spm_page_size: 128,
+    clock_prescale: 0x61,
+    power_reduction: 0x64,
+    power_reduction1: 0x65,
+    sleep_control: 0x53,
+    sleep_enable_bit: 0,
+    sleep_mode_shift: 1,
+    gates: GATES_32U4,
 };
 
 #[cfg(test)]

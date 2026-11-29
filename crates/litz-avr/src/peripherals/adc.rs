@@ -33,7 +33,7 @@
 //! temperature channel are not modelled: those codes read the injected
 //! single-ended channel of the same number, or zero.
 
-use crate::device::{ATMEGA328P, AdcConfig};
+use crate::device::{ATMEGA328P, AdcConfig, DifferentialKind};
 
 /// CPU cycles per ADC clock for each `ADPS` value.
 fn adc_divisor(adps: u8) -> u32 {
@@ -127,7 +127,9 @@ impl Adc {
         let start = value & 0x40 != 0;
         let enabled = value & 0x80 != 0;
         let clear_flag = value & 0x10 != 0;
-        self.adcsra = value & !0x40;
+        // ADSC and ADIF are strobes: a written one starts a conversion or
+        // clears the flag, and neither is a stored bit that reads back.
+        self.adcsra = value & 0xaf;
         if clear_flag {
             self.adif = false;
         }
@@ -197,6 +199,21 @@ impl Adc {
 
     fn sample(&self) -> u16 {
         let code = self.channel_code();
+        let reference =
+            if self.admux & self.config.internal_ref_mask == self.config.internal_ref_value {
+                self.config.internal_ref_microvolts
+            } else {
+                self.reference
+            };
+        // A differential code names two channels and a gain. The difference is
+        // amplified and the ±Vref range maps to ±512, returned as a 10-bit
+        // two's-complement value (0x200..0x1ff).
+        if let Some((positive, negative, gain)) = self.differential_pair(code) {
+            let difference = i64::from(self.inputs[usize::from(positive) & 0x0f])
+                - i64::from(self.inputs[usize::from(negative) & 0x0f]);
+            let scaled = difference * i64::from(gain) * 512 / i64::from(reference.max(1));
+            return (scaled.clamp(-512, 511) & 0x3ff) as u16;
+        }
         let microvolts = if self.config.bandgap_mux == Some(code as u8) {
             1_100_000
         } else if self.config.ground_mux == Some(code as u8) {
@@ -204,14 +221,42 @@ impl Adc {
         } else {
             self.inputs[usize::from(Self::channel_of(code)) & 0x0f]
         };
-        let reference =
-            if self.admux & self.config.internal_ref_mask == self.config.internal_ref_value {
-                self.config.internal_ref_microvolts
-            } else {
-                self.reference
-            };
-        let scaled = (u64::from(microvolts) * 1024) / u64::from(reference);
+        let scaled = (u64::from(microvolts) * 1024) / u64::from(reference.max(1));
         scaled.min(1023) as u16
+    }
+
+    /// Decode a MUX code into `(positive channel, negative channel, gain)`
+    /// when the part's table gives it a differential meaning.
+    fn differential_pair(&self, code: u16) -> Option<(u8, u8, u32)> {
+        match self.config.differential {
+            DifferentialKind::None => None,
+            DifferentialKind::Tiny => match code {
+                0x04 => Some((2, 2, 1)),
+                0x05 => Some((2, 2, 20)),
+                0x06 => Some((2, 3, 1)),
+                0x07 => Some((2, 3, 20)),
+                0x08 => Some((0, 0, 1)),
+                0x09 => Some((0, 0, 20)),
+                0x0a => Some((0, 1, 1)),
+                0x0b => Some((0, 1, 20)),
+                _ => None,
+            },
+            DifferentialKind::Mega => match code {
+                0x08 => Some((0, 0, 10)),
+                0x09 => Some((1, 0, 10)),
+                0x0a => Some((0, 0, 200)),
+                0x0b => Some((1, 0, 200)),
+                0x0c => Some((2, 2, 10)),
+                0x0d => Some((3, 2, 10)),
+                0x0e => Some((2, 2, 200)),
+                0x0f => Some((3, 2, 200)),
+                0x10..=0x17 => Some(((code - 0x10) as u8, 1, 1)),
+                // 0x18..=0x1d name ADCn - ADC2; 0x1e and 0x1f are the
+                // temperature/bandgap and ground single-ended inputs.
+                0x18..=0x1d => Some(((code - 0x18) as u8, 2, 1)),
+                _ => None,
+            },
+        }
     }
 
     pub(crate) fn interrupt_enabled(&self) -> bool {

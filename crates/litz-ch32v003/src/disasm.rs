@@ -196,6 +196,7 @@ pub fn full(word: u32) -> String {
                 0 => match csr {
                     0x000 => "ecall".into(),
                     0x001 => "ebreak".into(),
+                    0x002 => "wfe".into(),
                     0x302 => "mret".into(),
                     0x105 => "wfi".into(),
                     _ => format!(".insn {word:#010x}"),
@@ -376,6 +377,7 @@ mod tests {
         assert_eq!(full(0x0050_0093), "addi x1, x0, 0x5");
         assert_eq!(full(0x0000_006f), "jal x0, 0x0");
         assert_eq!(full(0x3020_0073), "mret");
+        assert_eq!(full(0x0020_0073), "wfe");
     }
 
     #[test]

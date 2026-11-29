@@ -5,8 +5,14 @@
 //! stride: `CTRL` (source select, auxiliary source and enable), `DIV` (24.8
 //! fixed point) and `SELECTED` (a read-only handshake). A firmware changes a
 //! clock by writing `CTRL`, spinning until `SELECTED` reports the source
-//! running, and then programming `DIV`; the handshake is instantaneous here
-//! because all the modelled sources are already stable.
+//! running, and then programming `DIV`.
+//!
+//! `clk_ref` and `clk_sys` change source through a glitchless mux, and the
+//! switch is not instant: `SELECTED` keeps naming the old source for
+//! [`SETTLE_CYCLES`] system clocks after the write, which is why every driver
+//! polls it instead of assuming the write landed. A write that names the
+//! source already running costs nothing. The other eight clocks have no such
+//! mux and follow their auxiliary select at once.
 //!
 //! The one number other blocks depend on is [`Clocks::clk_peri_hz`], the UART,
 //! SPI and I2C clock: the `CLK_PERI` auxiliary mux divided by `CLK_PERI_DIV`.
@@ -67,11 +73,19 @@ pub const PLL_USB_HZ: u64 = 48_000_000;
 pub const XOSC_HZ: u64 = 12_000_000;
 /// The ring oscillator's nominal rate, used before the crystal is stable.
 pub const ROSC_HZ: u64 = 6_500_000;
+/// System clocks the glitchless mux takes to move to the source `CTRL` names.
+/// The datasheet gives "a few cycles"; `SELECTED` reports the old source until
+/// the countdown ends.
+pub const SETTLE_CYCLES: u32 = 3;
 
 #[derive(Clone, Copy, Debug)]
 struct Clock {
     ctrl: u32,
     div: u32,
+    /// The source the glitchless mux is actually running.
+    active_src: u32,
+    /// Cycles left before `CTRL`'s source takes over; zero when settled.
+    settle: u32,
 }
 
 impl Default for Clock {
@@ -82,6 +96,8 @@ impl Default for Clock {
         Clock {
             ctrl: ctrl::ENABLE,
             div: 1 << 8,
+            active_src: 0,
+            settle: 0,
         }
     }
 }
@@ -124,9 +140,23 @@ impl Clocks {
     /// is the bit the SDK polls after programming their auxiliary select.
     fn selected(&self, index: usize) -> u32 {
         match index {
-            index::REF => 1 << (self.clocks[index].ctrl & ctrl::SRC_MASK),
-            index::SYS => 1 << (self.clocks[index].ctrl & 1),
+            index::REF => 1 << (self.clocks[index].active_src & ctrl::SRC_MASK),
+            index::SYS => 1 << (self.clocks[index].active_src & 1),
             _ => 1,
+        }
+    }
+
+    /// Whether this clock changes source through a glitchless mux.
+    fn glitchless(index: usize) -> bool {
+        matches!(index, index::REF | index::SYS)
+    }
+
+    /// The `CTRL` bits that name the source this clock's mux switches between.
+    fn source_mask(index: usize) -> u32 {
+        if index == index::SYS {
+            1
+        } else {
+            ctrl::SRC_MASK
         }
     }
 
@@ -144,7 +174,20 @@ impl Clocks {
     pub fn write(&mut self, off: u32, value: u32) {
         if let Some((index, field)) = Self::split(off) {
             match field {
-                0 => self.clocks[index].ctrl = value,
+                0 => {
+                    let source = value & Self::source_mask(index);
+                    let clock = &mut self.clocks[index];
+                    clock.ctrl = value;
+                    if Self::glitchless(index) {
+                        if source == clock.active_src {
+                            // A write that names the running source changes
+                            // nothing on the mux.
+                            clock.settle = 0;
+                        } else if clock.settle == 0 {
+                            clock.settle = SETTLE_CYCLES;
+                        }
+                    }
+                }
                 1 => self.clocks[index].div = value,
                 // SELECTED is read-only.
                 _ => {}
@@ -152,6 +195,23 @@ impl Clocks {
             return;
         }
         self.regs.write(off, value);
+    }
+
+    /// Let `cycles` system clocks pass, moving each glitchless mux whose
+    /// countdown has run out onto the source its `CTRL` names.
+    pub fn tick(&mut self, cycles: u64) {
+        for index in 0..self.clocks.len() {
+            let settle = self.clocks[index].settle;
+            if settle == 0 {
+                continue;
+            }
+            let elapsed = u32::try_from(cycles.min(u64::from(settle))).unwrap_or(settle);
+            self.clocks[index].settle = settle - elapsed;
+            if self.clocks[index].settle == 0 {
+                let mask = Self::source_mask(index);
+                self.clocks[index].active_src = self.clocks[index].ctrl & mask;
+            }
+        }
     }
 
     /// 125 MHz, the clock the core and the timer run from.
@@ -207,14 +267,36 @@ mod tests {
         assert_eq!(clocks.read(reg::SYS_CTRL), ctrl::ENABLE | 1);
         clocks.write(reg::SYS_CTRL + 4, 2 << 8);
         assert_eq!(clocks.read(reg::SYS_CTRL + 4), 2 << 8);
+        // The glitchless mux takes a few clocks: SELECTED still names the old
+        // source until they pass, which is why drivers poll it.
+        assert_eq!(clocks.read(reg::SYS_CTRL + 8), 1);
+        clocks.tick(SETTLE_CYCLES as u64);
         // Selected is one-hot over the source index: SRC=1 selects the
         // auxiliary mux, so bit 1 is the one that reports it.
         assert_eq!(clocks.read(reg::SYS_CTRL + 8), 2);
         // With SRC back at the reference clock, bit 0 is the one set.
         clocks.write(reg::SYS_CTRL, ctrl::ENABLE);
+        clocks.tick(SETTLE_CYCLES as u64);
         assert_eq!(clocks.read(reg::SYS_CTRL + 8), 1);
         // clk_peri has no glitchless mux and always reports 1.
         assert_eq!(clocks.read(reg::PERI_CTRL + 8), 1);
+    }
+
+    #[test]
+    fn the_system_mux_reports_the_old_source_until_it_settles() {
+        let mut clocks = Clocks::new();
+        clocks.write(reg::SYS_CTRL, ctrl::ENABLE | 1);
+        clocks.tick(u64::from(SETTLE_CYCLES) - 1);
+        assert_eq!(
+            clocks.read(reg::SYS_CTRL + 8),
+            1,
+            "one clock short of the switch"
+        );
+        clocks.tick(1);
+        assert_eq!(clocks.read(reg::SYS_CTRL + 8), 2);
+        // Naming the running source again does not restart the countdown.
+        clocks.write(reg::SYS_CTRL, ctrl::ENABLE | 1);
+        assert_eq!(clocks.read(reg::SYS_CTRL + 8), 2);
     }
 
     #[test]

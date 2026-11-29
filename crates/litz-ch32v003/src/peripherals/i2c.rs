@@ -211,7 +211,10 @@ impl I2c {
         if self.reading && !self.rx.is_empty() {
             value |= star1::RXNE;
         }
-        if !self.reading && self.addressed {
+        // The data register stays empty for the whole write phase, including
+        // after the driver clears ADDR by reading STAR1, so TXE is tied to the
+        // transaction and not to the one-shot address flag.
+        if !self.reading && self.busy {
             value |= star1::TXE;
         }
         value
@@ -222,7 +225,7 @@ impl I2c {
         if self.busy {
             value |= star2::BUSY | star2::MSL;
         }
-        if self.addressed && !self.reading {
+        if self.busy && !self.reading {
             value |= star2::TRA;
         }
         value
@@ -372,6 +375,16 @@ mod tests {
         assert_ne!(i2c.read(reg::STAR1) & star1::RXNE, 0);
         assert_eq!(i2c.read(reg::DATAR), 0x5a);
         assert_ne!(i2c.read(reg::STAR1) & star1::RXNE, 0, "prefetched again");
+    }
+
+    #[test]
+    fn the_write_phase_keeps_txe_and_tra_after_the_address_is_cleared() {
+        let (mut i2c, _) = master();
+        // `address` reads STAR1 to acknowledge ADDR, as a driver's event wait
+        // does; the write phase must still report an empty data register.
+        address(&mut i2c, 0x48 << 1);
+        assert_ne!(i2c.read(reg::STAR1) & star1::TXE, 0, "TXE stays set");
+        assert_ne!(i2c.read(reg::STAR2) & star2::TRA, 0, "TRA stays set");
     }
 
     #[test]

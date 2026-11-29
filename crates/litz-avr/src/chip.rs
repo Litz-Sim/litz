@@ -280,8 +280,9 @@ impl AvrChip {
         let Some(board) = &self.board else {
             return;
         };
-        let cpu_hz = self.device.cpu_hz as u32;
         let periph = self.machine.peripherals();
+        // The bus clock is the CPU clock after `CLKPR`'s divider.
+        let cpu_hz = (self.device.cpu_hz as u32) / periph.clock_divisor();
         let i2c = periph.twi.scl_hz(cpu_hz);
         let spi = periph.spi.clock_hz(cpu_hz);
         let mut board = board.borrow_mut();
@@ -453,9 +454,9 @@ impl AvrChip {
                     self.machine.set_input(pin, level == Level::High);
                 }
                 Input::Uart { bytes, .. } => {
-                    for byte in bytes {
-                        self.machine.receive_byte(byte);
-                    }
+                    // The scheduled bytes take the same path as the console:
+                    // USB once the 32U4 has enumerated, the USART otherwise.
+                    self.machine.write_console(&bytes);
                 }
             }
         }
@@ -567,9 +568,11 @@ impl Chip for AvrChip {
     }
 
     fn write_console(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.machine.receive_byte(*byte);
-        }
+        // On the ATmega32U4 this reaches the USB bulk OUT endpoint once the
+        // host has enumerated the device, which is the port `Serial` uses on a
+        // Leonardo; every other part, and an unenumerated 32U4, uses the
+        // console USART.
+        self.machine.write_console(bytes);
     }
 
     fn take_console(&mut self) -> Vec<u8> {
