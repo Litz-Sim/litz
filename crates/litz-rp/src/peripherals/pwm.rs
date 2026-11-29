@@ -48,6 +48,16 @@ pub mod csr {
 pub const SLICES: usize = 8;
 pub const CHANNELS: usize = 16;
 
+/// The RP2350's second interrupt line's register block, relative to `INTR`.
+pub mod reg2350 {
+    pub const IRQ0_INTE: u32 = 0x08;
+    pub const IRQ0_INTF: u32 = 0x0c;
+    pub const IRQ0_INTS: u32 = 0x10;
+    pub const IRQ1_INTE: u32 = 0x14;
+    pub const IRQ1_INTF: u32 = 0x18;
+    pub const IRQ1_INTS: u32 = 0x1c;
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Slice {
     csr: u32,
@@ -75,10 +85,13 @@ impl Default for Slice {
 
 #[derive(Debug)]
 pub struct Pwm {
-    slices: [Slice; SLICES],
+    slices: Vec<Slice>,
     intr: u32,
-    inte: u32,
-    forced: u32,
+    /// One enable and force bank per interrupt line. The RP2040 has one line
+    /// at the legacy offsets; the RP2350 has two.
+    inte: [u32; 2],
+    forced: [u32; 2],
+    split_irq: bool,
     regs: RegisterFile,
 }
 
@@ -90,12 +103,39 @@ impl Default for Pwm {
 
 impl Pwm {
     pub fn new() -> Self {
+        Self::with_slices(SLICES)
+    }
+
+    /// A block with `slices` slices. The RP2040 has eight; the RP2350 twelve.
+    pub fn with_slices(slices: usize) -> Self {
         Pwm {
-            slices: [Slice::default(); SLICES],
+            slices: vec![Slice::default(); slices],
             intr: 0,
-            inte: 0,
-            forced: 0,
-            regs: RegisterFile::new(0x100 / 4),
+            inte: [0; 2],
+            forced: [0; 2],
+            split_irq: false,
+            regs: RegisterFile::new(0x200 / 4),
+        }
+    }
+
+    /// The RP2350's block: twelve slices and two interrupt lines.
+    pub fn rp2350() -> Self {
+        let mut pwm = Self::with_slices(12);
+        pwm.split_irq = true;
+        pwm
+    }
+
+    /// The offset of `EN`, which follows the last slice.
+    fn en(&self) -> u32 {
+        reg::SLICE_STRIDE * self.slices.len() as u32
+    }
+
+    /// A mask with one bit per slice.
+    fn slice_mask(&self) -> u32 {
+        if self.slices.len() >= 32 {
+            u32::MAX
+        } else {
+            (1 << self.slices.len()) - 1
         }
     }
 
@@ -110,17 +150,17 @@ impl Pwm {
         mask
     }
 
-    fn split(off: u32) -> Option<(usize, u32)> {
-        if off >= reg::EN {
+    fn split(&self, off: u32) -> Option<(usize, u32)> {
+        if off >= self.en() {
             return None;
         }
         let index = (off / reg::SLICE_STRIDE) as usize;
         let field = off % reg::SLICE_STRIDE;
-        (index < SLICES && field <= reg::TOP).then_some((index, field))
+        (index < self.slices.len() && field <= reg::TOP).then_some((index, field))
     }
 
     pub fn read(&mut self, off: u32) -> u32 {
-        if let Some((index, field)) = Self::split(off) {
+        if let Some((index, field)) = self.split(off) {
             let slice = &self.slices[index];
             return match field {
                 reg::CSR => slice.csr,
@@ -131,18 +171,39 @@ impl Pwm {
                 _ => 0,
             };
         }
+        let en = self.en();
+        if off == en {
+            return self.enabled_mask();
+        }
+        if off == en + 4 {
+            return self.intr;
+        }
+        if self.split_irq {
+            match off {
+                x if x == en + reg2350::IRQ0_INTE => return self.inte[0],
+                x if x == en + reg2350::IRQ1_INTE => return self.inte[1],
+                x if x == en + reg2350::IRQ0_INTF => return self.forced[0],
+                x if x == en + reg2350::IRQ1_INTF => return self.forced[1],
+                x if x == en + reg2350::IRQ0_INTS => {
+                    return (self.intr | self.forced[0]) & self.inte[0];
+                }
+                x if x == en + reg2350::IRQ1_INTS => {
+                    return (self.intr | self.forced[1]) & self.inte[1];
+                }
+                _ => {}
+            }
+            return self.regs.read(off);
+        }
         match off {
-            reg::EN => self.enabled_mask(),
-            reg::INTR => self.intr,
-            reg::INTE => self.inte,
-            reg::INTF => self.forced,
-            reg::INTS => (self.intr | self.forced) & self.inte,
+            reg::INTE => self.inte[0],
+            reg::INTF => self.forced[0],
+            reg::INTS => (self.intr | self.forced[0]) & self.inte[0],
             off => self.regs.read(off),
         }
     }
 
     pub fn write(&mut self, off: u32, value: u32) {
-        if let Some((index, field)) = Self::split(off) {
+        if let Some((index, field)) = self.split(off) {
             let slice = &mut self.slices[index];
             match field {
                 reg::CSR => slice.csr = value,
@@ -154,21 +215,38 @@ impl Pwm {
             }
             return;
         }
-        match off {
-            reg::EN => {
-                // Inferred: writing EN is an alias for the per-slice CSR
-                // enable bits; reading it reports the aggregate.
-                for (index, slice) in self.slices.iter_mut().enumerate() {
-                    if value & (1 << index) != 0 {
-                        slice.csr |= csr::EN;
-                    } else {
-                        slice.csr &= !csr::EN;
-                    }
+        let en = self.en();
+        if off == en {
+            // Writing EN is an alias for the per-slice CSR enable bits;
+            // reading it reports the aggregate.
+            for (index, slice) in self.slices.iter_mut().enumerate() {
+                if value & (1 << index) != 0 {
+                    slice.csr |= csr::EN;
+                } else {
+                    slice.csr &= !csr::EN;
                 }
             }
-            reg::INTR => self.intr &= !value,
-            reg::INTE => self.inte = value & 0xff,
-            reg::INTF => self.forced = value & 0xff,
+            return;
+        }
+        if off == en + 4 {
+            self.intr &= !value;
+            return;
+        }
+        let mask = self.slice_mask();
+        if self.split_irq {
+            match off {
+                x if x == en + reg2350::IRQ0_INTE => self.inte[0] = value & mask,
+                x if x == en + reg2350::IRQ1_INTE => self.inte[1] = value & mask,
+                x if x == en + reg2350::IRQ0_INTF => self.forced[0] = value & mask,
+                x if x == en + reg2350::IRQ1_INTF => self.forced[1] = value & mask,
+                x if x == en + reg2350::IRQ0_INTS || x == en + reg2350::IRQ1_INTS => {}
+                _ => self.regs.write(off, value),
+            }
+            return;
+        }
+        match off {
+            reg::INTE => self.inte[0] = value & mask,
+            reg::INTF => self.forced[0] = value & mask,
             reg::INTS => {}
             off => self.regs.write(off, value),
         }
@@ -187,7 +265,7 @@ impl Pwm {
     }
 
     pub fn tick(&mut self, cycles: u64) {
-        for index in 0..SLICES {
+        for index in 0..self.slices.len() {
             let slice = &mut self.slices[index];
             if slice.csr & csr::EN == 0 {
                 continue;
@@ -209,7 +287,15 @@ impl Pwm {
     }
 
     pub fn irq(&self) -> bool {
-        (self.intr & self.inte) != 0
+        self.irq_line(0)
+    }
+
+    /// Whether interrupt line `line` is asserted.
+    pub fn irq_line(&self, line: usize) -> bool {
+        let Some(enabled) = self.inte.get(line) else {
+            return false;
+        };
+        (self.intr | self.forced[line]) & enabled != 0
     }
 
     /// The fraction of its period channel `channel` spends high, or `None`
@@ -217,7 +303,7 @@ impl Pwm {
     /// of `TOP + 1` is all high and 0 is all low; an inverted channel swaps
     /// the two.
     pub fn duty(&self, channel: usize) -> Option<f64> {
-        if channel >= CHANNELS {
+        if channel >= self.slices.len() * 2 {
             return None;
         }
         let slice = &self.slices[channel / 2];
@@ -244,7 +330,7 @@ impl Pwm {
     /// channel 1 slice 0's B output, and so on. `None` when the slice is
     /// stopped, which lets the machine stop driving the pin.
     pub fn level(&self, channel: usize) -> Option<bool> {
-        if channel >= CHANNELS {
+        if channel >= self.slices.len() * 2 {
             return None;
         }
         let index = channel / 2;

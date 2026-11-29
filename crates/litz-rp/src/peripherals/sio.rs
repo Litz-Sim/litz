@@ -27,7 +27,23 @@ pub mod reg {
     pub const GPIO_OE_SET: u32 = 0x024;
     pub const GPIO_OE_CLR: u32 = 0x028;
     pub const GPIO_OE_XOR: u32 = 0x02c;
-    pub const GPIO_HI_OUT: u32 = 0x030;
+    /// The RP2350's second GPIO bank is decoded onto these private offsets:
+    /// its register map interleaves the high bank between the low-bank
+    /// registers, so the two layouts cannot share one address.
+    pub const GPIO_HI_OUT: u32 = 0x200;
+    pub const GPIO_HI_OUT_SET: u32 = 0x204;
+    pub const GPIO_HI_OUT_CLR: u32 = 0x208;
+    pub const GPIO_HI_OUT_XOR: u32 = 0x20c;
+    pub const GPIO_HI_OE: u32 = 0x210;
+    pub const GPIO_HI_OE_SET: u32 = 0x214;
+    pub const GPIO_HI_OE_CLR: u32 = 0x218;
+    pub const GPIO_HI_OE_XOR: u32 = 0x21c;
+    /// The RP2350's inter-core doorbells; the same addresses are reserved on
+    /// the RP2040, which has no doorbells.
+    pub const DOORBELL_OUT_SET: u32 = 0x180;
+    pub const DOORBELL_OUT_CLR: u32 = 0x184;
+    pub const DOORBELL_IN_SET: u32 = 0x188;
+    pub const DOORBELL_IN_CLR: u32 = 0x18c;
     pub const FIFO_ST: u32 = 0x050;
     pub const FIFO_WR: u32 = 0x054;
     pub const FIFO_RD: u32 = 0x058;
@@ -342,6 +358,16 @@ pub struct Sio {
     pub oe: u32,
     /// Levels the pads present to the chip.
     pub inp: u32,
+    /// The RP2350's second GPIO bank, GPIO32 through GPIO47.
+    pub hi_out: u32,
+    pub hi_oe: u32,
+    pub hi_in: u32,
+    /// Doorbells posted to each core. A write to `DOORBELL_OUT_SET` sets a bit
+    /// in the other core's word and raises its bell interrupt.
+    pub doorbell_in: [u32; 2],
+    /// Whether the register map is the RP2350's, where the high bank sits
+    /// between the low-bank registers.
+    pub rp2350: bool,
     /// What each core receives: `fifo[c]` is the queue core `c` reads.
     pub fifo: [std::collections::VecDeque<u32>; 2],
     /// Bit `n` set means spinlock `n` is taken.
@@ -374,10 +400,24 @@ impl Default for Sio {
 
 impl Sio {
     pub fn new() -> Self {
+        Self::with_layout(false)
+    }
+
+    /// The RP2350's SIO: the same block with its second GPIO bank.
+    pub fn rp2350() -> Self {
+        Self::with_layout(true)
+    }
+
+    fn with_layout(rp2350: bool) -> Self {
         Sio {
             out: 0,
             oe: 0,
             inp: 0,
+            hi_out: 0,
+            hi_oe: 0,
+            hi_in: 0,
+            doorbell_in: [0; 2],
+            rp2350,
             fifo: Default::default(),
             locks: 0,
             interp: [Interp::new(), Interp::new()],
@@ -431,6 +471,38 @@ impl Sio {
         self.pending_write.take()
     }
 
+    /// Map a raw offset to the canonical one. The RP2350 alternates the low and
+    /// high GPIO registers, so `0x014` there is `GPIO_HI_OUT` rather than the
+    /// RP2040's `GPIO_OUT_SET`.
+    fn canonical(&self, off: u32) -> u32 {
+        if !self.rp2350 {
+            return off;
+        }
+        match off {
+            0x014 => reg::GPIO_HI_OUT,
+            0x018 => reg::GPIO_OUT_SET,
+            0x01c => reg::GPIO_HI_OUT_SET,
+            0x020 => reg::GPIO_OUT_CLR,
+            0x024 => reg::GPIO_HI_OUT_CLR,
+            0x028 => reg::GPIO_OUT_XOR,
+            0x02c => reg::GPIO_HI_OUT_XOR,
+            0x030 => reg::GPIO_OE,
+            0x034 => reg::GPIO_HI_OE,
+            0x038 => reg::GPIO_OE_SET,
+            0x03c => reg::GPIO_HI_OE_SET,
+            0x040 => reg::GPIO_OE_CLR,
+            0x044 => reg::GPIO_HI_OE_CLR,
+            0x048 => reg::GPIO_OE_XOR,
+            0x04c => reg::GPIO_HI_OE_XOR,
+            other => other,
+        }
+    }
+
+    /// Whether core `core` has a doorbell asserted.
+    pub fn doorbell_irq(&self, core: usize) -> bool {
+        self.doorbell_in[core.min(1)] & 0xff != 0
+    }
+
     /// Whether core `core` has a word waiting in its FIFO.
     pub fn fifo_has_data(&self, core: usize) -> bool {
         !self.fifo[core.min(1)].is_empty()
@@ -451,12 +523,26 @@ impl Sio {
     }
 
     pub fn read(&mut self, off: u32, core: usize) -> u32 {
+        let off = self.canonical(off);
+        let core = core.min(1);
         match off {
-            reg::CPUID => core.min(1) as u32,
+            reg::CPUID => core as u32,
             reg::GPIO_IN => self.inp,
-            reg::GPIO_HI_IN => 0,
+            reg::GPIO_HI_IN => self.hi_in,
             reg::GPIO_OUT | reg::GPIO_OUT_SET | reg::GPIO_OUT_CLR | reg::GPIO_OUT_XOR => self.out,
             reg::GPIO_OE | reg::GPIO_OE_SET | reg::GPIO_OE_CLR | reg::GPIO_OE_XOR => self.oe,
+            reg::GPIO_HI_OUT
+            | reg::GPIO_HI_OUT_SET
+            | reg::GPIO_HI_OUT_CLR
+            | reg::GPIO_HI_OUT_XOR => self.hi_out,
+            reg::GPIO_HI_OE | reg::GPIO_HI_OE_SET | reg::GPIO_HI_OE_CLR | reg::GPIO_HI_OE_XOR => {
+                self.hi_oe
+            }
+            // Reading a doorbell register reports the words currently
+            // asserted: the opposite core's for an OUT register, this core's
+            // for an IN register.
+            reg::DOORBELL_OUT_SET | reg::DOORBELL_OUT_CLR => self.doorbell_in[1 - core],
+            reg::DOORBELL_IN_SET | reg::DOORBELL_IN_CLR => self.doorbell_in[core],
             reg::FIFO_ST => {
                 let mine = core.min(1);
                 let mut word = 0;
@@ -502,6 +588,8 @@ impl Sio {
     }
 
     pub fn write(&mut self, off: u32, value: u32, core: usize) {
+        let off = self.canonical(off);
+        let core = core.min(1);
         match off {
             reg::GPIO_OUT => self.out = value,
             reg::GPIO_OUT_SET => self.out |= value,
@@ -511,6 +599,20 @@ impl Sio {
             reg::GPIO_OE_SET => self.oe |= value,
             reg::GPIO_OE_CLR => self.oe &= !value,
             reg::GPIO_OE_XOR => self.oe ^= value,
+            reg::GPIO_HI_OUT => self.hi_out = value,
+            reg::GPIO_HI_OUT_SET => self.hi_out |= value,
+            reg::GPIO_HI_OUT_CLR => self.hi_out &= !value,
+            reg::GPIO_HI_OUT_XOR => self.hi_out ^= value,
+            reg::GPIO_HI_OE => self.hi_oe = value,
+            reg::GPIO_HI_OE_SET => self.hi_oe |= value,
+            reg::GPIO_HI_OE_CLR => self.hi_oe &= !value,
+            reg::GPIO_HI_OE_XOR => self.hi_oe ^= value,
+            // A doorbell write posts events to the opposite core; writing the
+            // IN registers is the software self-trigger.
+            reg::DOORBELL_OUT_SET => self.doorbell_in[1 - core] |= value & 0xff,
+            reg::DOORBELL_OUT_CLR => self.doorbell_in[1 - core] &= !(value & 0xff),
+            reg::DOORBELL_IN_SET => self.doorbell_in[core] |= value & 0xff,
+            reg::DOORBELL_IN_CLR => self.doorbell_in[core] &= !(value & 0xff),
             reg::FIFO_WR => self.fifo_write(core, value),
             reg::DIV_UDIVIDEND => {
                 self.div_udividend = value;
@@ -688,5 +790,41 @@ mod tests {
         sio.write(reg::DIV_UDIVISOR, 0, 0);
         assert_eq!(sio.read(reg::DIV_QUOTIENT, 0), u32::MAX);
         assert_eq!(sio.read(reg::DIV_REMAINDER, 0), 100);
+    }
+
+    #[test]
+    fn the_rp2350_layout_interleaves_the_high_bank() {
+        let mut sio = Sio::rp2350();
+        // On the RP2350, 0x014 is GPIO_HI_OUT and 0x018 is GPIO_OUT_SET.
+        sio.write(0x014, 0x0000_0001, 0);
+        assert_eq!(sio.hi_out, 1);
+        assert_eq!(sio.out, 0, "the low bank did not move");
+        sio.write(0x018, 1 << 15, 0);
+        assert_eq!(sio.out, 1 << 15);
+        sio.write(0x01c, 0x0000_0002, 0);
+        assert_eq!(sio.hi_out, 3);
+        // The output enables interleave the same way.
+        sio.write(0x038, 1 << 15, 0);
+        assert_eq!(sio.oe, 1 << 15);
+        sio.write(0x034, 0x3, 0);
+        assert_eq!(sio.hi_oe, 0x3);
+    }
+
+    #[test]
+    fn a_doorbell_wakes_the_other_core_until_it_acknowledges() {
+        let mut sio = Sio::rp2350();
+        assert!(!sio.doorbell_irq(1));
+        sio.write(reg::DOORBELL_OUT_SET, 0b101, 0);
+        assert!(sio.doorbell_irq(1), "core 1's bell is asserted");
+        assert!(!sio.doorbell_irq(0));
+        assert_eq!(sio.read(reg::DOORBELL_OUT_SET, 0), 0b101);
+        assert_eq!(sio.read(reg::DOORBELL_IN_CLR, 1), 0b101);
+        sio.write(reg::DOORBELL_IN_CLR, 0b001, 1);
+        assert!(sio.doorbell_irq(1), "one event remains");
+        sio.write(reg::DOORBELL_IN_CLR, 0b100, 1);
+        assert!(!sio.doorbell_irq(1));
+        // Writing an IN register is the software self-trigger.
+        sio.write(reg::DOORBELL_IN_SET, 1, 0);
+        assert!(sio.doorbell_irq(0));
     }
 }

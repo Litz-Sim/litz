@@ -13,7 +13,7 @@ Litz is an open-source electronics and firmware simulator. A `diagram.json` file
 | Area | What it does |
 |---|---|
 | Circuit | Parses and validates `diagram.json`, then flattens a development board into parts and nets. |
-| Chips | Eight MCUs behind one `Chip` interface: ESP32, ESP32-S3, ESP32-C3, ESP32-C6, ESP32-P4, ESP32-S31, ATmega328P and RP2040. |
+| Chips | Fourteen MCUs behind one `Chip` interface: the ESP32 family (six parts), four AVR parts, the RP2040 and RP2350, the STC89C52RC and the CH32V003. |
 | Parts | Builtin catalog from TOML manifests: LEDs, displays, buttons, switches, sensors, EEPROM and flash, I/O expanders, real-time clocks, motor drivers, relays, IR parts and passives. |
 | Buses | I2C by 7-bit address, SPI by chip select and UART by port, as transfers rather than pin wiggles, with device-side implementations in the parts. |
 | Instruments | Probes on `<board>:<GPIO>` or `<part>:<pin>`, edges, frequency, duty, pulse widths and voltage range; `--scope` CSV, `--vcd` traces and `--decode` for UART, I2C and SPI. |
@@ -125,8 +125,9 @@ The composite action in `action.yml` downloads the release binary for the tag it
 The wasm module boots every builtin chip named by the diagram's board:
 
 - ESP32-C3, ESP32-C6, ESP32-P4 and ESP32-S31 (RISC-V).
-- ATmega328P (Arduino Uno, Nano, Pro Mini).
-- RP2040 (Raspberry Pi Pico).
+- ATmega328P, ATmega2560, ATmega32U4 and ATtiny85.
+- RP2040 (Raspberry Pi Pico) and RP2350 (Pico 2).
+- STC89C52RC and CH32V003.
 
 The classic ESP32 and ESP32-S3 are Xtensa. Their simulator executes guest blocks through a host JIT, which the wasm build does not carry; `createSession` reports that instead of booting them. The native CLI builds both Xtensa parts.
 

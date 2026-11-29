@@ -45,8 +45,22 @@ fn run() -> Result<(), String> {
         "pot" => write_plain(&args[1..], "pot", pot_led),
         "hello" => write_plain(&args[1..], "hello", hello),
         "echo" => write_plain(&args[1..], "echo", echo),
-        "pico" => write_pico(&args[1..]),
-        "stage2" => write_stage2(&args[1..]),
+        "pico" => write_pico_image(
+            &args[1..],
+            "pico",
+            "RP2040",
+            litz_fixture::pico::FLASH_BASE,
+            pico_blink,
+        ),
+        "pico2" => write_pico_image(
+            &args[1..],
+            "pico2",
+            "RP2350",
+            litz_fixture::pico2::FLASH_BASE,
+            litz_fixture::pico2_blink,
+        ),
+        "stage2" => write_stage2(&args[1..], litz_fixture::pico::stage2()),
+        "stage2-pico2" => write_stage2(&args[1..], litz_fixture::pico2::stage2()),
         "low" => write_plain(&args[1..], "low", hold_low),
         other => Err(format!("unknown command {other:?} (try --help)")),
     }
@@ -95,8 +109,14 @@ fn write_blinky(args: &[String]) -> Result<(), String> {
     write(&path, &blinky(cycles))
 }
 
-/// `pico <out.bin> [--gpio N] [--period-ms N]`: an RP2040 flash image.
-fn write_pico(args: &[String]) -> Result<(), String> {
+/// `pico`/`pico2 <out.bin> [--gpio N] [--period-ms N]`: a Pico flash image.
+fn write_pico_image(
+    args: &[String],
+    command: &str,
+    chip: &str,
+    flash_base: u32,
+    build: fn(u8, u32) -> Vec<u8>,
+) -> Result<(), String> {
     let mut output: Option<PathBuf> = None;
     let mut gpio: u8 = 15;
     let mut period_ms: u32 = 100;
@@ -135,21 +155,17 @@ fn write_pico(args: &[String]) -> Result<(), String> {
 
     if gpio > 29 {
         return Err(format!(
-            "--gpio {gpio}: the RP2040 has GPIO0 through GPIO29"
+            "--gpio {gpio}: the {chip} has GPIO0 through GPIO29"
         ));
     }
-    let path = output.ok_or(
-        "missing output path (usage: litz-fixture pico <out.bin> [--gpio N] [--period-ms N])",
-    )?;
-    write_at(
-        &path,
-        &pico_blink(gpio, period_ms),
-        litz_fixture::pico::FLASH_BASE,
-    )
+    let path = output.ok_or(format!(
+        "missing output path (usage: litz-fixture {command} <out.bin> [--gpio N] [--period-ms N])"
+    ))?;
+    write_at(&path, &build(gpio, period_ms), flash_base)
 }
 
-/// `stage2 <out.bin>`: the 256 bytes the RP2040 ROM copies into SRAM.
-fn write_stage2(args: &[String]) -> Result<(), String> {
+/// `stage2`/`stage2-pico2 <out.bin>`: the 256 bytes the ROM copies into SRAM.
+fn write_stage2(args: &[String], stage2: Vec<u8>) -> Result<(), String> {
     let mut output: Option<PathBuf> = None;
     for arg in args {
         match arg.as_str() {
@@ -168,7 +184,7 @@ fn write_stage2(args: &[String]) -> Result<(), String> {
         }
     }
     let path = output.ok_or("missing output path (usage: litz-fixture stage2 <out.bin>)")?;
-    report(&path, &litz_fixture::pico::stage2(), None)
+    report(&path, &stage2, None)
 }
 
 /// `<command> <out.bin>` for the programs that take no options.
@@ -235,11 +251,13 @@ fn usage() {
     eprintln!("  pot      ESP32-C3 image: read ADC1 channel 0, light GPIO8 past half");
     eprintln!("  hello    minimal ESP32-C3 image: print one UART0 line and spin");
     eprintln!("  echo     ESP32-C3 image: send every UART0 receive byte back out");
-    eprintln!("  pico     RP2040 flash image: print on UART0 (GP0) and blink a GPIO");
-    eprintln!("  stage2   the 256 bytes the RP2040 ROM copies to SRAM before the app");
+    eprintln!("  pico         RP2040 flash image: print on UART0 (GP0) and blink a GPIO");
+    eprintln!("  pico2        RP2350 flash image: print on UART0 (GP0) and blink a GPIO");
+    eprintln!("  stage2       the 256 bytes the RP2040 ROM copies to SRAM before the app");
+    eprintln!("  stage2-pico2 the 256 bytes the RP2350 ROM copies to SRAM before the app");
     eprintln!();
     eprintln!("options:");
     eprintln!("  --period-ms N   blinky half-period in milliseconds (default 100)");
-    eprintln!("  --gpio N        pico blink pin, 0-29 (default 15)");
+    eprintln!("  --gpio N        pico/pico2 blink pin, 0-29 (default 15)");
     eprintln!("  -h, --help      show this message");
 }

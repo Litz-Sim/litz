@@ -30,12 +30,33 @@ pub mod reg {
     pub const CTRL: u32 = 0x0c;
 
     pub const INTR: u32 = 0x400;
+    /// RP2040's single interrupt-enable bank.
     pub const INTE: u32 = 0x404;
     pub const INTS: u32 = 0x408;
     pub const INTF: u32 = 0x40c;
     pub const BUSY: u32 = 0x418;
     pub const CHAN_ABORT: u32 = 0x444;
     pub const MULTI_CHAN_TRIGGER: u32 = 0x450;
+
+    /// The RP2350 splits the same four registers into four banks, one per
+    /// interrupt line, and moves `BUSY` and `CHAN_ABORT` past them.
+    pub const INTE0: u32 = 0x404;
+    pub const INTF0: u32 = 0x408;
+    pub const INTS0: u32 = 0x40c;
+    pub const CHAN_ABORT_2350: u32 = 0x464;
+    pub const N_CHANNELS_2350: u32 = 0x468;
+
+    /// `INTE`/`INTF`/`INTS` bank `line`. A line's three registers are
+    /// adjacent and the next line starts 0x10 bytes later.
+    pub fn inte(line: u32) -> u32 {
+        INTE0 + 0x10 * line
+    }
+    pub fn intf(line: u32) -> u32 {
+        INTF0 + 0x10 * line
+    }
+    pub fn ints(line: u32) -> u32 {
+        INTS0 + 0x10 * line
+    }
 }
 
 /// `CTRL` bits.
@@ -151,10 +172,14 @@ struct Channel {
 
 #[derive(Debug)]
 pub struct Dma {
-    channels: [Channel; CHANNELS],
+    channels: Vec<Channel>,
     intr: u32,
-    inte: u32,
-    forced: u32,
+    /// One enable bank per interrupt line. The RP2040 has a single line and
+    /// keeps its registers at the legacy offsets; the RP2350 has four.
+    inte: [u32; 4],
+    forced: [u32; 4],
+    /// Whether the register layout is the RP2350's four-bank one.
+    split_irq: bool,
     regs: RegisterFile,
 }
 
@@ -166,23 +191,48 @@ impl Default for Dma {
 
 impl Dma {
     pub fn new() -> Self {
+        Self::with_layout(CHANNELS, false)
+    }
+
+    /// An engine with `channels` channels and the RP2040 register layout.
+    pub fn with_channels(channels: usize) -> Self {
+        Self::with_layout(channels, false)
+    }
+
+    /// The RP2350's engine: sixteen channels and four interrupt lines.
+    pub fn rp2350() -> Self {
+        Self::with_layout(16, true)
+    }
+
+    fn with_layout(channels: usize, split_irq: bool) -> Self {
         Dma {
-            channels: [Channel::default(); CHANNELS],
+            channels: vec![Channel::default(); channels],
             intr: 0,
-            inte: 0,
-            forced: 0,
+            inte: [0; 4],
+            forced: [0; 4],
+            split_irq,
             regs: RegisterFile::new(0x500 / 4),
         }
     }
 
+    /// A mask with one bit per channel.
+    fn channel_mask(&self) -> u32 {
+        if self.channels.len() >= 32 {
+            u32::MAX
+        } else {
+            (1 << self.channels.len()) - 1
+        }
+    }
+
     /// Split a channel-window offset into `(channel, register)`.
-    fn channel(off: u32) -> Option<(usize, u32)> {
-        if off >= 0x300 {
+    fn channel(&self, off: u32) -> Option<(usize, u32)> {
+        let window = 0x40 * self.channels.len() as u32;
+        if off >= window {
             return None;
         }
         let index = (off / 0x40) as usize;
         let register = off % 0x10;
-        (index < CHANNELS).then_some((index, register))
+        (index < self.channels.len()).then_some((index, register))
     }
 
     /// Start a channel if its enable and count allow it. The channel is busy
@@ -196,13 +246,13 @@ impl Dma {
     }
 
     fn abort(&mut self, index: usize) {
-        if index < CHANNELS {
+        if index < self.channels.len() {
             self.channels[index].busy = false;
         }
     }
 
     pub fn read(&mut self, off: u32) -> u32 {
-        if let Some((index, register)) = Self::channel(off) {
+        if let Some((index, register)) = self.channel(off) {
             let channel = self.channels[index];
             return match register {
                 reg::READ_ADDR => channel.read_addr,
@@ -212,11 +262,31 @@ impl Dma {
                 _ => 0,
             };
         }
+        if off == reg::INTR {
+            return self.intr;
+        }
+        if self.split_irq {
+            if off == reg::N_CHANNELS_2350 {
+                return self.channels.len() as u32;
+            }
+            for line in 0..4u32 {
+                let line_index = line as usize;
+                if off == reg::inte(line) {
+                    return self.inte[line_index];
+                }
+                if off == reg::ints(line) {
+                    return (self.intr | self.forced[line_index]) & self.inte[line_index];
+                }
+                if off == reg::intf(line) {
+                    return self.forced[line_index];
+                }
+            }
+            return self.regs.read(off);
+        }
         match off {
-            reg::INTR => self.intr,
-            reg::INTE => self.inte,
-            reg::INTS => (self.intr | self.forced) & self.inte,
-            reg::INTF => self.forced,
+            reg::INTE => self.inte[0],
+            reg::INTS => (self.intr | self.forced[0]) & self.inte[0],
+            reg::INTF => self.forced[0],
             reg::BUSY => self.busy_mask(),
             reg::CHAN_ABORT | reg::MULTI_CHAN_TRIGGER => 0,
             off => self.regs.read(off),
@@ -224,7 +294,7 @@ impl Dma {
     }
 
     pub fn write(&mut self, off: u32, value: u32) {
-        if let Some((index, register)) = Self::channel(off) {
+        if let Some((index, register)) = self.channel(off) {
             match register {
                 reg::READ_ADDR => self.channels[index].read_addr = value,
                 reg::WRITE_ADDR => self.channels[index].write_addr = value,
@@ -244,26 +314,60 @@ impl Dma {
             }
             return;
         }
+        let mask = self.channel_mask();
+        if self.split_irq {
+            if off == reg::INTR {
+                self.intr &= !value;
+                return;
+            }
+            for line in 0..4usize {
+                if off == reg::inte(line as u32) {
+                    self.inte[line] = value & mask;
+                    return;
+                }
+                if off == reg::intf(line as u32) {
+                    self.forced[line] = value & mask;
+                    return;
+                }
+                if off == reg::ints(line as u32) {
+                    return;
+                }
+            }
+            if off == reg::CHAN_ABORT_2350 {
+                self.abort_mask(value);
+                return;
+            }
+            if off == reg::MULTI_CHAN_TRIGGER {
+                self.trigger_mask(value);
+                return;
+            }
+            self.regs.write(off, value);
+            return;
+        }
         match off {
             reg::INTR => self.intr &= !value,
-            reg::INTE => self.inte = value & 0xfff,
-            reg::INTF => self.forced = value & 0xfff,
+            reg::INTE => self.inte[0] = value & mask,
+            reg::INTF => self.forced[0] = value & mask,
             reg::INTS => {}
-            reg::CHAN_ABORT => {
-                for index in 0..CHANNELS {
-                    if value & (1 << index) != 0 {
-                        self.abort(index);
-                    }
-                }
-            }
-            reg::MULTI_CHAN_TRIGGER => {
-                for index in 0..CHANNELS {
-                    if value & (1 << index) != 0 {
-                        self.start(index);
-                    }
-                }
-            }
+            reg::CHAN_ABORT => self.abort_mask(value),
+            reg::MULTI_CHAN_TRIGGER => self.trigger_mask(value),
             off => self.regs.write(off, value),
+        }
+    }
+
+    fn abort_mask(&mut self, value: u32) {
+        for index in 0..self.channels.len() {
+            if value & (1 << index) != 0 {
+                self.abort(index);
+            }
+        }
+    }
+
+    fn trigger_mask(&mut self, value: u32) {
+        for index in 0..self.channels.len() {
+            if value & (1 << index) != 0 {
+                self.start(index);
+            }
         }
     }
 
@@ -273,7 +377,16 @@ impl Dma {
     pub fn tick(&mut self, _cycles: u64) {}
 
     pub fn irq(&self) -> bool {
-        (self.intr | self.forced) & self.inte != 0
+        self.irq_line(0)
+    }
+
+    /// Whether interrupt line `line` is asserted. The RP2040 raises only line
+    /// 0; the RP2350 routes the same channel completion to any of four.
+    pub fn irq_line(&self, line: usize) -> bool {
+        let Some(enabled) = self.inte.get(line) else {
+            return false;
+        };
+        (self.intr | self.forced[line]) & enabled != 0
     }
 
     fn busy_mask(&self) -> u32 {
@@ -302,7 +415,7 @@ impl Dma {
 
     /// The next element whose trigger is ready, lowest channel first.
     fn pending_ready(&mut self, bus: &mut impl DmaBus) -> Option<Burst> {
-        for index in 0..CHANNELS {
+        for index in 0..self.channels.len() {
             let channel = self.channels[index];
             if !channel.busy || channel.trans_count == 0 {
                 continue;
@@ -373,7 +486,7 @@ impl Dma {
             self.intr |= 1 << index;
 
             // CHAIN_TO starts the next channel when this one drains.
-            if next != index && next < CHANNELS {
+            if next != index && next < self.channels.len() {
                 self.start(next);
             }
         }
@@ -550,5 +663,23 @@ mod tests {
         assert!(!dma.irq());
         dma.write(reg::INTR, 0b10);
         assert!(!dma.irq());
+    }
+
+    #[test]
+    fn the_rp2350_has_four_adjacent_interrupt_banks() {
+        let mut dma = Dma::rp2350();
+        assert_eq!(dma.read(reg::N_CHANNELS_2350), 16);
+        // Line n owns INTE/INTF/INTS at 0x404/0x408/0x40c plus 0x10 n.
+        for line in 0..4u32 {
+            dma.write(reg::inte(line), 1 << (4 * line));
+            dma.write(reg::intf(line), 1 << (4 * line));
+            assert_eq!(dma.read(reg::ints(line)), 1 << (4 * line));
+            assert!(dma.irq_line(line as usize));
+            assert_eq!(dma.read(reg::ints(line)), 1 << (4 * line));
+        }
+        // Clearing the forced bit drops the line; the channel bit was never set.
+        dma.write(reg::intf(0), 0);
+        assert!(!dma.irq_line(0));
+        assert!(dma.irq_line(1));
     }
 }

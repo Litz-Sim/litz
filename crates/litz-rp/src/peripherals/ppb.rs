@@ -47,10 +47,13 @@ pub struct Ppb {
     pub systick_val: u32,
     /// `COUNTFLAG` is read-clear, like the hardware.
     pub systick_counted: bool,
-    pub enabled: u32,
-    pub pending: u32,
+    /// Two 32-bit banks, because the RP2350 has more than 32 interrupts.
+    pub enabled: u64,
+    pub pending: u64,
     /// Two priority bits per interrupt, in the low half of each byte.
-    pub priority: [u8; 32],
+    pub priority: [u8; 64],
+    /// What `CPUID` reports.
+    cpuid: u32,
     pub shpr2: u32,
     pub shpr3: u32,
     pub scr: u32,
@@ -68,6 +71,15 @@ impl Default for Ppb {
 
 impl Ppb {
     pub fn new() -> Self {
+        Self::with_cpuid(0x410c_c601)
+    }
+
+    /// The RP2350's core: a Cortex-M33 rather than the RP2040's M0+.
+    pub fn cortex_m33() -> Self {
+        Self::with_cpuid(0x410f_d211)
+    }
+
+    fn with_cpuid(cpuid: u32) -> Self {
         Ppb {
             // The bootrom leaves VTOR at the ROM; a flash firmware sets it to
             // 0x1000_0000 before it enables any interrupt.
@@ -78,7 +90,8 @@ impl Ppb {
             systick_counted: false,
             enabled: 0,
             pending: 0,
-            priority: [0; 32],
+            priority: [0; 64],
+            cpuid,
             shpr2: 0,
             shpr3: 0,
             scr: 0,
@@ -86,6 +99,11 @@ impl Ppb {
             sysreset: false,
             regs: RegisterFile::new(0x1000 / 4),
         }
+    }
+
+    /// One bank of an `ISER`/`ICER`/`ISPR`/`ICPR` register group.
+    fn bank(mask: u64, index: u32) -> u32 {
+        (mask >> (32 * index.min(1))) as u32
     }
 
     pub fn read(&mut self, offset: u32) -> u32 {
@@ -96,7 +114,7 @@ impl Ppb {
             systick::LOAD => self.systick_load & 0x00ff_ffff,
             systick::VAL => self.systick_val & 0x00ff_ffff,
             systick::CALIB => 0,
-            scb::CPUID => 0x410c_c601,
+            scb::CPUID => self.cpuid,
             scb::ICSR => {
                 // The clear bits are write-only; the only state visible here is
                 // the SysTick pending latch, which reads back as PENDSTSET.
@@ -112,11 +130,19 @@ impl Ppb {
             scb::CCR => self.ccr,
             scb::SHPR2 => self.shpr2,
             scb::SHPR3 => self.shpr3,
-            nvic::ISER => self.enabled,
-            nvic::ICER => self.enabled,
-            nvic::ISPR => self.pending,
-            nvic::ICPR => self.pending,
-            off if (nvic::IPR..nvic::IPR + 0x80).contains(&off) => {
+            off if (nvic::ISER..nvic::ISER + 8).contains(&off) => {
+                Self::bank(self.enabled, (off - nvic::ISER) / 4)
+            }
+            off if (nvic::ICER..nvic::ICER + 8).contains(&off) => {
+                Self::bank(self.enabled, (off - nvic::ICER) / 4)
+            }
+            off if (nvic::ISPR..nvic::ISPR + 8).contains(&off) => {
+                Self::bank(self.pending, (off - nvic::ISPR) / 4)
+            }
+            off if (nvic::ICPR..nvic::ICPR + 8).contains(&off) => {
+                Self::bank(self.pending, (off - nvic::ICPR) / 4)
+            }
+            off if (nvic::IPR..nvic::IPR + 0x100).contains(&off) => {
                 let index = ((off - nvic::IPR) / 4) as usize;
                 let mut word = 0;
                 for i in 0..4 {
@@ -161,11 +187,23 @@ impl Ppb {
             scb::CCR => self.ccr = value,
             scb::SHPR2 => self.shpr2 = value,
             scb::SHPR3 => self.shpr3 = value,
-            nvic::ISER => self.enabled |= value,
-            nvic::ICER => self.enabled &= !value,
-            nvic::ISPR => self.pending |= value,
-            nvic::ICPR => self.pending &= !value,
-            off if (nvic::IPR..nvic::IPR + 0x80).contains(&off) => {
+            off if (nvic::ISER..nvic::ISER + 8).contains(&off) => {
+                let shift = 32 * ((off - nvic::ISER) / 4).min(1);
+                self.enabled |= u64::from(value) << shift;
+            }
+            off if (nvic::ICER..nvic::ICER + 8).contains(&off) => {
+                let shift = 32 * ((off - nvic::ICER) / 4).min(1);
+                self.enabled &= !(u64::from(value) << shift);
+            }
+            off if (nvic::ISPR..nvic::ISPR + 8).contains(&off) => {
+                let shift = 32 * ((off - nvic::ISPR) / 4).min(1);
+                self.pending |= u64::from(value) << shift;
+            }
+            off if (nvic::ICPR..nvic::ICPR + 8).contains(&off) => {
+                let shift = 32 * ((off - nvic::ICPR) / 4).min(1);
+                self.pending &= !(u64::from(value) << shift);
+            }
+            off if (nvic::IPR..nvic::IPR + 0x100).contains(&off) => {
                 let index = ((off - nvic::IPR) / 4) as usize;
                 for i in 0..4 {
                     if let Some(prio) = self.priority.get_mut(index * 4 + i) {
@@ -182,8 +220,8 @@ impl Ppb {
     /// drop a request that was already pending, which is what the hardware
     /// does for every level-sensitive source on this chip.
     pub fn set_line(&mut self, irq: u16, level: bool) {
-        if level && irq < 32 {
-            self.pending |= 1 << irq;
+        if level && irq < 64 {
+            self.pending |= 1u64 << irq;
         }
     }
 
@@ -215,8 +253,8 @@ impl Ppb {
             return None;
         }
         let mut best: Option<(u8, u16)> = None;
-        for irq in 0..32u16 {
-            if ready & (1 << irq) == 0 {
+        for irq in 0..64u16 {
+            if ready & (1u64 << irq) == 0 {
                 continue;
             }
             let prio = self.priority[irq as usize] & 3;
@@ -228,8 +266,8 @@ impl Ppb {
     }
 
     pub fn ack(&mut self, irq: u16) {
-        if irq < 32 {
-            self.pending &= !(1 << irq);
+        if irq < 64 {
+            self.pending &= !(1u64 << irq);
         }
     }
 

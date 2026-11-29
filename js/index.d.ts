@@ -129,7 +129,7 @@ export interface ChipFlash {
 }
 
 export interface ChipInfo {
-  /** `esp32c3`, `esp32s3`, `atmega328p`, `rp2040`, ... */
+  /** `esp32c3`, `esp32s3`, `atmega328p`, `rp2040`, `rp2350`, ... */
   readonly name: string;
   readonly cpuHz: number;
   readonly flash: ChipFlash;

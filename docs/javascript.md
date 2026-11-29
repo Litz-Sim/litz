@@ -271,20 +271,20 @@ The probe names are the names passed to `probe.add`. A specification the module 
 
 ## `Debug`
 
-`session.debug` drives one board at a time, addressed by index or diagram id. Every backend that implements the debugger surface answers these calls: the ESP32 family (RISC-V), the RP2040 and a custom `litz:mcu` component. A board that does not reports `available() === false`, and `step()`/`run()` return `"unsupported"`.
+`session.debug` drives one board at a time, addressed by index or diagram id. Every backend that implements the debugger surface answers these calls: the ESP32 family (RISC-V), the RP2040, the RP2350 and a custom `litz:mcu` component. A board that does not reports `available() === false`, and `step()`/`run()` return `"unsupported"`.
 
 | Member | Signature | Behavior |
 |---|---|---|
 | `available` | `(board?) => boolean` | Whether the board exposes a register file and single-step. |
 | `pc` | `(board?) => number \| null` | The program counter, or `null` when unavailable. |
-| `registers` | `(board?) => { values: number[], pc: number } \| null` | `values` is 32 words in the core's own order: x0–x31 on RISC-V, r0–r12, sp and lr on the RP2040 (the unused slots are zero). `pc` repeats the program counter. |
+| `registers` | `(board?) => { values: number[], pc: number } \| null` | `values` is 32 words in the core's own order: x0–x31 on RISC-V, r0–r12, sp and lr on the RP2040 and RP2350 (the unused slots are zero). `pc` repeats the program counter. |
 | `memory` | `(board, addr, length) => Uint8Array` | Reads up to `length` bytes; the array may be shorter when the bus refuses part of the range. |
 | `disassemble` | `(board, addr, count?) => string` | `count` instructions as `"<addr>: <text>"` lines, in the backend's own syntax. Defaults to 8. |
 | `setBreakpoints` | `(board, pcs: ArrayLike<number>) => void` | Replaces the armed instruction addresses. |
 | `step` | `(board?) => StopWord \| "unsupported"` | Executes one instruction. |
 | `run` | `(board?, steps?) => StopWord \| "unsupported"` | Runs until a breakpoint, halt or the step budget; defaults to `DEFAULT_STEPS`. |
 
-A breakpoint stop reports `breakpoint` with the pc on the instruction that has not run yet. On the RP2040 the next `run` continues past it; on the ESP32 family the breakpoint stops the run again until it is cleared or single-stepped.
+A breakpoint stop reports `breakpoint` with the pc on the instruction that has not run yet. On the RP2040 and RP2350 the next `run` continues past it; on the ESP32 family the breakpoint stops the run again until it is cleared or single-stepped.
 
 ## `Display`
 
@@ -351,7 +351,7 @@ The state codes are fixed by the ABI: `0` none, `1` LED off, `2` LED on, `3` but
 
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | `string` | The backend: `esp32c3`, `esp32c6`, `esp32p4`, `esp32s31`, `atmega328p`, `atmega2560`, `atmega32u4`, `attiny85`, `rp2040`, `stc89c52`, `ch32v003`, or the name a custom chip reports. |
+| `name` | `string` | The backend: `esp32c3`, `esp32c6`, `esp32p4`, `esp32s31`, `atmega328p`, `atmega2560`, `atmega32u4`, `attiny85`, `rp2040`, `rp2350`, `stc89c52`, `ch32v003`, or the name a custom chip reports. |
 | `cpuHz` | `number` | The clock in hertz. |
 | `flash` | `ChipFlash` | Where the images sit in flash. |
 

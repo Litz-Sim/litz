@@ -19,6 +19,7 @@ const BOARDS: &[(&str, &str, u32)] = &[
     ("board-esp32-c3-supermini", "esp32c3", 21),
     ("board-seeed-xiao-esp32c6", "esp32c6", 23),
     ("board-seeed-xiao-rp2040", "rp2040", 29),
+    ("board-raspberry-pi-pico-2", "rp2350", 29),
     ("board-stc89c52", "stc89c52", 31),
     ("board-ch32v003", "ch32v003", 17),
     ("board-arduino-mega2560", "atmega2560", 87),

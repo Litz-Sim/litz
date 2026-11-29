@@ -83,7 +83,7 @@ pub struct Adc {
     div: u32,
     result: u16,
     fifo: VecDeque<u16>,
-    inputs: [u32; CHANNELS],
+    inputs: Vec<u32>,
     overrun: bool,
     start_many: bool,
     /// The conversion in flight, if any.
@@ -102,6 +102,12 @@ impl Default for Adc {
 
 impl Adc {
     pub fn new() -> Self {
+        Self::with_channels(CHANNELS)
+    }
+
+    /// A block with `channels` inputs. The RP2040 has five (four pins plus the
+    /// temperature sensor); the RP2350 has eight.
+    pub fn with_channels(channels: usize) -> Self {
         Adc {
             regs: RegisterFile::new(0x100 / 4),
             cs: 0,
@@ -109,7 +115,7 @@ impl Adc {
             div: 0,
             result: 0,
             fifo: VecDeque::new(),
-            inputs: [0; CHANNELS],
+            inputs: vec![0; channels],
             overrun: false,
             start_many: false,
             conversion: None,

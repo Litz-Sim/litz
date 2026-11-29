@@ -1302,9 +1302,11 @@ dependencies = [
  "litz-decode",
  "litz-diagram",
  "litz-esp",
+ "litz-fixture",
  "litz-mcu-wasm",
  "litz-net",
  "litz-rp",
+ "litz-rp2350",
  "png",
  "serde",
  "serde_yaml_ng",
@@ -1559,6 +1561,20 @@ dependencies = [
  "litz-diagram",
  "litz-fixture",
  "litz-mcu",
+]
+
+[[package]]
+name = "litz-rp2350"
+version = "0.10.1"
+dependencies = [
+ "litz-board",
+ "litz-catalog",
+ "litz-chip-conformance",
+ "litz-core",
+ "litz-diagram",
+ "litz-fixture",
+ "litz-mcu",
+ "litz-rp",
 ]
 
 [[package]]

@@ -225,6 +225,15 @@ pub(crate) fn builtin_chip(
             }
             Box::new(litz_rp::Rp2040::new().with_shared_board(board, index))
         }
+        "rp2350" => {
+            if network.is_some() {
+                return Err("rp2350 has no radio; remove [sim] wifi".into());
+            }
+            if bluetooth.is_some() {
+                return Err("rp2350 has no Bluetooth radio; remove the beacon".into());
+            }
+            Box::new(litz_rp2350::Rp2350::new().with_shared_board(board, index))
+        }
         "stc89c52" => {
             if network.is_some() {
                 return Err("stc89c52 has no radio; remove [sim] wifi".into());

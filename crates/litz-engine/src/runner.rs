@@ -1706,6 +1706,7 @@ pub(crate) fn is_builtin_chip(chip: &str) -> bool {
             | "atmega32u4"
             | "attiny85"
             | "rp2040"
+            | "rp2350"
             | "stc89c52"
             | "ch32v003"
     )

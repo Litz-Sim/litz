@@ -22,6 +22,7 @@ litz-decode = { workspace = true }
 litz-diagram = { workspace = true }
 litz-net = { workspace = true }
 litz-rp = { workspace = true }
+litz-rp2350 = { workspace = true }
 png = "0.18.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
@@ -32,8 +33,12 @@ toml = "1.2.1"
 litz-mcu-wasm = { workspace = true }
 # The Xtensa chips (classic ESP32 and S3) execute guest blocks through a host
 # JIT on wasm32, which is a host import; the zero-import browser module leaves
-# them out and boots the RISC-V ESP parts, the AVR and the RP2040 instead.
+# them out and boots the RISC-V ESP parts, the AVR parts and the RP2040/RP2350
+# instead.
 litz-esp = { workspace = true, features = ["esp32", "esp32c3", "esp32c6", "esp32s3", "esp32p4", "esp32s31"] }
+
+[dev-dependencies]
+litz-fixture = { workspace = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 litz-esp = { workspace = true, features = ["esp32c3", "esp32c6", "esp32p4", "esp32s31"] }

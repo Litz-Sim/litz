@@ -1,0 +1,21 @@
+[package]
+name = "litz-rp2350"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "RP2350 (Raspberry Pi Pico 2) chip backend: an ARMv8-M Cortex-M33 core and the peripherals a Pico 2 firmware drives."
+
+[dependencies]
+litz-core = { workspace = true }
+litz-board = { workspace = true }
+litz-mcu = { workspace = true }
+litz-rp = { workspace = true }
+
+[dev-dependencies]
+litz-catalog = { workspace = true }
+litz-chip-conformance = { workspace = true }
+litz-diagram = { workspace = true }
+litz-fixture = { workspace = true }

@@ -11,7 +11,7 @@ Litz is a Rust workspace before it is a CLI or a JavaScript package. The same cr
 | `litz-catalog` | `Registry`: builtin and project manifests, board expansion. |
 | `litz-board` | `FlatBoard`, `Board`, the builtin parts, buses, probes, the analog solver, and the `Chip` trait. |
 | `litz-engine` | Project loading, `machine::boot`, the runner and assertions, decoders and scenarios. This is the crate a host normally depends on. |
-| `litz-esp`, `litz-avr`, `litz-rp`, `litz-8051`, `litz-ch32v003` | The builtin chip backends: ESP32 family, the AVR parts, the RP2040, the STC89C52RC and the CH32V003. |
+| `litz-esp`, `litz-avr`, `litz-rp`, `litz-rp2350`, `litz-8051`, `litz-ch32v003` | The builtin chip backends: ESP32 family, the AVR parts, the RP2040, the RP2350, the STC89C52RC and the CH32V003. |
 | `litz-mcu-wasm` | `WasmChip`: a `litz:mcu` component hosted by wasmtime. Native only. |
 | `litz-part-wasm` | `WasmPart`: a `litz:part` component hosted by wasmtime. Native only. |
 | `litz-net`, `litz-ble`, `litz-radio` | The Wi-Fi/802.11 network, Bluetooth and packet-radio models the board attaches to its parts. |
@@ -187,7 +187,7 @@ A project names such a component in `part.toml`; the board loads it through the 
 
 A chip implements `litz_board::Chip`. The required methods are `info`, `load_image`, `boot`, `schedule`, `run`, `seconds`, `write_console`, `take_console`, `state`, `press`, `set_control`, `part_pin_level` and `conflicts`; recording, breakpoints, displays, touch, heap sampling, pcaps, the host gateway, GDB, the flash read-back and the debugger surface are default methods a backend opts into.
 
-The debugger surface is the same on every backend and is what the browser's `session.debug` calls: `debug_available`, `debug_pc`, `debug_register_file` (32 words plus the pc last), `debug_read_memory`, `debug_disassemble`, `debug_set_breakpoints` and `debug_step`. `debug(&mut self)` additionally hands out a `ChipDebug`, which is the GDB server where the backend has one. `flash_image()` returns the chip's own flash — the RP2040's XIP array, the ESP32 family's flash — so a host can keep what the firmware wrote.
+The debugger surface is the same on every backend and is what the browser's `session.debug` calls: `debug_available`, `debug_pc`, `debug_register_file` (32 words plus the pc last), `debug_read_memory`, `debug_disassemble`, `debug_set_breakpoints` and `debug_step`. `debug(&mut self)` additionally hands out a `ChipDebug`, which is the GDB server where the backend has one. `flash_image()` returns the chip's own flash — the RP2040's or RP2350's XIP array, the ESP32 family's flash — so a host can keep what the firmware wrote.
 
 The contract is deliberately small: the chip drives the board with `Board::set_chip_output(gpio, drive, now)`, reads `Board::take_chip_inputs()`, and advances the shared board's clock with `Board::advance_to(now)` from inside `run`. `Chip::run` returns a `RunResult { cycles, stop }` where `Stop` is `Budget`, `Idle`, `Halted`, `Trap`, `Reset` or `Breakpoint(pc)`.
 

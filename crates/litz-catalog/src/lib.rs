@@ -740,6 +740,10 @@ impl Registry {
                 include_str!("../builtin/boards/board-raspberry-pi-pico.toml"),
             ),
             (
+                "board-raspberry-pi-pico-2",
+                include_str!("../builtin/boards/board-raspberry-pi-pico-2.toml"),
+            ),
+            (
                 "board-stc89c52",
                 include_str!("../builtin/boards/board-stc89c52.toml"),
             ),
@@ -1027,6 +1031,9 @@ impl Registry {
             )),
             "board-seeed-xiao-rp2040" => Some(include_str!(
                 "../builtin/boards/board-seeed-xiao-rp2040.onboard.json"
+            )),
+            "board-raspberry-pi-pico-2" => Some(include_str!(
+                "../builtin/boards/board-raspberry-pi-pico-2.onboard.json"
             )),
             "board-stc89c52" => Some(include_str!(
                 "../builtin/boards/board-stc89c52.onboard.json"

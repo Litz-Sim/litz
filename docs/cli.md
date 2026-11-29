@@ -124,7 +124,7 @@ A probe point is `<board>:<pin>` (`esp:GPIO8`, `esp:GP0`, `esp:3V3`, `esp:VSYS`,
 
 `--sr` writes the same record as a sigrok session, the `.sr` archive PulseView and `sigrok-cli` open. It samples every probe at `--sr-rate` and holds each channel at its last transition between samples; a high-impedance line is recorded low. The trigger window from `--trigger` applies the same way as it does to `--scope`.
 
-`--pcap` needs a simulated network: a `litz-wifi-router` part in the diagram or a `[sim.wifi]` table. The file has nanosecond timestamps and is byte-identical across runs of the same firmware. `--pcap-air` and `--pcap-eth` attach to the first Wi-Fi chip. `--sd-export` writes to the path directly for one card and treats it as a directory for several; storage parts with a `save` attribute write their own image at the end of the run without it. `--flash-export` writes the whole internal array (the RP2040's 2 MiB XIP array, the ESP32 family's flash), so a firmware that stored settings in flash hands them to the next run.
+`--pcap` needs a simulated network: a `litz-wifi-router` part in the diagram or a `[sim.wifi]` table. The file has nanosecond timestamps and is byte-identical across runs of the same firmware. `--pcap-air` and `--pcap-eth` attach to the first Wi-Fi chip. `--sd-export` writes to the path directly for one card and treats it as a directory for several; storage parts with a `save` attribute write their own image at the end of the run without it. `--flash-export` writes the whole internal array (the RP2040's 2 MiB and the RP2350's 4 MiB XIP arrays, the ESP32 family's flash), so a firmware that stored settings in flash hands them to the next run.
 
 ### Simulation and radio
 

@@ -35,8 +35,8 @@ pub mod reg {
     pub const INTS: u32 = 0x40;
 }
 
-/// CPU cycles in one microsecond at 125 MHz.
-const CYCLES_PER_US: u64 = 125;
+/// CPU cycles in one microsecond at the RP2040's 125 MHz.
+pub const CYCLES_PER_US: u64 = 125;
 
 #[derive(Debug)]
 pub struct Timer {
@@ -56,6 +56,9 @@ pub struct Timer {
     forced: u32,
     dbgpause: u32,
     pause: bool,
+    /// System clocks in one microsecond. The RP2040's timer counts at
+    /// 125 MHz; the RP2350's counts at 150 MHz until its clock tree moves.
+    cycles_per_us: u64,
 }
 
 impl Default for Timer {
@@ -66,6 +69,11 @@ impl Default for Timer {
 
 impl Timer {
     pub fn new() -> Self {
+        Self::with_cycles_per_us(CYCLES_PER_US)
+    }
+
+    /// A timer clocked by `cycles_per_us` system clocks per microsecond.
+    pub fn with_cycles_per_us(cycles_per_us: u64) -> Self {
         Timer {
             regs: RegisterFile::new(0x100 / 4),
             time_us: 0,
@@ -78,7 +86,13 @@ impl Timer {
             forced: 0,
             dbgpause: 0,
             pause: false,
+            cycles_per_us: cycles_per_us.max(1),
         }
+    }
+
+    /// Track the system clock the timer counts from.
+    pub fn set_cycles_per_us(&mut self, cycles_per_us: u64) {
+        self.cycles_per_us = cycles_per_us.max(1);
     }
 
     /// The current counter, for bring-up tests and the adapter.
@@ -144,8 +158,8 @@ impl Timer {
             return;
         }
         let total = self.carry + cycles;
-        let micros = total / CYCLES_PER_US;
-        self.carry = total % CYCLES_PER_US;
+        let micros = total / self.cycles_per_us;
+        self.carry = total % self.cycles_per_us;
         if micros == 0 {
             return;
         }
@@ -184,7 +198,7 @@ impl Timer {
                 continue;
             }
             let due = u64::from(self.alarms[index].wrapping_sub(self.time_us as u32));
-            let cycles = due.saturating_mul(CYCLES_PER_US).max(1);
+            let cycles = due.saturating_mul(self.cycles_per_us).max(1);
             best = Some(best.map_or(cycles, |best| best.min(cycles)));
         }
         best
