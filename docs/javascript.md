@@ -277,7 +277,7 @@ The probe names are the names passed to `probe.add`. A specification the module 
 |---|---|---|
 | `available` | `(board?) => boolean` | Whether the board exposes a register file and single-step. |
 | `pc` | `(board?) => number \| null` | The program counter, or `null` when unavailable. |
-| `registers` | `(board?) => { values: number[], pc: number } \| null` | `values` is 32 words in the core's own order: x0–x31 on RISC-V, r0–r12, sp and lr on the RP2040 and RP2350 (the unused slots are zero). `pc` repeats the program counter. |
+| `registers` | `(board?) => { values: number[], pc: number } \| null` | `values` is 32 words in the core's own order: x0–x31 on RISC-V and on an RP2350 whose sockets hold Hazard3 harts, r0–r12, sp and lr on the RP2040 and an RP2350 running Cortex-M33 (the unused slots are zero). `pc` repeats the program counter. |
 | `memory` | `(board, addr, length) => Uint8Array` | Reads up to `length` bytes; the array may be shorter when the bus refuses part of the range. |
 | `disassemble` | `(board, addr, count?) => string` | `count` instructions as `"<addr>: <text>"` lines, in the backend's own syntax. Defaults to 8. |
 | `setBreakpoints` | `(board, pcs: ArrayLike<number>) => void` | Replaces the armed instruction addresses. |

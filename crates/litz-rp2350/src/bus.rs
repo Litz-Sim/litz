@@ -549,6 +549,9 @@ impl Memory {
                     SIO_BASE
                 };
             let core = usize::from(self.active_core);
+            if crate::peripherals::clint::Clint::contains(offset) {
+                return Ok(self.periph.clint.read(offset, core));
+            }
             return Ok(self.periph.sio.read(offset, core));
         }
         if let Some((ppb, offset)) = self.ppb_for(addr) {
@@ -606,6 +609,10 @@ impl Memory {
                     SIO_BASE
                 };
             let core = usize::from(self.active_core);
+            if crate::peripherals::clint::Clint::contains(offset) {
+                self.periph.clint.write(offset, value, core);
+                return Ok(());
+            }
             self.periph.sio.write(offset, value, core);
             return Ok(());
         }

@@ -40,10 +40,17 @@ const OP_STORE: u32 = 0x23;
 const OP_BRANCH: u32 = 0x63;
 /// Opcode for `JAL`.
 const OP_JAL: u32 = 0x6f;
+/// Opcode for `JALR`.
+const OP_JALR: u32 = 0x67;
 /// Opcode for `SYSTEM`.
 const OP_SYSTEM: u32 = 0x73;
 /// `funct3` selecting a word access in `LOAD`/`STORE`.
 const SIZE_WORD: u32 = 0b010;
+/// `funct3` selecting a byte store; the load form of the same width is
+/// `0b100`, because the two opcodes number their sizes differently.
+const SIZE_BYTE: u32 = 0b000;
+/// `funct3` selecting a byte load.
+const LOAD_BYTE: u32 = 0b100;
 
 /// Panics unless `r` names an integer register.
 fn check_reg(r: u32) {
@@ -136,6 +143,43 @@ pub fn lw(rd: u32, rs1: u32, imm12: i32) -> u32 {
     check_reg(rs1);
     check_imm12(imm12);
     ((imm12 as u32 & 0xfff) << 20) | (rs1 << 15) | (SIZE_WORD << 12) | (rd << 7) | OP_LOAD
+}
+
+/// `lbu rd, imm12(rs1)`: load the byte at `rs1 + imm12`, zero-extended.
+pub fn lbu(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    check_reg(rd);
+    check_reg(rs1);
+    check_imm12(imm12);
+    ((imm12 as u32 & 0xfff) << 20) | (rs1 << 15) | (LOAD_BYTE << 12) | (rd << 7) | OP_LOAD
+}
+
+/// `sb rs2, imm12(rs1)`: store the low byte of `rs2` at `rs1 + imm12`.
+pub fn sb(rs2: u32, rs1: u32, imm12: i32) -> u32 {
+    check_reg(rs2);
+    check_reg(rs1);
+    check_imm12(imm12);
+    let imm = imm12 as u32 & 0xfff;
+    ((imm >> 5) << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (SIZE_BYTE << 12)
+        | ((imm & 0x1f) << 7)
+        | OP_STORE
+}
+
+/// `jalr rd, imm12(rs1)`: jump to `rs1 + imm12`, leaving the return address
+/// in `rd`.
+pub fn jalr(rd: u32, rs1: u32, imm12: i32) -> u32 {
+    check_reg(rd);
+    check_reg(rs1);
+    check_imm12(imm12);
+    ((imm12 as u32 & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | OP_JALR
+}
+
+/// `ret`: return to the address in `ra`, the pseudo-instruction for
+/// `jalr x0, 0(ra)`.
+pub fn ret() -> u32 {
+    jalr(ZERO, 1, 0)
 }
 
 /// Encode a B-type branch with the given `funct3`.
@@ -261,6 +305,14 @@ mod tests {
         assert_eq!(lw(6, 5, 0x24), 0x0242_a303);
         assert_eq!(beq(1, 0, -4), 0xfe00_8ee3);
         assert_eq!(ebreak(), 0x0010_0073);
+    }
+
+    #[test]
+    fn byte_accesses_and_returns_are_the_isa_words() {
+        assert_eq!(lbu(A0, A1, 0), 0x0005_c503);
+        assert_eq!(sb(A0, A1, 0), 0x00a5_8023);
+        assert_eq!(jalr(ZERO, 1, 0), 0x0000_8067);
+        assert_eq!(ret(), 0x0000_8067);
     }
 
     /// `bne x7, x0, -4` is the delay-loop back edge. Decoding it by hand:

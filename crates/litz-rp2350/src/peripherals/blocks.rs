@@ -280,6 +280,9 @@ pub struct Otp {
     addr: u32,
     wdata: u32,
     rdata: u32,
+    /// `ARCHSEL`: bit 0 selects core 0's architecture (0 Arm, 1 RISC-V) and
+    /// bit 1 selects core 1's. Reset selects Arm for both.
+    archsel: u32,
     ctrl: RegisterFile,
 }
 
@@ -296,6 +299,7 @@ impl Otp {
             addr: 0,
             wdata: 0,
             rdata: 0,
+            archsel: 0,
             ctrl: RegisterFile::new(0x100 / 4),
         }
     }
@@ -309,6 +313,10 @@ impl Otp {
             // clear.
             0x14 => (1 << 12) | (1 << 13),
             0x18..=0x24 => 0,
+            // ARCHSEL and the status word the cores sample: both sockets see
+            // the same two bits in this model.
+            0x158 => self.archsel & 0x3,
+            0x15c => self.archsel & 0x3,
             _ => self.ctrl.read(off),
         }
     }
@@ -333,8 +341,19 @@ impl Otp {
                     | (u32::from(self.bytes.get(at + 1).copied().unwrap_or(0)) << 8);
             }
             0x14 => {}
+            0x158 => self.archsel = value & 0x3,
+            0x15c => {}
             _ => self.ctrl.write(off, value),
         }
+    }
+
+    /// The architecture the two sockets sample at the next warm reset.
+    pub fn archsel(&self) -> u32 {
+        self.archsel & 0x3
+    }
+
+    pub fn set_archsel(&mut self, riscv: bool) {
+        self.archsel = if riscv { 0x3 } else { 0 };
     }
 
     /// The word at `addr`, for the data windows.

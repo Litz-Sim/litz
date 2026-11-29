@@ -1,8 +1,9 @@
 //! Ready-to-run firmware images, built with nothing at all.
 //!
-//! Two instruction sets live here: RV32IMC for the ESP32-C3 ([`encoder`],
-//! [`programs`]) and Thumb-1 for the RP2040 and RP2350 ([`thumb`], [`pico`],
-//! [`pico2`]).
+//! Three instruction sets live here: RV32IMC/RV32IMAC for the ESP32-C3
+//! ([`encoder`], [`programs`]) and the RP2350's Hazard3 sockets ([`pico2`]),
+//! and Thumb-1 for the RP2040 and the RP2350's Cortex-M33 sockets ([`thumb`],
+//! [`pico`], [`pico2`]).
 //!
 //! Litz must be able to demonstrate a runnable chip without ESP-IDF, without
 //! a RISC-V toolchain and without shipping a mask ROM or a downloaded binary.
@@ -25,6 +26,7 @@ pub mod thumb;
 
 pub use pico::blink as pico_blink;
 pub use pico2::blink as pico2_blink;
+pub use pico2::blink_riscv as pico2_blink_riscv;
 pub use programs::{blinky, button_led, echo, hello, hold_low, pot_led};
 
 /// Where fixture code is loaded and entered: the first byte of IRAM.

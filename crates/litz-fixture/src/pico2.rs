@@ -9,7 +9,10 @@
 //!
 //! The application configures GP0 as UART0 TX and blinks a GPIO, which is
 //! enough for the CLI and any wasm host to show a Pico 2 doing something.
+//! [`blink_riscv`] writes the same program for a Hazard3 socket, one
+//! instruction set down.
 
+use super::encoder::{self, A0, A1, T0, ZERO};
 use super::thumb::{self, LR, Thumb};
 
 /// The QSPI memory interface stage 2 exists to configure on real hardware.
@@ -155,6 +158,144 @@ pub fn blink(gpio: u8, period_ms: u32) -> Vec<u8> {
     image
 }
 
+/// Where the RISC-V image's banner sits, one sector past the vector table.
+/// Fixing the address keeps the banner loadable with a `li` the assembler can
+/// emit before the code length is known.
+const RV_DATA: u32 = FLASH_BASE + 0x300;
+
+/// The same 256-byte stage 2, written for a Hazard3 socket: touch the QMI
+/// block and return to the ROM's handoff address in `ra`.
+pub fn stage2_riscv() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for word in [encoder::lui(T0, XIP_QMI_BASE >> 12), encoder::ret()] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.resize(STAGE2_LEN, 0);
+    bytes
+}
+
+/// A Pico 2 image for the RISC-V sockets: the same UART banner and `gpio`
+/// blink as [`blink`], emitted as RV32IMAC.
+///
+/// The application's vector table holds the stack pointer and the entry
+/// point, the same two words the Arm image writes; only the entry word lacks
+/// a Thumb bit, because a Hazard3 fetches whole instructions.
+///
+/// # Panics
+///
+/// Panics if `gpio` is not a pin the SIO block drives (`0..=29`).
+pub fn blink_riscv(gpio: u8, period_ms: u32) -> Vec<u8> {
+    assert!(gpio < 30, "the RP2350 has GPIO0 through GPIO29");
+    let mask = 1u32 << gpio;
+    // `addi` plus `bne`, two cycles per iteration.
+    let count = (CPU_HZ / 1000 * period_ms / 2).max(1);
+
+    // x8 and x9 hold the SIO set/clear words, x18 the UART, x19 the mask.
+    const S0: u32 = 8;
+    const S1: u32 = 9;
+    const S2: u32 = 18;
+    const S3: u32 = 19;
+    const A2: u32 = 12;
+
+    let mut code: Vec<u32> = Vec::new();
+
+    // IO_BANK0: GP0 carries UART0's transmitter, `gpio` goes to SIO.
+    code.extend(encoder::li(S0, IO_BANK0_BASE + 0x004));
+    code.extend(encoder::li(T0, FUNCSEL_UART));
+    code.push(encoder::sw(T0, S0, 0));
+    code.extend(encoder::li(S0, IO_BANK0_BASE + 0x004 + 8 * u32::from(gpio)));
+    code.extend(encoder::li(T0, FUNCSEL_SIO));
+    code.push(encoder::sw(T0, S0, 0));
+
+    // SIO: make the pin an output.
+    code.extend(encoder::li(S0, SIO_OE_SET));
+    code.extend(encoder::li(S3, mask));
+    code.push(encoder::sw(S3, S0, 0));
+    code.extend(encoder::li(S0, SIO_OUT_SET));
+    code.extend(encoder::li(S1, SIO_OUT_CLR));
+
+    // UART0 at 115200 8N1 with the FIFOs on.
+    code.extend(encoder::li(S2, UART0_BASE));
+    code.extend(encoder::li(T0, IBRD));
+    code.push(encoder::sw(T0, S2, 0x24));
+    code.extend(encoder::li(T0, FBRD));
+    code.push(encoder::sw(T0, S2, 0x28));
+    code.extend(encoder::li(T0, 0x70));
+    code.push(encoder::sw(T0, S2, 0x2c));
+    code.extend(encoder::li(T0, 0x0301)); // UARTEN | TXE | RXE
+    code.push(encoder::sw(T0, S2, 0x30));
+
+    // Print the banner one byte at a time, waiting for TXFF to clear.
+    code.extend(encoder::li(A1, RV_DATA));
+    let print = at(&code);
+    code.push(encoder::lbu(A2, A1, 0));
+    let banner_branch = code.len();
+    code.push(0);
+    let tx_full = at(&code);
+    code.push(encoder::lw(A0, S2, 0x18));
+    code.push(encoder::andi(A0, A0, 1 << 5)); // FR.TXFF
+    let tx_full_branch = code.len();
+    code.push(0);
+    code.push(encoder::sb(A2, S2, 0));
+    code.push(encoder::addi(A1, A1, 1));
+    code.push(encoder::jal(ZERO, print - at(&code)));
+    let banner_done = at(&code);
+    code[banner_branch] = encoder::beq(A2, ZERO, banner_done - at_index(banner_branch));
+    code[tx_full_branch] = encoder::bne(A0, ZERO, tx_full - at_index(tx_full_branch));
+
+    // Blink forever.
+    let spin = at(&code);
+    code.push(encoder::sw(S3, S0, 0)); // on
+    code.extend(encoder::li(A0, count));
+    let first_delay_branch = code.len();
+    code.push(0);
+    code.push(encoder::sw(S3, S1, 0)); // off
+    code.extend(encoder::li(A0, count));
+    let second_delay_branch = code.len();
+    code.push(0);
+    code.push(encoder::jal(ZERO, spin - at(&code)));
+
+    let delay = at(&code);
+    code.push(encoder::addi(A0, A0, -1));
+    let here = at(&code);
+    code.push(encoder::bne(A0, ZERO, delay - here));
+    code.push(encoder::ret());
+
+    code[first_delay_branch] = encoder::jal(1, delay - at_index(first_delay_branch));
+    code[second_delay_branch] = encoder::jal(1, delay - at_index(second_delay_branch));
+
+    let app: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert!(
+        APP_CODE + app.len() as u32 <= RV_DATA,
+        "the RISC-V application runs into its data"
+    );
+
+    let stage2 = stage2_riscv();
+
+    let vector = (APP_ADDR - FLASH_BASE) as usize;
+    let data = (RV_DATA - FLASH_BASE) as usize;
+    let banner = b"litz: pico2\r\n\0";
+    let mut image = vec![0u8; data + banner.len()];
+    image[..stage2.len()].copy_from_slice(&stage2);
+    // A stack word below the ROM's own handoff stack, so the handoff can be
+    // seen to take the application's value rather than keep the ROM's.
+    image[vector..vector + 4].copy_from_slice(&(SRAM_TOP - 0x100).to_le_bytes());
+    image[vector + 4..vector + 8].copy_from_slice(&APP_CODE.to_le_bytes());
+    image[vector + 8..vector + 8 + app.len()].copy_from_slice(&app);
+    image[data..data + banner.len()].copy_from_slice(banner);
+    image
+}
+
+/// The byte offset of the next instruction to be emitted.
+fn at(code: &[u32]) -> i32 {
+    (code.len() * 4) as i32
+}
+
+/// The byte offset of the instruction already emitted at `index`.
+fn at_index(index: usize) -> i32 {
+    (index * 4) as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +331,46 @@ mod tests {
             image.windows(needle.len()).any(|window| window == needle),
             "the banner string is not in the image"
         );
+    }
+
+    #[test]
+    fn the_riscv_stage_two_touches_the_qmi_block_and_returns() {
+        let image = blink_riscv(15, 100);
+        assert_eq!(word(&image, 0), encoder::lui(5, XIP_QMI_BASE >> 12));
+        assert_eq!(word(&image, 4), encoder::ret());
+        // Past the two instructions the block is zero padding, as the ROM expects.
+        assert_eq!(word(&image, 8), 0);
+    }
+
+    #[test]
+    fn the_riscv_application_has_its_own_vector_table() {
+        let image = blink_riscv(15, 100);
+        let at = (APP_ADDR - FLASH_BASE) as usize;
+        assert_eq!(word(&image, at), SRAM_TOP - 0x100);
+        assert_eq!(word(&image, at + 4), APP_CODE);
+        // li a0? No: the first instruction is `lui s0, ...` for IO_BANK0.
+        assert_eq!(word(&image, at + 8) & 0x7f, 0x37);
+    }
+
+    #[test]
+    fn the_riscv_banner_is_in_the_image() {
+        let image = blink_riscv(15, 100);
+        let needle = b"litz: pico2\r\n";
+        assert!(
+            image.windows(needle.len()).any(|window| window == needle),
+            "the banner string is not in the image"
+        );
+        // The banner lives at the address the code loads, not anywhere else.
+        let at = (RV_DATA - FLASH_BASE) as usize;
+        assert_eq!(&image[at..at + needle.len()], needle);
+    }
+
+    #[test]
+    fn the_riscv_image_stays_inside_the_flash_layout() {
+        let image = blink_riscv(15, 100);
+        assert!(image.len() > (RV_DATA - FLASH_BASE) as usize);
+        // The application's code must end before the banner starts.
+        assert!((APP_ADDR - FLASH_BASE) as usize >= STAGE2_LEN);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! Every block takes offsets from its own base; [`crate::bus`] owns the map.
 
 pub mod blocks;
+pub mod clint;
 pub mod clocks;
 
 use litz_rp::peripherals::{
@@ -19,6 +20,7 @@ use litz_rp::peripherals::{
 pub use blocks::{
     Bootram, Hstx, Otp, Pll, Powman, Psm, Rosc, Sha256, Storage, Sysinfo, Tbman, Trng, XipQmi, Xosc,
 };
+pub use clint::Clint;
 pub use clocks::Clocks;
 
 use crate::bus::Block;
@@ -27,6 +29,8 @@ use crate::bus::Block;
 #[derive(Debug)]
 pub struct Peripherals {
     pub sio: Sio,
+    /// The RISC-V platform timer and doorbell in SIO space.
+    pub clint: Clint,
     pub io: IoBank,
     pub pads: PadsBank,
     pub resets: Resets,
@@ -77,6 +81,7 @@ impl Peripherals {
     pub fn new() -> Self {
         Peripherals {
             sio: Sio::rp2350(),
+            clint: Clint::new(),
             io: IoBank::new(),
             pads: PadsBank::new(),
             resets: Resets::new(),

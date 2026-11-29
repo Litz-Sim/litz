@@ -15,7 +15,7 @@ use litz_board::{
 use litz_core::{Drive, Level, PartState};
 
 use crate::cpu::{Core, Fault};
-use crate::machine::{Machine, Stop};
+use crate::machine::{Architecture, Machine, Stop};
 
 /// The RP2350's system clock on a Pico 2: 150 MHz from the 12 MHz crystal.
 pub const CPU_HZ: u64 = 150_000_000;
@@ -109,6 +109,16 @@ impl Rp2350 {
 
     pub fn machine_mut(&mut self) -> &mut Machine {
         &mut self.machine
+    }
+
+    /// Which processor pair the sockets hold. This is what `OTP.ARCHSEL`
+    /// decides on real silicon; the next [`Rp2350::boot`] starts the pair.
+    pub fn architecture(&self) -> Architecture {
+        self.machine.architecture()
+    }
+
+    pub fn set_architecture(&mut self, arch: Architecture) {
+        self.machine.set_architecture(arch);
     }
 
     /// Route I2C0 and SPI0 to the board's devices.
@@ -572,6 +582,13 @@ impl Chip for Rp2350 {
     }
 
     fn registers(&self) -> String {
+        if self.machine.architecture().is_riscv() {
+            let mut text = riscv_registers("core0", &self.machine.rv);
+            if self.machine.core1_started() {
+                text.push_str(&riscv_registers("core1", &self.machine.rv1));
+            }
+            return text;
+        }
         let cpu: &Core = &self.machine.cpu;
         let mut text = format!(
             "pc={:#010x} sp={:#010x} lr={:#010x} xpsr={:#010x}\n",
@@ -617,6 +634,14 @@ impl Chip for Rp2350 {
     /// unused slots zero, and the pc repeated last for the protocol's shared
     /// layout.
     fn debug_register_file(&self) -> Option<[u32; 33]> {
+        if self.machine.architecture().is_riscv() {
+            // x0 through x31, then the pc in the protocol's shared slot.
+            let core = &self.machine.rv;
+            let mut file = [0u32; 33];
+            file[..32].copy_from_slice(&core.x);
+            file[32] = core.pc;
+            return Some(file);
+        }
         let cpu: &Core = &self.machine.cpu;
         let mut file = [0u32; 33];
         file[..16].copy_from_slice(&cpu.r);
@@ -653,6 +678,9 @@ impl Chip for Rp2350 {
     }
 
     fn debug_disassemble(&mut self, addr: u32, count: usize) -> String {
+        if self.machine.architecture().is_riscv() {
+            return crate::hazard3::disassemble(&mut self.machine.mem, addr, count);
+        }
         crate::thumb::decode(&self.machine.mem, addr, count)
     }
 
@@ -694,6 +722,23 @@ impl Chip for Rp2350 {
             .clone()
             .or_else(|| self.machine.fault().map(str::to_string))
     }
+}
+
+/// A Hazard3 hart's state, the way a debugger prints it: the csrs that decide
+/// what the hart is doing first, then x0 through x31 with `sp` and `ra`
+/// called out by name.
+fn riscv_registers(label: &str, core: &crate::hazard3::Core) -> String {
+    let mut text = format!(
+        "{label} pc={:#010x} sp={:#010x} ra={:#010x} mstatus={:#010x} mcause={:#010x} mepc={:#010x}\n",
+        core.pc, core.x[2], core.x[1], core.mstatus, core.mcause, core.mepc
+    );
+    for (index, value) in core.x.iter().enumerate() {
+        text.push_str(&format!("x{index:<2}={value:#010x} "));
+        if index % 4 == 3 {
+            text.push('\n');
+        }
+    }
+    text
 }
 
 #[cfg(test)]

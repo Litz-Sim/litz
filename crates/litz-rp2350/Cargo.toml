@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "RP2350 (Raspberry Pi Pico 2) chip backend: an ARMv8-M Cortex-M33 core and the peripherals a Pico 2 firmware drives."
+description = "RP2350 (Raspberry Pi Pico 2) chip backend: ARMv8-M Cortex-M33 and Hazard3 RV32IMAC cores, chosen by OTP ARCHSEL, and the peripherals a Pico 2 firmware drives."
 
 [dependencies]
 litz-core = { workspace = true }
