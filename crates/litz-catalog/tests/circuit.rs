@@ -70,6 +70,30 @@ fn enum_attribute_outside_its_values_is_reported_with_the_choices() {
     assert!(e.contains("\"green\""), "{e}");
 }
 
+/// An 8051 names its header pins with a dot, and the reference syntax reads a
+/// dotted tail as an instance index. Both have to be satisfied at once: the
+/// board declares `P3.2` outright, so the name must resolve to it rather than
+/// to a `P3` the board never declares.
+#[test]
+fn a_board_pin_whose_own_name_contains_a_dot_still_resolves() {
+    const WIRED: &str = r#"{
+  "version": 1,
+  "parts": [
+    {"id": "mcu", "type": "board-stc89c52", "attrs": {}},
+    {"id": "r1", "type": "litz-resistor", "attrs": {"value": "220"}},
+    {"id": "led1", "type": "litz-led", "attrs": {"color": "green"}}
+  ],
+  "connections": [
+    ["mcu:P3.2", "r1:1", "green", []],
+    ["r1:2", "led1:A", "green", []],
+    ["led1:C", "mcu:GND.1", "black", []],
+    ["mcu:P0.7", "mcu:P1.0", "green", []]
+  ]
+}"#;
+    let circuit = Circuit::from_json(WIRED).unwrap();
+    assert_eq!(errors(&circuit), Vec::<String>::new());
+}
+
 #[test]
 fn gnd_repeat_limits_the_index() {
     let circuit = Circuit::from_json(&BLINKY.replace("esp:GND.1", "esp:GND.3")).unwrap();

@@ -15,6 +15,7 @@
 //! | --- | --- | --- |
 //! | [`litz_alloc`] | `(len: u32) -> u32` | allocate `len` bytes; `0` on failure |
 //! | [`litz_free`] | `(ptr: u32, len: u32)` | release a buffer from `litz_alloc` |
+//! | [`litz_assemble`] | `(chip, chip_len, src, src_len, dst, cap) -> u32` | assemble a source file; the report is JSON |
 //! | [`litz_new`] | `(diagram, rom, boot, ptable, app) -> u32` | build a session; `0` on failure |
 //! | [`litz_drop`] | `(handle: u32)` | free a session's slot |
 //! | [`litz_last_error`] | `(dst: u32, cap: u32) -> u32` | UTF-8 text of the last failure |
@@ -78,6 +79,7 @@
 // module, so the boundary uses `deny` plus one documented `allow`.
 #![deny(unsafe_code)]
 
+mod assembly;
 mod memory;
 mod session;
 
@@ -242,6 +244,39 @@ pub mod abi {
     #[unsafe(no_mangle)]
     pub extern "C" fn litz_free(ptr: u32, len: u32) {
         memory::free(ptr, len);
+    }
+
+    /// Assemble one source file for a chip.
+    ///
+    /// `chip` is the name a board manifest uses (`stc89c52`); `source` is the
+    /// assembly text. Returns the bytes of a JSON document
+    /// `{"bytes":"7401","symbols":[{"name":"start","value":0}],
+    /// "diagnostics":[]}`: the image in lowercase hex, every label and equate
+    /// in name order, and one `{line,message}` per thing the source got wrong.
+    /// A source that does not assemble is reported in `diagnostics` with an
+    /// empty image, not as a failure; an unknown chip name is a failure.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_assemble(
+        chip_ptr: u32,
+        chip_len: u32,
+        source_ptr: u32,
+        source_len: u32,
+        dst_ptr: u32,
+        cap: u32,
+    ) -> u32 {
+        clear_error();
+        let chip = match memory::to_string(chip_ptr, chip_len, "chip name") {
+            Ok(text) => text,
+            Err(message) => return error_u32(message),
+        };
+        let source = match memory::to_string(source_ptr, source_len, "assembly source") {
+            Ok(text) => text,
+            Err(message) => return error_u32(message),
+        };
+        match assembly::assemble_json(&chip, &source) {
+            Ok(text) => memory::copy_out(dst_ptr, cap, text.as_bytes()),
+            Err(message) => error_u32(message),
+        }
     }
 
     /// Build a session from a diagram and firmware images.

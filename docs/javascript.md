@@ -71,6 +71,12 @@ The module adds its own checks and returns its message through `LitzError`. A di
 
 Factories are registered for the duration of the call and restored afterward, so two sessions can use different factories for the same module name. The factory of a part is called once per part instance while the board is built. The session keeps each returned object and drops it through the bridge when the session closes. A factory that throws, returns a non-object, or is missing for a module the diagram names causes `createSession` to throw a `LitzError` that includes the module name, such as `the host has no runtime for module test-inverter.wasm`.
 
+### `assemble(chip: string, source: string): AssemblyReport`
+
+Assembles one source file and returns `{ bytes: Uint8Array, symbols: AssemblySymbol[], diagnostics: AssemblyDiagnostic[] }`. `chip` is the name a board manifest uses; `stc89c52` and `stc89c52rc` both select the STC89C52RC. `bytes` is the image from address zero with the gaps `.org` leaves unprogrammed as `0xFF`; `symbols` is `{ name, value }[]` in name order; `diagnostics` is `{ line, message }[]`, counting source lines from 1 with `0` for the whole file.
+
+A source that does not assemble comes back with its diagnostics and empty `bytes` and `symbols`; only an unknown chip name throws `LitzError`. The source has labels, `NAME EQU value` and `NAME = value`, `.org`, `.db`, `.dw`, `.ds`, `.end` (each with a bare-`ORG`-style spelling), the part's own SFR and bit names such as `P1`, `TR0`, `P1.0` and `P3.2`, and expressions with `+ - * / % & | ^ << >>`, `~`, `-`, character literals and `$` for the address the line assembles at.
+
 ### `exports: WebAssembly.Exports`
 
 The raw export object of the instantiated module. It exposes the complete C ABI, including calls the wrapper itself does not use.

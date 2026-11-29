@@ -25,6 +25,17 @@ export function optionalBytes(value, label) {
   return bytesOf(value, label);
 }
 
+export function fromHex(text) {
+  if (text.length % 2 !== 0 || /[^0-9a-f]/.test(text)) {
+    throw new LitzError("the module's hex string was not an even run of 0-9a-f");
+  }
+  const out = new Uint8Array(text.length / 2);
+  for (let at = 0; at < out.length; at += 1) {
+    out[at] = Number.parseInt(text.slice(at * 2, at * 2 + 2), 16);
+  }
+  return out;
+}
+
 export function decodeChunks(chunks) {
   if (chunks.length === 0) return "";
   if (chunks.length === 1) return DECODER.decode(chunks[0]);

@@ -1,7 +1,9 @@
 //! Pin identity and the vocabulary a catalog entry is described with.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
+use std::iter::once;
 use std::str::FromStr;
 
 /// What a pin is electrically.
@@ -62,9 +64,10 @@ pub const RAILS: &[&str] = &["$gnd", "$v33", "$v5", "$vin"];
 
 /// A pin of a part instance: `part:name` or `part:name.index`.
 ///
-/// The index is the trailing dot-segment only when it is all digits, so
-/// `esp:GND.1` is pin `GND`, instance 1, while `btn1:1.l` is literally named
-/// `1.l` — which is what the pushbutton part uses.
+/// The index is the trailing dot-segment when it is all digits and not zero,
+/// so `esp:GND.1` is pin `GND`, instance 1, while `btn1:1.l` is literally
+/// named `1.l` — which is what the pushbutton part uses — and an 8051 header's
+/// `P0.0` keeps the dot in its name, because instances are numbered from one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PinRef {
     pub part: String,
@@ -84,6 +87,20 @@ impl PinRef {
     /// A rail or a host pseudo-part (`$gnd`, `$serialMonitor`).
     pub fn is_pseudo(&self) -> bool {
         self.part.starts_with('$')
+    }
+
+    /// The spellings a part may declare this reference under, most literal
+    /// first.
+    ///
+    /// A dotted reference reads two ways: an 8051 header declares the pin
+    /// `P3.2` outright, while a board with two grounds declares `GND` twice
+    /// and a reference says which one it means with `.1`. A lookup therefore
+    /// asks for the whole text before the head on its own.
+    pub fn spellings(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        let literal = (self.index > 0).then(|| Cow::Owned(format!("{}.{}", self.name, self.index)));
+        literal
+            .into_iter()
+            .chain(once(Cow::Borrowed(self.name.as_str())))
     }
 }
 
@@ -138,7 +155,13 @@ impl FromStr for PinRef {
                 let index = digits
                     .parse()
                     .map_err(|_| PinRefError::IndexOverflow(s.to_string()))?;
-                (name.to_string(), index)
+                // Instances are numbered from one, so `.0` is part of the
+                // pin's name (`P0.0`) rather than the zeroth `P0`.
+                if index > 0 {
+                    (name.to_string(), index)
+                } else {
+                    (rest.to_string(), 0)
+                }
             }
             _ => (rest.to_string(), 0),
         };
@@ -209,6 +232,11 @@ pub trait PartDef {
     fn type_key(&self) -> &str;
     fn pin(&self, name: &str) -> Option<&PinDef>;
     fn attr(&self, name: &str) -> Option<&AttrDef>;
+
+    /// The pin a reference names, by whichever spelling the part declares.
+    fn pin_ref(&self, reference: &PinRef) -> Option<&PinDef> {
+        reference.spellings().find_map(|name| self.pin(&name))
+    }
 
     /// The pin names this part declares, for diagnostics that offer the
     /// nearest spelling. A definition that cannot enumerate is still usable.
@@ -296,6 +324,10 @@ mod tests {
             }
         );
         assert_eq!(
+            "mcu:P0.0".parse::<PinRef>().unwrap(),
+            PinRef::new("mcu", "P0.0")
+        );
+        assert_eq!(
             "$gnd".parse::<PinRef>().unwrap(),
             PinRef {
                 part: "$gnd".into(),
@@ -314,8 +346,47 @@ mod tests {
 
     #[test]
     fn pin_round_trips() {
-        for s in ["esp:GPIO8", "esp:GND.2", "btn1:1.l", "$gnd"] {
+        for s in ["esp:GPIO8", "esp:GND.2", "btn1:1.l", "mcu:P0.0", "$gnd"] {
             assert_eq!(s.parse::<PinRef>().unwrap().to_string(), s);
         }
+    }
+
+    #[test]
+    fn a_dotted_name_declared_by_the_part_beats_the_index() {
+        struct Board(Vec<PinDef>);
+        impl PartDef for Board {
+            fn type_key(&self) -> &str {
+                "board-stc89c52"
+            }
+            fn pin(&self, name: &str) -> Option<&PinDef> {
+                self.0.iter().find(|p| p.name == name)
+            }
+            fn attr(&self, _: &str) -> Option<&AttrDef> {
+                None
+            }
+        }
+        let board = Board(
+            [
+                ("GND", PinKind::Ground, 2),
+                ("P0.0", PinKind::DigitalIo, 1),
+                ("P3.2", PinKind::DigitalIo, 1),
+            ]
+            .into_iter()
+            .map(|(name, kind, repeat)| PinDef {
+                name: name.to_string(),
+                kind,
+                repeat,
+                number: None,
+                label: None,
+            })
+            .collect(),
+        );
+        let lookup =
+            |text: &str| board.pin_ref(&text.parse::<PinRef>().unwrap()).map(|p| p.name.as_str());
+        assert_eq!(lookup("u1:P3.2"), Some("P3.2"));
+        assert_eq!(lookup("u1:P0.0"), Some("P0.0"));
+        assert_eq!(lookup("u1:GND.1"), Some("GND"));
+        assert_eq!(lookup("u1:GND.0"), None);
+        assert_eq!(lookup("u1:P3.9"), None);
     }
 }

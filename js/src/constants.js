@@ -6,6 +6,7 @@ export const REQUIRED_EXPORTS = [
   "memory",
   "litz_alloc",
   "litz_free",
+  "litz_assemble",
   "litz_new",
   "litz_new_json",
   "litz_drop",

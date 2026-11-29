@@ -70,6 +70,26 @@ litz.close();
 
 `Display` carries `width`, `height`, a `version` that grows when pixels change, and `pixels()`, which returns RGBA8888 bytes sized `width * height * 4`.
 
+## Assembly
+
+`litz.assemble(chip, source)` assembles one source file for a chip whose instruction set the module carries. `chip` is the name a board manifest uses: `stc89c52` or `stc89c52rc`.
+
+```js
+const report = litz.assemble("stc89c52", `
+start:
+    MOV  R0, #5
+again:
+    CPL  P1.0
+    DJNZ R0, again
+    SJMP start
+`);
+session = litz.createSession({ diagram, app: report.bytes });
+```
+
+The result is `{ bytes, symbols, diagnostics }`. `bytes` is the image from address zero, with the gaps `.org` leaves unprogrammed as `0xFF`; `symbols` lists every label and equate in name order; `diagnostics` holds `{ line, message }` for a source that did not assemble, in which case `bytes` and `symbols` are empty.
+
+The source has labels, `name EQU value` and `name = value`, `.org`/`ORG`, `.db`/`DB`, `.dw`/`DW`, `.ds`/`DS`, `.end`/`END`, the part's own SFR and bit names (`P1`, `TR0`, `P1.0`, `P3.2`), and expressions with `+ - * / % & | ^ << >>`, `~`, and `$` for the address the line assembles at.
+
 ## Session options
 
 | Field | Type | Default | Description |

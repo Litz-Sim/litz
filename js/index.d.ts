@@ -7,8 +7,35 @@ export declare class Litz {
   readonly instance: WebAssembly.Instance;
   /** Open a session on one board. */
   createSession(options: SessionOptions): Session;
+  /**
+   * Assemble one source file for a chip, e.g. `"stc89c52"`.
+   *
+   * `bytes` is empty when `diagnostics` is not.
+   */
+  assemble(chip: string, source: string): AssemblyReport;
   /** Release module memory. Sessions must be closed first. */
   close(): void;
+}
+
+/** What one assembly run produced. */
+export interface AssemblyReport {
+  /** The image from address zero; empty when the source did not assemble. */
+  bytes: Uint8Array;
+  /** Every label and equate the program defined, in name order. */
+  symbols: AssemblySymbol[];
+  /** What the source got wrong, on the line it is written. */
+  diagnostics: AssemblyDiagnostic[];
+}
+
+export interface AssemblySymbol {
+  name: string;
+  value: number;
+}
+
+export interface AssemblyDiagnostic {
+  /** The source line, counting from 1; `0` is the whole file. */
+  line: number;
+  message: string;
 }
 
 export interface SessionOptions {

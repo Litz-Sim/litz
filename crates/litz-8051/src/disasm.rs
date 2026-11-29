@@ -295,7 +295,7 @@ pub fn decode(code: &[u8], addr: usize) -> (usize, String) {
             3,
             format!(
                 "CJNE @R0, #{}, {}",
-                immediate(code, addr + 1),
+                immediate(code, addr),
                 target(addr, 3, byte(code, addr + 2))
             ),
         ),
@@ -303,7 +303,7 @@ pub fn decode(code: &[u8], addr: usize) -> (usize, String) {
             3,
             format!(
                 "CJNE @R1, #{}, {}",
-                immediate(code, addr + 1),
+                immediate(code, addr),
                 target(addr, 3, byte(code, addr + 2))
             ),
         ),
@@ -312,7 +312,7 @@ pub fn decode(code: &[u8], addr: usize) -> (usize, String) {
             format!(
                 "CJNE R{}, #{}, {}",
                 op & 7,
-                immediate(code, addr + 1),
+                immediate(code, addr),
                 target(addr, 3, byte(code, addr + 2))
             ),
         ),

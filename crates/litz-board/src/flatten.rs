@@ -449,7 +449,7 @@ impl FlatBoard {
                 let Some(&board) = board_index.get(&pin.part) else {
                     continue;
                 };
-                if let Some(endpoint) = header_endpoint(&boards[board as usize], &pin.name, board)
+                if let Some(endpoint) = header_endpoint_of(&boards[board as usize], pin, board)
                     && let Some((_, gpio)) = endpoint.chip_pin()
                 {
                     chip_pins.insert(gpio);
@@ -561,7 +561,10 @@ impl<'a> Builder<'a> {
     }
 
     fn leaf_endpoint(&self, part: u16, pin: &PinRef) -> Result<Endpoint, BuildError> {
-        let Some(&index) = self.pin_index[part as usize].get(&pin.name) else {
+        let Some(&index) = pin
+            .spellings()
+            .find_map(|name| self.pin_index[part as usize].get(&*name))
+        else {
             return Err(BuildError::Message(format!(
                 "{pin}: {:?} has no pin {:?}",
                 self.parts[part as usize].type_key, pin.name
@@ -640,7 +643,7 @@ impl<'a> Builder<'a> {
         board: u16,
     ) -> Result<Option<Endpoint>, BuildError> {
         if pin.part == chip_id {
-            return Ok(Some(header_endpoint(info, &pin.name, board).ok_or_else(
+            return Ok(Some(header_endpoint_of(info, pin, board).ok_or_else(
                 || {
                     BuildError::Message(format!(
                         "board schematic wires $chip:{}, which the board does not expose",
@@ -686,7 +689,7 @@ impl<'a> Builder<'a> {
         // identified by the board index it was expanded under.
         if let Some(&board) = board_index.get(&pin.part) {
             let info = &boards[board as usize];
-            return Ok(Some(header_endpoint(info, &pin.name, board).ok_or_else(
+            return Ok(Some(header_endpoint_of(info, pin, board).ok_or_else(
                 || BuildError::Message(format!("board {:?} has no pin {:?}", pin.part, pin.name)),
             )?));
         }
@@ -708,6 +711,13 @@ pub(crate) fn header_endpoint(info: &BoardInfo, name: &str, board: u16) -> Optio
             BoardPinTarget::Gpio(n) => Endpoint::chip(board, n as u8),
             BoardPinTarget::Fixed(fixed) => supply_endpoint(board, Rail::from_fixed(fixed)),
         })
+}
+
+/// The same, for a diagram reference: a header may declare the dotted spelling
+/// the reference carries (`P3.2` on an 8051 board) or only its head.
+pub(crate) fn header_endpoint_of(info: &BoardInfo, pin: &PinRef, board: u16) -> Option<Endpoint> {
+    pin.spellings()
+        .find_map(|name| header_endpoint(info, &name, board))
 }
 
 /// The endpoint for a supply rail seen on a board's header: ground is the one

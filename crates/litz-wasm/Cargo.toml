@@ -14,6 +14,7 @@ homepage.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+litz-asm = { workspace = true }
 litz-board = { workspace = true }
 litz-core = { workspace = true }
 litz-diagram = { workspace = true }

@@ -369,7 +369,7 @@ impl Circuit {
         let Some(def) = catalog.part(&part.type_key) else {
             return;
         };
-        match def.pin(&pin.name) {
+        match def.pin_ref(pin) {
             None => {
                 let hint = nearest(&def.pin_names(), &pin.name)
                     .map(|guess| format!("; did you mean {guess:?}?"))
@@ -379,10 +379,15 @@ impl Circuit {
                     format!("{pin}: {:?} has no pin {:?}{hint}", part.type_key, pin.name),
                 ));
             }
-            Some(p) if pin.index > p.repeat => out.push(Diagnostic::error(
-                "pin-index",
-                format!("{pin}: pin {:?} exists {} times", pin.name, p.repeat),
-            )),
+            // A pin the part declares with the dot already in its name
+            // (`P3.2`) leaves no index for the reference to count, so only a
+            // pin matched by its plain name bounds the instances.
+            Some(p) if p.name == pin.name && pin.index > p.repeat => {
+                out.push(Diagnostic::error(
+                    "pin-index",
+                    format!("{pin}: pin {:?} exists {} times", pin.name, p.repeat),
+                ))
+            }
             Some(_) => {}
         }
     }
@@ -394,7 +399,10 @@ impl Circuit {
             "$serialMonitor" => Some(PinKind::DigitalIo),
             part_id => {
                 let part = self.parts.iter().find(|p| p.id == part_id)?;
-                catalog.part(&part.type_key)?.pin(&pin.name).map(|p| p.kind)
+                catalog
+                    .part(&part.type_key)?
+                    .pin_ref(pin)
+                    .map(|p| p.kind)
             }
         }
     }

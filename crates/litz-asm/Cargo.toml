@@ -1,0 +1,16 @@
+[package]
+name = "litz-asm"
+description = "Assemble hand-written machine code into the flat image a Litz board runs."
+keywords = ["simulator", "assembler", "8051", "mcs-51", "embedded"]
+categories = ["emulators", "embedded"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+litz-8051 = { workspace = true }

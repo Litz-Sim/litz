@@ -1,7 +1,7 @@
 // Loading the module and opening sessions.
 
 import { DECODER, ENCODER, REQUIRED_EXPORTS } from "./constants.js";
-import { bytesOf, optionalBytes, hold, toBytes } from "./bytes.js";
+import { bytesOf, fromHex, optionalBytes, hold, toBytes } from "./bytes.js";
 import { LitzError } from "./errors.js";
 import { HostRuntime } from "./host.js";
 import { Session } from "./session.js";
@@ -283,6 +283,59 @@ export class Litz {
     }
     if (handle === 0) throw io.error("the session could not be created");
     return new Session(io, handle);
+  }
+
+  /**
+   * Assemble one source file for a chip.
+   *
+   * `chip` is the name a board manifest uses, e.g. `"stc89c52"`. The result is
+   * `{ bytes, symbols, diagnostics }`: the image as a `Uint8Array`, every
+   * label and equate in name order, and one `{line, message}` per thing the
+   * source got wrong. `bytes` is empty when there are diagnostics.
+   */
+  assemble(chip, source) {
+    this.#assertOpen();
+    const io = this.#io;
+    const chipBuf = hold(io, ENCODER.encode(String(chip)));
+    const sourceBuf = hold(io, ENCODER.encode(String(source)));
+    let text;
+    try {
+      let capacity = 1024;
+      for (;;) {
+        const cap = io.writeOut(capacity);
+        const written = io.exports.litz_assemble(
+          chipBuf.ptr,
+          chipBuf.len,
+          sourceBuf.ptr,
+          sourceBuf.len,
+          cap.ptr,
+          cap.len,
+        );
+        if (written === 0) throw io.error("the source could not be assembled");
+        if (written < capacity) {
+          text = DECODER.decode(io.copyOut(written));
+          break;
+        }
+        capacity *= 2;
+        if (capacity > 64 * 1024 * 1024) {
+          throw new LitzError("an assembly report did not fit in 64 MiB");
+        }
+      }
+    } finally {
+      io.release(chipBuf);
+      io.release(sourceBuf);
+    }
+    let report;
+    try {
+      report = JSON.parse(text);
+    } catch (error) {
+      throw new LitzError("the assembly report was not valid JSON", { cause: error });
+    }
+    return {
+      bytes: fromHex(report.bytes),
+      symbols: report.symbols,
+      diagnostics: report.diagnostics,
+    };
   }
 
   /** Release the module memory this runtime holds. Sessions must be closed first. */
