@@ -4,7 +4,7 @@ All notable changes to Litz. The format follows [Keep a Changelog](https://keepa
 
 Every crate in the workspace and the npm package carry the same version. Releases before `0.2.0` were published to crates.io as `0.1.x` without tags or notes.
 
-## [0.12.0] - 2026-11-29
+## [0.13.0] - 2026-11-29
 
 ### Added
 
