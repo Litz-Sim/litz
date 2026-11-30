@@ -3,7 +3,7 @@ version = 1
 [[entry]]
 type = "board-esp32-c3-devkitm-1"
 version = "1.0.0"
-sha256 = "1900594cf77ece9fdaa1112cac01024e9658ab2a47817682df9b1a7024964054"
+sha256 = "fb62752e6ff0bcde9b65afdbec385d9d3a556cfd53e832b5a49883fe35ac8f8c"
 
 [[entry]]
 type = "litz-7segment"
