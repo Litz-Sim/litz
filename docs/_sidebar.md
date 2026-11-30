@@ -8,6 +8,7 @@
 - [Building firmware](build.md)
 - [Parts and boards](parts.md)
 - [Writing a chip](chips.md)
+- [Writing an ISA core](cores.md)
 - [MCP server](mcp.md)
 
 - **Reference**

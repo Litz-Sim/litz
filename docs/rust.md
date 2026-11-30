@@ -12,16 +12,27 @@ Litz is a Rust workspace before it is a CLI or a JavaScript package. The same cr
 | `litz-board` | `FlatBoard`, `Board`, the builtin parts, buses, probes, the analog solver, and the `Chip` trait. |
 | `litz-engine` | Project loading, `machine::boot`, the runner and assertions, decoders and scenarios. This is the crate a host normally depends on. |
 | `litz-esp`, `litz-avr`, `litz-rp`, `litz-rp2350`, `litz-8051`, `litz-ch32v003` | The builtin chip backends: ESP32 family, the AVR parts, the RP2040, the RP2350, the STC89C52RC and the CH32V003. |
+| `litz-mcu` | Building blocks a backend may reuse: `MemoryMap`, `MemoryRegion`, `Clock`, and the `Core` and `InterruptController` traits. |
+| `litz-asm` | Assembles one source file for a known chip into a flat image: labels, `EQU`, `.org`, `.db`/`.dw`/`.ds`, and the chip's own instruction set (the STC89C52RC today). |
+| `litz-decode` | UART, I2C and SPI decoders over a probed waveform. |
+| `litz-chip-conformance` | `Fixture` and `check`: the floor every chip backend passes (boot, console, a driven pin, determinism). |
 | `litz-mcu-wasm` | `WasmChip`: a `litz:mcu` component hosted by wasmtime. Native only. |
 | `litz-part-wasm` | `WasmPart`: a `litz:part` component hosted by wasmtime. Native only. |
+| `litz-mcu-wit`, `litz-part-wit` | The WIT contracts (`litz:mcu@0.2.0`, `litz:part@0.2.0`) and the component bindings they generate. |
+| `litz-part-sdk` | The guest SDK: bindings, `Guest`, `export!` and the host helpers for a `litz:part` component. |
 | `litz-net`, `litz-ble`, `litz-radio` | The Wi-Fi/802.11 network, Bluetooth and packet-radio models the board attaches to its parts. |
+| `litz-analog` | The analog solver: nodes, devices, DC and transient solves, the AC sweep. |
+| `litz-fixture` | Hand-assembled firmware images (and the `stage2` writer) the tests and example projects boot. |
+| `litz-editor`, `litz-project` | Document editing over `diagram.json`, and the project format (`litz.toml`, `litz.lock`). |
+| `litz` | The umbrella: `litz::core`, `litz::mcu`, `litz::esp`, `litz::diagram` and `litz::catalog` as re-exports. |
+| `litz-mcp`, `litz-cli` | The Model Context Protocol server and the application that owns arguments, files and output. |
 | `litz-wasm` | The C ABI the `@litz-sim/litz` package loads. Depend on it only from a wasm host. |
 
 A host that only needs to run a circuit usually depends on `litz-engine`; `litz_board::probe` is re-exported there so a second dependency is unnecessary.
 
 ```toml
 [dependencies]
-litz-engine = "0.1"
+litz-engine = "0.13"
 ```
 
 The version tracks the workspace. The `0.x` line makes no compatibility promise between minor versions.
@@ -120,6 +131,31 @@ assert_eq!(outcome.exit_code, 0);
 
 `execute_capture` is the same run without writing to stdout: it collects the console, the non-`None` part states and the board's faults, which is what a service or an MCP host wants. `execute_scenario` runs a `scenario.yaml` instead of the `[[test]]` entries.
 
+## Assemble a source file
+
+`litz-asm` turns one hand-written source file into the flat image a board boots. The chip is named the way a board manifest names it; a source that does not assemble comes back with one `Diagnostic` per problem and no bytes, rather than a partial image.
+
+```rust
+use litz_asm::{assemble, Chip};
+
+let source = "\
+    count EQU 3
+start:
+    MOV R0, #count
+again:
+    DJNZ R0, again
+    SJMP start
+";
+let image = assemble(Chip::parse("stc89c52").unwrap(), source)
+    .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
+std::fs::write("firmware/blink.bin", &image.bytes)?;
+for (name, value) in &image.symbols {
+    println!("{name} = {value:#06x}");
+}
+```
+
+`Image::bytes` starts at address zero, and a `.org` gap reads `0xFF`. `Image::symbols` is `(name, value)`, in name order. `Diagnostic` carries a line counted from 1, with 0 for a problem that belongs to the whole file. The `Litz` object in `@litz-sim/litz` wraps the same call as `assemble(chip, source)`. [Writing an ISA core](cores.md) covers adding an instruction set to the crate.
+
 ## Probes, decoders and waveforms
 
 A probe records the settled level of one net. The point is any header pin (`esp:GPIO8`, `esp:3V3`, `esp:VSYS`, `esp:GND`) or any part pin; an unwired pad is accepted and reads high impedance, and there is no channel limit. Register it before the trace starts, then read every channel after the run:
@@ -191,6 +227,8 @@ The debugger surface is the same on every backend and is what the browser's `ses
 
 The contract is deliberately small: the chip drives the board with `Board::set_chip_output(gpio, drive, now)`, reads `Board::take_chip_inputs()`, and advances the shared board's clock with `Board::advance_to(now)` from inside `run`. `Chip::run` returns a `RunResult { cycles, stop }` where `Stop` is `Budget`, `Idle`, `Halted`, `Trap`, `Reset` or `Breakpoint(pc)`.
 
+A native chip is a workspace crate compiled into `litz-engine`; the [ISA core guide](cores.md) walks through the bus, decoder, machine and adapter in order, and `litz-chip-conformance` is the suite that proves the result is a peer of the builtin backends.
+
 `crates/litz-chip-rv32` is a compact reference: RV32IMC plus enough of the ESP32-C3 memory map to run the repository's firmware. It is also the guest used by the `litz:mcu` contract.
 
 A custom chip can instead be a WebAssembly component. `litz-mcu-wasm` loads `litz:mcu@0.2.0` with wasmtime; the retired `0.1.0` is refused with a message naming the module:
@@ -210,7 +248,7 @@ The manifest's `abi` field selects the contract; a 0.1 module stays loadable. Ev
 
 `litz-core`, `litz-board`, `litz-engine` and the chip adapters compile for `wasm32-unknown-unknown`; that is how the browser package is built. Two differences:
 
-- Xtensa execution (classic ESP32 and ESP32-S3) needs a host JIT and is not compiled into the zero-import browser module. The RISC-V ESP parts, the AVR parts, the RP2040 and the CH32V003 are.
+- Xtensa execution (classic ESP32 and ESP32-S3) needs a host JIT and is not compiled into the zero-import browser module. The RISC-V ESP parts (C3, C6, P4, S31), the AVR parts, the RP2040, the RP2350, the STC89C52RC and the CH32V003 are.
 - `litz-mcu-wasm` and `litz-part-wasm` are native only: a browser has no wasmtime. On wasm32 the JavaScript host instantiates a jco-transpiled component and `litz-board::host::HostChip`/`HostPart` forward the calls through `litz_host`.
 
 The analog solver, the SD model and the displays are available on both sides because the board and its parts compile on both targets.

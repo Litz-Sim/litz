@@ -4,6 +4,8 @@ A chip in Litz is a microcontroller that is itself a WebAssembly component. It i
 
 The reference implementation is `crates/litz-chip-rv32`, an RV32IMC core with enough of the ESP32-C3 memory map to run the repository's firmware. The scaffold that `litz catalog new board` writes is a smaller, self-contained example of the same contract.
 
+This page is the component route, where the chip ships as a bundle a project installs. A chip that is a workspace crate compiled into Litz — every builtin family — is covered in [Writing an ISA core](cores.md).
+
 ## What a chip is
 
 A chip is one of three pieces of a board bundle, and all three are needed before a diagram can use it:

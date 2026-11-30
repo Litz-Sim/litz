@@ -18,6 +18,7 @@ litz test examples/blinky
 | [Building firmware](build.md) | Toolchains, recipes and staging MicroPython or CircuitPython |
 | [Parts and boards](parts.md) | The catalog, part manifests, buses and analog parts |
 | [Writing a chip](chips.md) | A wasm MCU: the board bundle, both ABIs, the host calls, and a chip built from Verilog |
+| [Writing an ISA core](cores.md) | A native backend: the bus, decoder, machine and `Chip` adapter, the conformance suite, and teaching `litz-asm` a new instruction set |
 | [MCP server](mcp.md) | Driving a simulation from an editor over the Model Context Protocol |
 | [Architecture](architecture.md) | How the crates fit together |
 | [File formats](formats.md) | `diagram.json`, `litz.toml`, `litz.lock`, probes, decoders and outputs |
