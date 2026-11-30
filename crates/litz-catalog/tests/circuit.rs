@@ -96,7 +96,9 @@ fn a_board_pin_whose_own_name_contains_a_dot_still_resolves() {
 
 #[test]
 fn gnd_repeat_limits_the_index() {
-    let circuit = Circuit::from_json(&BLINKY.replace("esp:GND.1", "esp:GND.3")).unwrap();
+    // The DevKitM header carries ten grounds, so the eleventh is the first
+    // one the board does not declare.
+    let circuit = Circuit::from_json(&BLINKY.replace("esp:GND.1", "esp:GND.11")).unwrap();
     let e = errors(&circuit).join("\n");
     assert!(e.contains("pin-index"), "{e}");
 }
