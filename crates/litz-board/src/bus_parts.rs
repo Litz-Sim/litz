@@ -272,7 +272,10 @@ impl I2cDevice for Ssd1306 {
     fn stop(&mut self) {
         self.reading = false;
         self.first_write = true;
-        self.pending = None;
+        // A multi-byte command keeps waiting for its parameters across the
+        // STOP: the stock MicroPython driver sends `0x21` and its two bytes as
+        // three separate transactions, and a controller that forgot the
+        // command between them would leave the column window unset.
     }
 
     fn as_any(&self) -> Option<&dyn Any> {
@@ -1923,6 +1926,23 @@ mod tests {
         assert_eq!(oled.framebuffer_byte(0, 0), Some(0xff));
         assert_eq!(oled.framebuffer_byte(1, 0), Some(0x0f));
         assert!(oled.pixel(0, 8));
+    }
+
+    #[test]
+    fn an_ssd1306_keeps_a_commands_parameters_across_transactions() {
+        let mut oled = Ssd1306::new();
+        // The stock MicroPython `ssd1306.py` sends every command byte in its
+        // own transaction, with `0x80` as the control byte, and the controller
+        // must still hand `0x21`/`0x22` their two parameters. The whole-frame
+        // `show()` then fills all eight pages.
+        for command in [0x20u8, 0x00, 0x21, 0x00, 0x7f, 0x22, 0x00, 0x07] {
+            oled.connect(false);
+            assert!(oled.write(0x80), "the command control byte was nacked");
+            assert!(oled.write(command), "a command byte was nacked");
+            oled.stop();
+        }
+        write_data(&mut oled, &[0xff; 128 * 8]);
+        assert_eq!(oled.lit_pixels(), 128 * 64, "a full-frame write lights all");
     }
 
     #[test]

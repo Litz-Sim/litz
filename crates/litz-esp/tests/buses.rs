@@ -308,3 +308,33 @@ fn a_firmware_dac_write_moves_the_regulator_and_the_adc_reads_it() {
         "the ADC converted {code}, expected {expected} from {vo} V through the divider"
     );
 }
+
+/// The stock MicroPython `ssd1306.py` driver sends every command byte in its
+/// own I2C transaction (`0x80` control byte, one command, STOP) and pushes the
+/// whole 1024-byte GDDRAM with a single `writevto`. The controller keeps the
+/// parameter it is waiting for across a STOP, so `0x21`/`0x22` still receive
+/// their two bytes and the burst fills all eight pages.
+#[test]
+fn an_ssd1306_keeps_command_parameters_across_transactions() {
+    let mut mcu = C3::new(MAC, FLASH).with_board(board(OLED_DIAGRAM));
+    let shared = mcu.board().unwrap().clone();
+    {
+        let mut board = shared.borrow_mut();
+        let i2c = board.buses_mut().i2c_mut(0, 0);
+        // `init_display` and `show` as the driver writes them.
+        for command in [0x20u8, 0x00, 0x21, 0x00, 0x7f, 0x22, 0x00, 0x07] {
+            assert!(i2c.write(0x3c, &[0x80, command]));
+        }
+        let mut burst = vec![0x40u8];
+        burst.extend(std::iter::repeat_n(0xffu8, 1024));
+        assert!(i2c.write(0x3c, &burst));
+    }
+
+    let (width, height, pixels, _) = mcu
+        .board_model()
+        .display()
+        .expect("the SSD1306 is the board's display");
+    assert_eq!((width, height), (128, 64));
+    let lit = pixels.iter().filter(|pixel| **pixel == 0xffff).count();
+    assert_eq!(lit, 128 * 64, "every pixel lit after a full-frame write");
+}

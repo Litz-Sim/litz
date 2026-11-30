@@ -595,6 +595,17 @@ impl Ili9341 {
         }
     }
 
+    /// One byte from the data stream: a parameter when the controller is
+    /// still waiting for them, a pixel otherwise. A real panel takes its
+    /// command parameters with D/C high, which this bus spells `0x40`.
+    fn byte(&mut self, byte: u8) {
+        if self.collect > 0 {
+            self.command_byte(byte);
+        } else {
+            self.data_byte(byte);
+        }
+    }
+
     fn read_bytes(&mut self, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
@@ -623,8 +634,9 @@ impl crate::bus::SpiDevice for Ili9341 {
     fn select(&mut self, selected: bool) {
         self.selected = selected;
         if !selected {
-            self.arguments.clear();
-            self.collect = 0;
+            // A command that is still collecting its parameters keeps waiting
+            // across the frame gap: the controller latches the next bytes it
+            // receives, whichever stream (D/C) the driver sends them on.
             self.high_byte = None;
         }
     }
@@ -648,12 +660,12 @@ impl crate::bus::SpiDevice for Ili9341 {
                 self.mode = PanelMode::Data;
                 self.high_byte = None;
                 for &byte in &tx[1..] {
-                    self.data_byte(byte);
+                    self.byte(byte);
                 }
             }
             _ if self.mode == PanelMode::Data => {
                 for &byte in tx {
-                    self.data_byte(byte);
+                    self.byte(byte);
                 }
             }
             _ => {}
@@ -841,6 +853,17 @@ impl Epd {
             self.cursor = (self.cursor + 1) % self.pending.len();
         }
     }
+
+    /// One byte from the data stream: a parameter when the controller is
+    /// still waiting for them, a pixel otherwise. A real panel takes its
+    /// command parameters with D/C high, which this bus spells `0x40`.
+    fn byte(&mut self, byte: u8) {
+        if self.collect > 0 {
+            self.command_byte(byte);
+        } else {
+            self.data_byte(byte);
+        }
+    }
 }
 
 impl Default for Epd {
@@ -852,10 +875,9 @@ impl Default for Epd {
 impl crate::bus::SpiDevice for Epd {
     fn select(&mut self, selected: bool) {
         self.selected = selected;
-        if !selected {
-            self.arguments.clear();
-            self.collect = 0;
-        }
+        // A command that is still collecting its parameters keeps waiting
+        // across the frame gap: the controller latches the next bytes it
+        // receives, whichever stream (D/C) the driver sends them on.
     }
 
     fn transfer(&mut self, tx: &[u8], rx_len: usize) -> Vec<u8> {
@@ -872,12 +894,12 @@ impl crate::bus::SpiDevice for Epd {
             Some(0x40) => {
                 self.mode = PanelMode::Data;
                 for &byte in &tx[1..] {
-                    self.data_byte(byte);
+                    self.byte(byte);
                 }
             }
             _ if self.mode == PanelMode::Data => {
                 for &byte in tx {
-                    self.data_byte(byte);
+                    self.byte(byte);
                 }
             }
             _ => {}
@@ -1114,6 +1136,17 @@ impl St7735 {
         }
         out
     }
+
+    /// One byte from the data stream: a parameter when the controller is
+    /// still waiting for them, a pixel otherwise. A real panel takes its
+    /// command parameters with D/C high, which this bus spells `0x40`.
+    fn byte(&mut self, byte: u8) {
+        if self.collect > 0 {
+            self.command_byte(byte);
+        } else {
+            self.data_byte(byte);
+        }
+    }
 }
 
 impl Default for St7735 {
@@ -1126,8 +1159,11 @@ impl crate::bus::SpiDevice for St7735 {
     fn select(&mut self, selected: bool) {
         self.selected = selected;
         if !selected {
-            self.arguments.clear();
-            self.collect = 0;
+            // A command that is still collecting its parameters keeps waiting
+            // across the frame gap: the controller latches the next bytes it
+            // receives, whichever stream (D/C) the driver sends them on. Only
+            // the half-pixel carried between two data bytes is dropped, since
+            // each frame's first data byte starts the stream afresh.
             self.high_byte = None;
         }
     }
@@ -1151,12 +1187,12 @@ impl crate::bus::SpiDevice for St7735 {
                 self.mode = PanelMode::Data;
                 self.high_byte = None;
                 for &byte in &tx[1..] {
-                    self.data_byte(byte);
+                    self.byte(byte);
                 }
             }
             _ if self.mode == PanelMode::Data => {
                 for &byte in tx {
-                    self.data_byte(byte);
+                    self.byte(byte);
                 }
             }
             _ => {}
@@ -1265,8 +1301,7 @@ mod tests {
         Ili9341::new()
     }
 
-    fn spi(panel: &mut Ili9341, tx: &[u8], rx: usize) -> Vec<u8> {
-        use crate::bus::SpiDevice;
+    fn spi<T: SpiDevice>(panel: &mut T, tx: &[u8], rx: usize) -> Vec<u8> {
         panel.select(true);
         let out = panel.transfer(tx, rx);
         panel.select(false);
@@ -1289,6 +1324,18 @@ mod tests {
         spi(&mut panel, &[0x00, 0x2e], 0);
         let bytes = spi(&mut panel, &[0xff, 0xff, 0xff, 0xff], 4);
         assert_eq!(bytes, vec![0xf8, 0x00, 0x07, 0xe0]);
+    }
+
+    #[test]
+    fn an_ili9341_keeps_a_commands_parameters_across_transactions() {
+        let mut panel = ili();
+        // The command arrives in one select and its parameters in the next:
+        // a driver that spells every byte as its own transfer still sets the
+        // window instead of painting the bytes as pixels.
+        spi(&mut panel, &[0x00, 0x2a], 0); // column address set
+        spi(&mut panel, &[0x40, 0x00, 0x0a, 0x00, 0x0b], 0);
+        assert_eq!(panel.window().0, (10, 11));
+        assert_eq!(panel.pixel(0, 0), Some(0));
     }
 
     #[test]
@@ -1319,6 +1366,27 @@ mod tests {
         assert!(!panel.pixel(1, 0));
         assert_eq!(panel.width(), 200);
         assert_eq!(panel.height(), 200);
+    }
+
+    #[test]
+    fn an_st7735_keeps_a_commands_parameters_across_transactions() {
+        let mut panel = St7735::new();
+        spi(&mut panel, &[0x00, 0x2a], 0); // column address set
+        spi(&mut panel, &[0x40, 0x00, 0x0a, 0x00, 0x0b], 0);
+        assert_eq!(panel.window().0, (10, 11));
+        assert_eq!(panel.pixel(0, 0), Some(0));
+    }
+
+    #[test]
+    fn an_epaper_keeps_a_commands_parameters_across_transactions() {
+        let mut panel = epd();
+        panel.select(true);
+        panel.transfer(&[0x00, 0x10], 0); // start a frame
+        panel.transfer(&[0x40, 0xff, 0xff, 0xff], 0); // three lit bytes
+        panel.select(false);
+        spi(&mut panel, &[0x00, 0x01], 0); // power setting, four parameters
+        spi(&mut panel, &[0x40, 0x01, 0x00, 0x3f, 0x00], 0);
+        assert!(panel.pending().iter().all(|byte| *byte == 0));
     }
 
     #[test]
