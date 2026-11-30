@@ -4,6 +4,14 @@ All notable changes to Litz. The format follows [Keep a Changelog](https://keepa
 
 Every crate in the workspace and the npm package carry the same version. Releases before `0.2.0` were published to crates.io as `0.1.x` without tags or notes.
 
+## [0.13.1] - 2026-11-30
+
+### Fixed
+
+- An SSD1306 or SH1106 keeps a command's parameters across the transaction that carried the command. The stock MicroPython `ssd1306.py` spells `0x20`, `0x21` and `0x22` and their operands as separate transfers, and the model dropped the half-collected command at every STOP, so the column window and start line were never set: `show()`'s 1024 bytes all landed on page 0, and the other seven pages stayed dark.
+- An ILI9341, ST7735 or e-paper panel latches a command's parameters whichever transfer they arrive in. The models cleared the collection at every chip-select edge and painted a later transfer's parameter bytes as pixels, so a driver that writes a command and its operands separately lost the window and corrupted the frame it then drew.
+- `board-esp32-c3-devkitm-1` declares the pads its header carries: two `3V3`, two `5V` and ten `GND`, as J1 and J3 number them. A diagram that reached `GND.10` failed to check against the board.
+
 ## [0.13.0] - 2026-11-29
 
 ### Added
