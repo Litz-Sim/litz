@@ -4,7 +4,7 @@
 //! pair: the report and the image come from the same run, so a host cannot
 //! end up with an image whose symbols belong to a different assembly.
 
-use litz_asm::{assemble, Image};
+use litz_asm::{Image, assemble};
 use serde::Serialize;
 
 #[derive(Serialize)]

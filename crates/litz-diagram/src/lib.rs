@@ -382,12 +382,10 @@ impl Circuit {
             // A pin the part declares with the dot already in its name
             // (`P3.2`) leaves no index for the reference to count, so only a
             // pin matched by its plain name bounds the instances.
-            Some(p) if p.name == pin.name && pin.index > p.repeat => {
-                out.push(Diagnostic::error(
-                    "pin-index",
-                    format!("{pin}: pin {:?} exists {} times", pin.name, p.repeat),
-                ))
-            }
+            Some(p) if p.name == pin.name && pin.index > p.repeat => out.push(Diagnostic::error(
+                "pin-index",
+                format!("{pin}: pin {:?} exists {} times", pin.name, p.repeat),
+            )),
             Some(_) => {}
         }
     }
@@ -399,10 +397,7 @@ impl Circuit {
             "$serialMonitor" => Some(PinKind::DigitalIo),
             part_id => {
                 let part = self.parts.iter().find(|p| p.id == part_id)?;
-                catalog
-                    .part(&part.type_key)?
-                    .pin_ref(pin)
-                    .map(|p| p.kind)
+                catalog.part(&part.type_key)?.pin_ref(pin).map(|p| p.kind)
             }
         }
     }

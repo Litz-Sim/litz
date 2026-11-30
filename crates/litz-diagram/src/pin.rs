@@ -381,8 +381,11 @@ mod tests {
             })
             .collect(),
         );
-        let lookup =
-            |text: &str| board.pin_ref(&text.parse::<PinRef>().unwrap()).map(|p| p.name.as_str());
+        let lookup = |text: &str| {
+            board
+                .pin_ref(&text.parse::<PinRef>().unwrap())
+                .map(|p| p.name.as_str())
+        };
         assert_eq!(lookup("u1:P3.2"), Some("P3.2"));
         assert_eq!(lookup("u1:P0.0"), Some("P0.0"));
         assert_eq!(lookup("u1:GND.1"), Some("GND"));
