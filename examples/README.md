@@ -15,7 +15,7 @@ Its `firmware/blinky.bin` is 272 bytes of hand-assembled RV32IMC built by `litz-
 cargo run -p litz-fixture -- blinky examples/blinky/firmware/blinky.bin --period-ms 100
 ```
 
-`rv32` is the same firmware on a different MCU: `board-litz-rv32` names a WebAssembly component instead of a builtin chip, and `crates/litz-chip-rv32` provides one. Nothing in the diagram, the firmware or the test changes — that is the point of the contract.
+`rv32` is the same firmware on a different MCU: `board-litz-rv32` names a WebAssembly component instead of a builtin chip, and `crates/litz-chip-rv32` provides one. Nothing in the diagram, the firmware or the test changes, which is the point of the contract.
 
 ```sh
 cargo run -p litz-cli -- test examples/rv32
@@ -57,7 +57,7 @@ cargo run -p litz-cli -- run examples/pot --scenario examples/pot/scenario.yaml
 cargo run -p litz-cli -- test examples/uno-blink
 ```
 
-`pico-blink` is the same idea on the RP2040: 405 bytes of hand-assembled Thumb-1, laid out the way a Pico boots — a 256-byte stage 2 that the ROM copies into SRAM, then an application with its own vector table that prints on UART0 (GP0) and blinks GP15. Regenerate it with:
+`pico-blink` is the same idea on the RP2040: 405 bytes of hand-assembled Thumb-1, laid out the way a Pico boots: a 256-byte stage 2 that the ROM copies into SRAM, then an application with its own vector table that prints on UART0 (GP0) and blinks GP15. Regenerate it with:
 
 ```sh
 cargo run -p litz-fixture -- pico examples/pico-blink/firmware/pico-blink.bin --gpio 15

@@ -1,6 +1,6 @@
 # Using Litz from Rust
 
-Litz is a Rust workspace before it is a CLI or a JavaScript package. The same crates that boot `examples/blinky` in the terminal can be linked into a test harness, an editor, a service or another simulator. This page covers the two entry points — an in-memory boot and a project runner — and the extension points for parts and chips. The JavaScript equivalent is in the [JavaScript reference](javascript.md).
+Litz is a Rust workspace before it is a CLI or a JavaScript package. The same crates that boot `examples/blinky` in the terminal can be linked into a test harness, an editor, a service or another simulator. This page covers the two entry points (an in-memory boot and a project runner) and the extension points for parts and chips. The JavaScript equivalent is in the [JavaScript reference](javascript.md).
 
 ## Which crate
 
@@ -133,19 +133,11 @@ assert_eq!(outcome.exit_code, 0);
 
 ## Assemble a source file
 
-`litz-asm` turns one hand-written source file into the flat image a board boots. The chip is named the way a board manifest names it; a source that does not assemble comes back with one `Diagnostic` per problem and no bytes, rather than a partial image.
+`litz-asm` turns one hand-written source file into the flat image a board boots. The chip is named the way a board manifest names it; a source that does not assemble comes back with one `Diagnostic` per problem and no bytes, rather than a partial image. [Litz Asm](asm.md) is the source language, the 8051 instruction set and the diagnostics; this section is only the call.
 
 ```rust
 use litz_asm::{assemble, Chip};
 
-let source = "\
-    count EQU 3
-start:
-    MOV R0, #count
-again:
-    DJNZ R0, again
-    SJMP start
-";
 let image = assemble(Chip::parse("stc89c52").unwrap(), source)
     .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
 std::fs::write("firmware/blink.bin", &image.bytes)?;
@@ -223,7 +215,7 @@ A project names such a component in `part.toml`; the board loads it through the 
 
 A chip implements `litz_board::Chip`. The required methods are `info`, `load_image`, `boot`, `schedule`, `run`, `seconds`, `write_console`, `take_console`, `state`, `press`, `set_control`, `part_pin_level` and `conflicts`; recording, breakpoints, displays, touch, heap sampling, pcaps, the host gateway, GDB, the flash read-back and the debugger surface are default methods a backend opts into.
 
-The debugger surface is the same on every backend and is what the browser's `session.debug` calls: `debug_available`, `debug_pc`, `debug_register_file` (32 words plus the pc last), `debug_read_memory`, `debug_disassemble`, `debug_set_breakpoints` and `debug_step`. `debug(&mut self)` additionally hands out a `ChipDebug`, which is the GDB server where the backend has one. `flash_image()` returns the chip's own flash — the RP2040's or RP2350's XIP array, the ESP32 family's flash — so a host can keep what the firmware wrote.
+The debugger surface is the same on every backend and is what the browser's `session.debug` calls: `debug_available`, `debug_pc`, `debug_register_file` (32 words plus the pc last), `debug_read_memory`, `debug_disassemble`, `debug_set_breakpoints` and `debug_step`. `debug(&mut self)` additionally hands out a `ChipDebug`, which is the GDB server where the backend has one. `flash_image()` returns the chip's own flash (the RP2040's or RP2350's XIP array, the ESP32 family's flash), so a host can keep what the firmware wrote.
 
 The contract is deliberately small: the chip drives the board with `Board::set_chip_output(gpio, drive, now)`, reads `Board::take_chip_inputs()`, and advances the shared board's clock with `Board::advance_to(now)` from inside `run`. `Chip::run` returns a `RunResult { cycles, stop }` where `Stop` is `Budget`, `Idle`, `Halted`, `Trap`, `Reset` or `Breakpoint(pc)`.
 
@@ -242,7 +234,7 @@ let mut chip = litz_mcu_wasm::WasmChip::from_bytes_with_abi(&wasm, "my-chip", "l
     .with_shared_board(Rc::clone(&board), 0);
 ```
 
-The manifest's `abi` field selects the contract; a 0.1 module stays loadable. Every 0.2 call — analog reads, I2C/SPI/UART transactions, Wi-Fi scan, join and TCP/UDP, BLE advertising, GATT and the raw radio — is answered by the same board state the builtin adapters use. The [file formats](formats.md) reference has the WIT contract and the manifest fields.
+The manifest's `abi` field selects the contract; a 0.1 module stays loadable. Every 0.2 call (analog reads, I2C/SPI/UART transactions, Wi-Fi scan, join and TCP/UDP, BLE advertising, GATT and the raw radio) is answered by the same board state the builtin adapters use. The [file formats](formats.md) reference has the WIT contract and the manifest fields.
 
 ## WebAssembly and platform notes
 
@@ -255,7 +247,7 @@ The analog solver, the SD model and the displays are available on both sides bec
 
 ## Determinism
 
-Two runs of one firmware with the same inputs produce the same console bytes, pin transitions and part states on every host. There is no wall clock, no unseeded randomness and no floating point in the scheduler. Host actions take a simulated tick, so the moment a press or a touch lands is part of the input rather than a race. Anything that deliberately leaves the model — `--host-network`, the host gateway, a real serial port — says so in its options and is off by default.
+Two runs of one firmware with the same inputs produce the same console bytes, pin transitions and part states on every host. There is no wall clock, no unseeded randomness and no floating point in the scheduler. Host actions take a simulated tick, so the moment a press or a touch lands is part of the input rather than a race. Anything that deliberately leaves the model (`--host-network`, the host gateway, a real serial port) says so in its options and is off by default.
 
 ## Where to look next
 

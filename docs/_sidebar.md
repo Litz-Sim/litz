@@ -5,8 +5,13 @@
 - **Guides**
 - [Rust reference](rust.md)
 - [JavaScript reference](javascript.md)
+- [Litz Asm](asm.md)
 - [Building firmware](build.md)
+- [Testing a project](testing.md)
+- [Debugging a run](debugging.md)
+- [Troubleshooting](troubleshooting.md)
 - [Parts and boards](parts.md)
+- [Wireless and networks](wireless.md)
 - [Writing a chip](chips.md)
 - [Writing an ISA core](cores.md)
 - [MCP server](mcp.md)

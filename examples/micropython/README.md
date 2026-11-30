@@ -3,7 +3,7 @@
 Stock MicroPython, exactly as micropython.org publishes it, booted through the
 mask ROM. The runner waits for the REPL prompt and pastes `main.py` with
 MicroPython's raw-paste protocol, so the Python source needs no filesystem
-image — the project is a diagram, a `litz.toml` and a `.py` file.
+image; the project is a diagram, a `litz.toml` and a `.py` file.
 
 `diagram.json` is the ESP32-C3-DevKitM-1 with an LED on GPIO8. `main.py` prints
 `litz: micropython`, blinks GPIO8 three times through `machine.Pin`, and prints

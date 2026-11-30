@@ -1,4 +1,4 @@
-# Build recipes — `litz.build.toml`
+# Build recipes: `litz.build.toml`
 
 Litz does not compile firmware. Toolchains change faster than a simulator should, and embedding an Arduino core or an ESP-IDF release would tie every project to Litz's release schedule. A project brings its own recipe instead: `litz.build.toml`, an ordered list of shell steps shaped like a CI job.
 

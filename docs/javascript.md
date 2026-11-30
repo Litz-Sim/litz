@@ -75,7 +75,7 @@ Factories are registered for the duration of the call and restored afterward, so
 
 Assembles one source file and returns `{ bytes: Uint8Array, symbols: AssemblySymbol[], diagnostics: AssemblyDiagnostic[] }`. `chip` is the name a board manifest uses; `stc89c52` and `stc89c52rc` both select the STC89C52RC. `bytes` is the image from address zero with the gaps `.org` leaves unprogrammed as `0xFF`; `symbols` is `{ name, value }[]` in name order; `diagnostics` is `{ line, message }[]`, counting source lines from 1 with `0` for the whole file.
 
-A source that does not assemble comes back with its diagnostics and empty `bytes` and `symbols`; only an unknown chip name throws `LitzError`. The source has labels, `NAME EQU value` and `NAME = value`, `.org`, `.db`, `.dw`, `.ds`, `.end` (each with a bare-`ORG`-style spelling), the part's own SFR and bit names such as `P1`, `TR0`, `P1.0` and `P3.2`, and expressions with `+ - * / % & | ^ << >>`, `~`, `-`, character literals and `$` for the address the line assembles at.
+A source that does not assemble comes back with its diagnostics and empty `bytes` and `symbols`; only an unknown chip name throws `LitzError`. The source has labels, `NAME EQU value` and `NAME = value`, `.org`, `.db`, `.dw`, `.ds`, `.end` (each with a bare-`ORG`-style spelling), the part's own SFR and bit names such as `P1`, `TR0`, `P1.0` and `P3.2`, and expressions with `+ - * / % & | ^ << >>`, `~`, `-`, character literals and `$` for the address the line assembles at. [Litz Asm](asm.md) documents the language and the 8051 instruction set.
 
 ### `exports: WebAssembly.Exports`
 
@@ -261,7 +261,7 @@ The trace records nets over the whole board. Probes are a separate recording wit
 
 ## `Probes`
 
-`add(name: string, point: string): void` watches one point and files its samples under `name` in `scope().probes`. A point is `<board>:<pin>` — any header pin, such as `esp:GPIO8`, `esp:GP0`, `esp:3V3` or `esp:GND` — or `<part>:<pin>`, such as `led1:A`. The module resolves the point to a net on the flattened board; an unwired pad is accepted and reads high impedance. There is no limit on how many probes a session adds. A point it cannot resolve makes `add` throw `LitzError("the probe point could not be added")` or the module's own message.
+`add(name: string, point: string): void` watches one point and files its samples under `name` in `scope().probes`. A point is `<board>:<pin>`, where `<pin>` is any header pin such as `esp:GPIO8`, `esp:GP0`, `esp:3V3` or `esp:GND`, or `<part>:<pin>`, such as `led1:A`. The module resolves the point to a net on the flattened board; an unwired pad is accepted and reads high impedance. There is no limit on how many probes a session adds. A point it cannot resolve makes `add` throw `LitzError("the probe point could not be added")` or the module's own message.
 
 ## `Decoders`
 

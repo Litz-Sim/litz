@@ -10,7 +10,7 @@ Five primary files describe a simulation. Three describe hardware, two describe 
 | `litz.toml` | which firmware to run and what to assert | project author |
 | `litz.lock` | which catalog versions produced a result | the runner |
 
-Three more formats feed a run: `litz.build.toml` (§13) builds firmware, `scenario.yaml` (§14) drives a scripted session, and the session JSON accepted by `litz_new_json` is part of the runtime host ABI (§12.1). Observation outputs — VCD, scope CSV, scope JSON and pcap — are in §15.
+Three more formats feed a run: `litz.build.toml` (§13) builds firmware, `scenario.yaml` (§14) drives a scripted session, and the session JSON accepted by `litz_new_json` is part of the runtime host ABI (§12.1). Observation outputs (VCD, scope CSV, scope JSON and pcap) are in §15.
 
 Circuits are JSON; manifests are TOML because they are read and edited by people, and comments matter.
 
@@ -19,7 +19,7 @@ Two rules override everything else:
 1. **Presentation never changes behaviour.** Coordinates, rotation, `hide`, wire colour and wire routing are parsed so a file round-trips, then dropped. Two diagrams that differ only in geometry simulate identically.
 2. **Catalog ids never change.** `litz-led` means the same thing forever. Behaviour may change under a version bump; the name may not.
 
-## 1. Circuit — `diagram.json`
+## 1. Circuit: `diagram.json`
 
 ```json
 {
@@ -57,7 +57,7 @@ A part instance:
 | `attrs` | no | scalar attributes, validated against the catalog |
 | `left`, `top`, `rotate`, `hide` | no | presentation only |
 
-Unknown keys at any level are retained in `extra` rather than rejected, so a file from a newer editor still loads. A connection is a four-element array `[from, to, colour, route]`. Only the first two elements carry meaning; `colour` is kept for round-tripping and `route` is accepted and discarded. A three-way join is written as three connections — there are no junction markers.
+Unknown keys at any level are retained in `extra` rather than rejected, so a file from a newer editor still loads. A connection is a four-element array `[from, to, colour, route]`. Only the first two elements carry meaning; `colour` is kept for round-tripping and `route` is accepted and discarded. A three-way join is written as three connections; there are no junction markers.
 
 ### 1.1 Pin references
 
@@ -80,7 +80,7 @@ Host devices and rails do not need a `parts` entry. They are the only `$` names 
 
 A board's own supply pins are not the global rails: `pico:3V3` is the Pico's regulator output and `nano:5V` is the Nano's, so wiring two boards' `3V3` pins together joins those two supplies instead of naming one global net. Wiring `pico:VSYS` to `nano:5V` powers the Pico from the Nano. Each board also accepts a `power` boolean attribute (default `true`) for whether its own switch is on.
 
-## 2. Part — `part.toml`
+## 2. Part: `part.toml`
 
 A leaf component. One file per catalog entry; a directory of them is a catalog.
 
@@ -239,7 +239,7 @@ These parts own an air interface rather than a pin-level behaviour. A radio part
 | `litz-sx1276` | `sx1276` | `SCK`, `MOSI`, `MISO`, `NSS`, `RESET`, `DIO0`, `DIO1` | `network`, `frequency` (MHz, default 868), `sf` (spreading factor, default 7), `bandwidth` (kHz, default 125), `power` |
 | `litz-at86rf233` | `at86rf233` | `SCK`, `MOSI`, `MISO`, `SELN`, `RSTN`, `IRQ`, `SLPTR` | `network`, `channel` (11–26, default 15), `pan` (default `0xabcd`), `address` (short, default `0x0001`), `extended_address` (16 hex digits), `power` |
 
-The Wi-Fi router has no behaviour of its own: its attributes become the network the chip's radio puts on the air, read through `Board::network`, and `[sim.wifi]` or `--wifi` replaces that network for a project or a run. Everything past the gateway — DNS, TCP, UDP, TLS, WebSocket and the MQTT broker — is `litz-net`, so the same circuit serves an ESP32, a C6 or a wasm MCU. The MQTT broker speaks 3.1.1 and 5.0: CONNECT with clean and persistent sessions, SUBSCRIBE with shared subscriptions (`$share/<group>/<filter>`), PUBLISH at QoS 0, 1 and 2, retained messages, will messages delivered on an abnormal disconnect, PINGREQ, DISCONNECT and the MQTT 5 property block. A persistent session queues QoS > 0 messages while its client is away and replays them on reconnect.
+The Wi-Fi router has no behaviour of its own: its attributes become the network the chip's radio puts on the air, read through `Board::network`, and `[sim.wifi]` or `--wifi` replaces that network for a project or a run. Everything past the gateway (DNS, TCP, UDP, TLS, WebSocket and the MQTT broker) is `litz-net`, so the same circuit serves an ESP32, a C6 or a wasm MCU. The MQTT broker speaks 3.1.1 and 5.0: CONNECT with clean and persistent sessions, SUBSCRIBE with shared subscriptions (`$share/<group>/<filter>`), PUBLISH at QoS 0, 1 and 2, retained messages, will messages delivered on an abnormal disconnect, PINGREQ, DISCONNECT and the MQTT 5 property block. A persistent session queues QoS > 0 messages while its client is away and replays them on reconnect.
 
 `--pcap FILE` writes every exchange the router answered as a nanosecond-resolution pcap: synthetic Ethernet II frames carrying IPv4, TCP, UDP and DNS, timestamped from simulated time. The capture is a property of the network, not of the backend, so a run on an ESP32, a C6 or a wasm MCU produces the same bytes for the same firmware, and two runs of the same firmware produce byte-identical files. TLS records appear as ciphertext, exactly as they cross the wire.
 
@@ -249,7 +249,7 @@ The Bluetooth beacon works the same way through `Board::bluetooth`; a scanning g
 
 The nRF24L01 and SX1276 models answer the register sequences a real driver sends: mode 0 SPI, a chip select around each transaction, and the subset of registers that changes behaviour. The AT86RF233 speaks its register map and frame buffer and decodes IEEE 802.15.4 MAC data frames (FCF, PAN and address filtering, FCS, broadcast); a bad FCS is dropped, a broadcast on another PAN is filtered, and a frame is only readable after its airtime has elapsed. Security, information elements and the hardware acknowledgement path are not modelled.
 
-## 3. Board — `board.toml`
+## 3. Board: `board.toml`
 
 A board is a composition: one MCU, the parts soldered to it, and the header pins the outside world sees. It resolves to the same `PartManifest` a leaf does, so a diagram treats `board-*` exactly like `litz-*`.
 
@@ -323,7 +323,7 @@ The onboard schematic uses one reserved type, `$chip`, for the MCU. It exposes e
 
 Expansion is depth-first and deterministic. A board inside another board's schematic is an error: a nested board's chip pins would have no second board index to name them, and its firmware no second entry to hide behind.
 
-## 4. Run configuration — `litz.toml`
+## 4. Run configuration: `litz.toml`
 
 ```toml
 [project]
@@ -363,7 +363,7 @@ rx = "tx"                   # a channel already named by a [[probe]]
 baud = 115200               # optional; inferred from the shortest run when absent
 ```
 
-`[sim]`: `firmware`, optional `bootloader` and `partition_table` (ESP-IDF layout: 0x0, 0x8000, 0x10000 — with neither, the app is written at 0x10000 and started directly, which is what a bare image needs), optional `flash_size`, `mac`, `rom`, `elf`, `runtime`, `script`, `scripts` and `analog`. `elf` names the firmware's symbol table: the image runs without it, but a Bluetooth scan needs it, and it is what names addresses in logs, disassembly and the debugger. `scripts` stages extra Python modules beside the entry script and is read only with a Python runtime. `analog = true` solves the circuit's analog network alongside the digital run; the `--analog` flag turns it on for one invocation without editing the file. `wifi = "ssid=NAME,psk=PASS"` attaches a simulated access point to an ESP32-family radio; `--wifi` overrides it for one run. The radio only exists on imported esp32sim chips, so an `atmega328p` board refuses the option rather than ignoring it. `seed` is reserved: it is parsed and does nothing yet. The mask ROM is Espressif's, Apache-2.0, and is not vendored: `rom` names it, or `LITZ_ROM_DIR` names the directory holding the chip's ROM, for example `esp32c3_rev3_rom.elf`. Durations are strings with an optional SI suffix (`ms`, `us`, `s`, `m`); a bare number is seconds, and fractional values are accepted.
+`[sim]`: `firmware`, optional `bootloader` and `partition_table` (ESP-IDF layout: 0x0, 0x8000, 0x10000; with neither, the app is written at 0x10000 and started directly, which is what a bare image needs), optional `flash_size`, `mac`, `rom`, `elf`, `runtime`, `script`, `scripts` and `analog`. `elf` names the firmware's symbol table: the image runs without it, but a Bluetooth scan needs it, and it is what names addresses in logs, disassembly and the debugger. `scripts` stages extra Python modules beside the entry script and is read only with a Python runtime. `analog = true` solves the circuit's analog network alongside the digital run; the `--analog` flag turns it on for one invocation without editing the file. `wifi = "ssid=NAME,psk=PASS"` attaches a simulated access point to an ESP32-family radio; `--wifi` overrides it for one run. The radio only exists on imported esp32sim chips, so an `atmega328p` board refuses the option rather than ignoring it. `seed` is reserved: it is parsed and does nothing yet. The mask ROM is Espressif's, Apache-2.0, and is not vendored: `rom` names it, or `LITZ_ROM_DIR` names the directory holding the chip's ROM, for example `esp32c3_rev3_rom.elf`. Durations are strings with an optional SI suffix (`ms`, `us`, `s`, `m`); a bare number is seconds, and fractional values are accepted.
 
 With several boards, `litz.lock` has no single `[firmware]` table to describe the run, so the images are folded into the one firmware hash in board order: each board's id, then the length and bytes of its application image and its mask ROM. Every byte that booted is in that hash, so the run is still repeatable; `rom_sha256`, `bootloader_sha256` and `partition_table_sha256` are left out because the folded hash already covers them.
 
@@ -371,9 +371,9 @@ With several boards, `litz.lock` has no single `[firmware]` table to describe th
 
 A board whose MCU is an RP2040 or RP2350 takes a flat dump of QSPI flash starting at the XIP window, `0x1000_0000`: the file is written to flash offset 0 with no header, and the run follows the chip's own boot. The first 256 bytes are stage 2, which the ROM copies to SRAM at `0x2000_0000` and calls with `LR` pointing back at the ROM and the stack at the top of SRAM (`0x2004_0000` on the RP2040, `0x2008_2000` on the RP2350); the application's vector table must be the 256 bytes after it, at `0x1000_0100`, so stage 2 returning is what starts the program. A `boot2` image from the Pico SDK is such a file already, and `cargo run -p litz-fixture -- stage2 <out>` writes the 256-byte stage 2 the fixtures use. The RP2350's sockets can instead hold Hazard3 (RV32IMAC) harts under `OTP.ARCHSEL`; the layout is unchanged, with the handoff return address in `ra` rather than `LR` and the vector table's second word holding an entry without a Thumb bit, which `litz_fixture::pico2_blink_riscv` writes. The backend reads that entry word to pick the pair, so a diagram or a `litz run` needs no architecture setting: an odd entry starts the Cortex-M33 and an even, non-zero entry starts the Hazard3 harts. MicroPython publishes the Pico build as a UF2 rather than a flat image; `tools/fetch-micropython.sh` verifies it and converts it.
 
-`runtime` is `"native"` (the default), `"micropython"` or `"circuitpython"`. With a Python runtime and a `script`, the runner waits for the REPL prompt (`>>> `) on the console — bounded by the test's `timeout` (`run` and a scenario use a ten-second simulated default), never a wall clock — then sends the runtime's interrupt (Ctrl-C for CircuitPython, which may still be running `code.py`), the raw-paste sequence Ctrl-A (0x01), the script bytes and Ctrl-D (0x04). MicroPython runs `main.py`; CircuitPython runs `code.py` and accepts `main.py` as the fallback entry. The script then runs immediately from the REPL; no filesystem image is needed. A paste is capped at 64 KiB, and a prompt that never appears is reported as an error rather than a failed assertion. With no `script`, the firmware simply runs, and `expect`, `fail` and scenario steps read the same console either way. `script` is a project-relative path and is only valid with a Python runtime.
+`runtime` is `"native"` (the default), `"micropython"` or `"circuitpython"`. With a Python runtime and a `script`, the runner waits for the REPL prompt (`>>> `) on the console (bounded by the test's `timeout`; `run` and a scenario use a ten-second simulated default, never a wall clock), then sends the runtime's interrupt (Ctrl-C for CircuitPython, which may still be running `code.py`), the raw-paste sequence Ctrl-A (0x01), the script bytes and Ctrl-D (0x04). MicroPython runs `main.py`; CircuitPython runs `code.py` and accepts `main.py` as the fallback entry. The script then runs immediately from the REPL; no filesystem image is needed. A paste is capped at 64 KiB, and a prompt that never appears is reported as an error rather than a failed assertion. With no `script`, the firmware simply runs, and `expect`, `fail` and scenario steps read the same console either way. `script` is a project-relative path and is only valid with a Python runtime.
 
-CircuitPython differs from MicroPython in three ways the runner has to respect. Its build ships with Bluetooth and brings the controller up before `code.py` runs, so a `circuitpython` board gets a Bluetooth controller whether or not the project asks for beacons — the registers alone are not enough, and a controller-less chip stops in the ROM's init. It runs `code.py` on its own and then idles at "Press any key to enter the REPL", so a key has to arrive before the friendly prompt does; the runner sends Ctrl-C every 200 ms of simulated time while the console has said anything and the prompt has not appeared. And its console is the chip's USB serial/JTAG block, which the ESP32-C3 has: `examples/circuitpython` boots the official C3 build through the mask ROM and reaches the REPL. An ESP32-S3 build prints nothing here, because its console is the USB OTG controller, which the model does not provide.
+CircuitPython differs from MicroPython in three ways the runner has to respect. Its build ships with Bluetooth and brings the controller up before `code.py` runs, so a `circuitpython` board gets a Bluetooth controller whether or not the project asks for beacons, because the registers alone are not enough and a controller-less chip stops in the ROM's init. It runs `code.py` on its own and then idles at "Press any key to enter the REPL", so a key has to arrive before the friendly prompt does; the runner sends Ctrl-C every 200 ms of simulated time while the console has said anything and the prompt has not appeared. And its console is the chip's USB serial/JTAG block, which the ESP32-C3 has: `examples/circuitpython` boots the official C3 build through the mask ROM and reaches the REPL. An ESP32-S3 build prints nothing here, because its console is the USB OTG controller, which the model does not provide.
 
 A diagram with more than one development board gives each a `[[board]]` entry, and each chip boots its own image:
 
@@ -398,17 +398,17 @@ flash_size = "4MB"
 mac = "24:0a:c4:12:34:56"
 ```
 
-`[[board]]` fields: `id` (required, the instance id), `firmware` (required in normal use), and the same optional inputs as `[sim]` — `bootloader`, `partition_table`, `rom`, `elf`, `runtime`, `script`, `scripts`, `flash_size`, `mac`. A field a board leaves out falls back to `[sim]`. A board whose `[board.simulator]` carries its own program may omit `firmware`. Every development board in the diagram must be named exactly once and no other id may be listed; the runner refuses a missing or duplicate entry rather than guessing which firmware goes where. `[sim] firmware` and `[[board]]` are exclusive. With no `[[board]]`, the project has one board and `[sim]` describes it, exactly as before.
+`[[board]]` fields: `id` (required, the instance id), `firmware` (required in normal use), and the same optional inputs as `[sim]`: `bootloader`, `partition_table`, `rom`, `elf`, `runtime`, `script`, `scripts`, `flash_size`, `mac`. A field a board leaves out falls back to `[sim]`. A board whose `[board.simulator]` carries its own program may omit `firmware`. Every development board in the diagram must be named exactly once and no other id may be listed; the runner refuses a missing or duplicate entry rather than guessing which firmware goes where. `[sim] firmware` and `[[board]]` are exclusive. With no `[[board]]`, the project has one board and `[sim]` describes it, exactly as before.
 
-The consoles of all boards are merged in board order at each scheduling batch, and an `expect` or `fail` entry matches the merged text. A leading `<board>@` narrows one entry to that board's console — `expect = ["a@litz: holding GPIO8 low", "b@litz: press the button"]` — and is read as a board only when it names one, so any other text (an `@` included) stays a plain match. Part-state assertions read the one shared board. `[[test.input]]` takes a `board` field: required when the diagram has more than one development board, omitted for a single-board project. Time advanced in the run loop is the frontier every running board has reached, so a board that halted does not hold the others back. `--gdb [<board>@]<port>` serves one board; without a board it picks the first one whose backend has a debug target, because a session owns its chip's clock until the client disconnects.
+The consoles of all boards are merged in board order at each scheduling batch, and an `expect` or `fail` entry matches the merged text. A leading `<board>@` narrows one entry to that board's console (`expect = ["a@litz: holding GPIO8 low", "b@litz: press the button"]`) and is read as a board only when it names one, so any other text (an `@` included) stays a plain match. Part-state assertions read the one shared board. `[[test.input]]` takes a `board` field: required when the diagram has more than one development board, omitted for a single-board project. Time advanced in the run loop is the frontier every running board has reached, so a board that halted does not hold the others back. `--gdb [<board>@]<port>` serves one board; without a board it picks the first one whose backend has a debug target, because a session owns its chip's clock until the client disconnects.
 
 `[[test]]`: `name`, `timeout`, `expect`, `fail`, `expect_state`, `state_at`, `state_stays`, and repeatable `[[test.input]]` steps with `at`, `board`, and `serial` or `pin`/`level`.
 
-`[[test.input]]` schedules host input at `at` (simulated time) on the board `board` names — the only board unless the diagram has more than one. `serial` feeds a line into that board's UART0. `pin` with `level` names either a GPIO number — the level is asserted onto the chip pin — or a part id, in which case the part is pressed: `level = 0` holds a button down and `1` releases it, and any circuit behind the switch reacts as it would to a person.
+`[[test.input]]` schedules host input at `at` (simulated time) on the board `board` names (the only board unless the diagram has more than one). `serial` feeds a line into that board's UART0. `pin` with `level` names either a GPIO number (the level is asserted onto the chip pin) or a part id, in which case the part is pressed: `level = 0` holds a button down and `1` releases it, and any circuit behind the switch reacts as it would to a person.
 
-`[[decode]]` is repeatable, one entry per protocol stream: `kind` (`uart`, `i2c` or `spi`), optional `name` (the report label, default `<kind> <first channel>`), the channels that protocol reads — `rx` for UART, `sda` and `scl` for I2C, `sck`, `mosi` and `cs` with an optional `miso` for SPI — and optional `baud` (UART) or `mode` (SPI, 0–3). Every channel is a probe name, not a point: each one must already be named by a `[[probe]]` (or `--probe`) channel, because a decoder reads the probe record and nothing else, and a name that is not a probe channel is refused before the firmware boots.
+`[[decode]]` is repeatable, one entry per protocol stream: `kind` (`uart`, `i2c` or `spi`), optional `name` (the report label, default `<kind> <first channel>`), the channels that protocol reads (`rx` for UART, `sda` and `scl` for I2C, `sck`, `mosi` and `cs` with an optional `miso` for SPI), and optional `baud` (UART) or `mode` (SPI, 0–3). Every channel is a probe name, not a point: each one must already be named by a `[[probe]]` (or `--probe`) channel, because a decoder reads the probe record and nothing else, and a name that is not a probe channel is refused before the firmware boots.
 
-`expect_state` asserts on the circuit rather than on text: `"<part>:<state>"`, one string or a list, where the state is `on`/`off` for an LED and `pressed`/`released` (`down`/`up` for short) for a button. Each entry has to be true at some point before the test ends — the same "at some point" semantics as `expect`, so a blinking LED is asserted with `led1:on` alone. `state_at = "1s"` changes that to a sample at one simulated instant: a state that was true earlier and false at 1 s does not pass. `state_stays = "300ms"` extends a match into an interval, starting at `state_at` when both are given and at the first match otherwise; one false observation breaks it. A part name that is not in the board is an error before the firmware even boots; an onboard part is addressed with its instance prefix (`esp/led_pwr`).
+`expect_state` asserts on the circuit rather than on text: `"<part>:<state>"`, one string or a list, where the state is `on`/`off` for an LED and `pressed`/`released` (`down`/`up` for short) for a button. Each entry has to be true at some point before the test ends, the same "at some point" semantics as `expect`, so a blinking LED is asserted with `led1:on` alone. `state_at = "1s"` changes that to a sample at one simulated instant: a state that was true earlier and false at 1 s does not pass. `state_stays = "300ms"` extends a match into an interval, starting at `state_at` when both are given and at the first match otherwise; one false observation breaks it. A part name that is not in the board is an error before the firmware even boots; an onboard part is addressed with its instance prefix (`esp/led_pwr`).
 
 A test passes when every `expect` string appeared, no `fail` string appeared, and the simulation did not stop on a trap before `timeout` of simulated time.
 
@@ -431,7 +431,7 @@ For a CI consumer there are two machine-readable forms, both derived from the sa
 
 ### 4.1 Probes and the scope
 
-A probe names one point in the circuit and records what happens there. The point is `<board>:<pin>` with a board instance id and any header pin — a GPIO (`esp:GPIO8`, `b:4`) or a supply pin (`esp:3V3`, `esp:VSYS`, `esp:GND`) — or `<part>:<pin>` with a part id and a catalog pin name (`led1:A`, `esp/led_pwr:A`). A pin nothing is wired to is still a point and reads high impedance; a part that is not in the diagram and a pin the part does not have are refused before the firmware boots. `[[probe]]` in `litz.toml` names the channel with `name` (default: the point text), and `--probe` adds one for a single run.
+A probe names one point in the circuit and records what happens there. The point is `<board>:<pin>`, where `<pin>` is any header pin (a GPIO such as `esp:GPIO8` or `b:4`, or a supply pin such as `esp:3V3`, `esp:VSYS` or `esp:GND`), or `<part>:<pin>` with a part id and a catalog pin name (`led1:A`, `esp/led_pwr:A`). A pin nothing is wired to is still a point and reads high impedance; a part that is not in the diagram and a pin the part does not have are refused before the firmware boots. `[[probe]]` in `litz.toml` names the channel with `name` (default: the point text), and `--probe` adds one for a single run.
 
 A channel is a step waveform, not a fixed-rate sampling grid: the digital part is every net transition since recording started, and the analog part is the solved voltage at every settle. A value therefore holds between changes and no sample falls between two states the circuit was never in. Volts only appear when analog co-simulation is on (`--analog`); the level channel is recorded either way.
 
@@ -439,7 +439,7 @@ The report prints one line per probe after the run: frequency, duty, edge count,
 
 **Protocol decoding.** A decoder reads the same record a probe already holds. `[[decode]]` in `litz.toml`, or `--decode` for one run, names a protocol and the channels it reads: UART takes `rx` and an optional `baud`, I2C takes `sda` and `scl`, SPI takes `sck`, `mosi` and `cs` plus an optional `miso` and a `mode` from 0 to 3. Every channel is a probe name, so each line a decoder reads needs a `[[probe]]` (or `--probe`) already watching it; a name that is not a probe channel is refused before the firmware boots. Decoding is a reading of the record, not an instrument connected to the circuit: it adds no load and does not change the simulation.
 
-A byte-level peripheral is observable too. When an ESP32 or AVR adapter moves a UART byte, an I2C transaction or an SPI frame through the board's bus layer, the runtime reconstructs the edges a probe on the wired pins would have seen (`crates/litz-board/src/waveform.rs`) and merges them into the record in time order. The transaction is still the byte transfer that reached the device; the waveform is an observation and drives nothing. The reconstruction uses the rates the observation record declares — 115 200 baud for UART, 100 kHz for I2C, 1 MHz SPI mode 0 for SPI (`litz_board::runtime::OBSERVED_*`) — because the byte layer does not carry a peripheral's configured divisor. That is the right shape for decoding and measurement; a firmware that bit-bangs a pin is recorded from its real edges instead. Idiomatic I2C, SPI and UART firmware on the built-in backends therefore decodes from a probe on SDA/SCL, SCK/MOSI or TX, and the bus device still answers exactly once.
+A byte-level peripheral is observable too. When an ESP32 or AVR adapter moves a UART byte, an I2C transaction or an SPI frame through the board's bus layer, the runtime reconstructs the edges a probe on the wired pins would have seen (`crates/litz-board/src/waveform.rs`) and merges them into the record in time order. The transaction is still the byte transfer that reached the device; the waveform is an observation and drives nothing. The reconstruction uses the rates the observation record declares (115 200 baud for UART, 100 kHz for I2C, 1 MHz SPI mode 0 for SPI, `litz_board::runtime::OBSERVED_*`), because the byte layer does not carry a peripheral's configured divisor. That is the right shape for decoding and measurement; a firmware that bit-bangs a pin is recorded from its real edges instead. Idiomatic I2C, SPI and UART firmware on the built-in backends therefore decodes from a probe on SDA/SCL, SCK/MOSI or TX, and the bus device still answers exactly once.
 
 UART is 8N1, LSB first, with the line idle high; when `baud` is absent it is inferred from the shortest run between changes. I2C is 7-bit, with START and STOP framed by ACK/NACK, MSB first. SPI is MSB first with chip select active low, and `mode` 0–3 samples on the rising edge for 0 and 3 and on the falling edge for 1 and 2.
 
@@ -454,7 +454,7 @@ litz: spi flash: 0x9f 0x00 0x00 -> 0x12 0x34 0x56
 
 A decoder only sees the channels the project probes, and its output is a report rather than an assertion: a decoded frame never changes the exit code. A decoder that finds nothing prints one `<label>: no frames` line, so silence always means the decoder was not configured.
 
-## 5. Lock file — `litz.lock`
+## 5. Lock file: `litz.lock`
 
 Written by the runner, committed by the project. It records the exact catalog entries and firmware hashes a result was produced with, so a green CI run can be reproduced after the catalog moves. A merged image is hashed as `[firmware]` like any other: the lock records bytes, and whether the runner writes them at the bootloader or application offset does not change them.
 
@@ -510,7 +510,7 @@ Drive resolution on a net, in order:
 | no strong driver, weak drivers disagree | floating |
 | nothing drives | floating; a receiving pin's pull applies |
 
-Weak drivers pulling opposite ways describe a resistor divider — legal hardware holding a level between the rails. Two states cannot say "half way", so the net reads as floating rather than as a fault.
+Weak drivers pulling opposite ways describe a resistor divider: legal hardware holding a level between the rails. Two states cannot say "half way", so the net reads as floating rather than as a fault.
 
 Each time a chip output or a part changes, every net is recomputed and every part notified, until nothing moves. Eight passes bound that; a board that has not settled by then is reported as a fault instead of looping.
 
@@ -525,7 +525,7 @@ An optional DC solve, or a backward-Euler transient, turns the same flat nets in
 | Part (builtin engine) | Attribute | Analog meaning |
 |---|---|---|
 | `litz-resistor` (`resistor`) | `value` | resistance in ohms, in electronics notation: `220`, `10k`, `4k7`, `2.2k`, `1M`, `4R7`. Default `220`. |
-| `litz-multimeter` (`multimeter`) | `mode` | `voltage` stands the meter across pins `+`/`-` behind 10 MΩ; `current` puts it in series behind a 0.01 Ω shunt. The reading is the solution's voltage across those pins or current through that element — `partVoltage(id, pin)` / `partCurrent(id)` from a host. |
+| `litz-multimeter` (`multimeter`) | `mode` | `voltage` stands the meter across pins `+`/`-` behind 10 MΩ; `current` puts it in series behind a 0.01 Ω shunt. The reading is the solution's voltage across those pins or current through that element: `partVoltage(id, pin)` / `partCurrent(id)` from a host. |
 | `litz-led` (`led`) | `color` | LED forward voltage: red 1.8 V, green/yellow/orange 2.0 V, blue 3.0 V, white 3.2 V. The junction is a Shockley diode rated for that drop at 20 mA, in series with a small internal resistance. |
 | `litz-potentiometer` (`potentiometer`) | `value` | initial position, 0–100 percent of travel from pin 1 to pin 3. It is an initial value, not a resistance. Track resistance is 10 kΩ unless the part also carries `resistance`. |
 | `litz-capacitor` (`capacitor`) | `value` or `capacitance` | capacitance in farads with an SI prefix: `100p`, `100n`, `100nF`, `4.7u`, `2.2µF`, `1mF`. Default `100n`. |
@@ -550,14 +550,14 @@ Mapping rules:
 - One net is one node. The net carrying `$gnd` is ground (node 0). `$v33`, `$v5` and `$vin` are ideal sources to ground at 3.3 V, 5 V and 5 V unless the runtime configures them otherwise.
 - A chip pin that is a strong output is a Thevenin source at 3.3 V or 0 V behind a 50 Ω driver resistance. A high-impedance input contributes nothing.
 - A potentiometer's wiper is the junction between two resistors; its solved voltage is what the chip's ADC reads, replacing the static `analog()` value for that pin.
-- A net no element and no active driver reaches is floating. Its voltage is `None` — high impedance — not 0 V. An LED is lit when its solved forward current is above a small threshold.
+- A net no element and no active driver reaches is floating. Its voltage is `None` (high impedance), not 0 V. An LED is lit when its solved forward current is above a small threshold.
 - A capacitor is an open circuit and an inductor a short at DC. In a transient an inductor is a real node connection from `t = 0` while a capacitor is one only as its voltage builds, which is why a net reached solely through a capacitor is floating in DC mode and solved in transient mode.
 - The solver models NPN bipolar and N-channel MOSFET devices. A `bjt` with `polarity = "pnp"` or a `mosfet` with `channel = "p"` is skipped rather than solved with the wrong sign convention, so its pins stay digital endpoints.
 - A part with no electrical model (buzzer, servo, display, bus device) is skipped; its pins remain digital endpoints.
 
 The solve is deterministic. In DC mode it is a cached operating point, recomputed when a chip drive, a press, a control change or a configuration change invalidates it. In transient mode `Board::analog_transient(dt_ns)` steps one interval and `Board::analog_advance(to_ns)` steps to the chip's time; the run starts from a zero state, keeps its state across calls, and is discarded by the same invalidation rule. `Board::analog_solve` stays the DC solve; `analog_inputs()` and the node-voltage accessors read the transient solution while one is live.
 
-**AC sweep.** `Netlist::ac_sweep` evaluates the small-signal response of the same netlist over an explicit list of frequencies (`AcRequest::Frequencies`) or a log-spaced sweep (`AcRequest::Decades { start_hz, stop_hz, points_per_decade }`). It first solves the DC operating point and linearises every nonlinear device there: a diode becomes its junction conductance `(Id + Is)/(n·Vt)`, a BJT and a MOSFET use the `gm`/`gds` derivatives the Newton solve already computed, and an op-amp becomes its finite gain — or zero gain when its DC output rests on a rail, because a saturated amplifier does not answer a small input change. Resistors are `1/R`, capacitors `jωC`, inductors `1/(jωL)` written as the branch constraint `Vp − Vq = jωL·I` (a short at 0 Hz). Frequency dependence lives only in those impedances: the device models carry no junction capacitance, no transistor charge storage and no op-amp gain-bandwidth product, and there are no transmission lines or parasitics. An `AcVoltageSource` is the stimulus (a phasor with amplitude in volts and phase in degrees; exactly 0 V at DC and in transient). A plain DC `VoltageSource` is a zero AC source, an AC source used in DC or transient is a 0 V source, and a `CurrentSource` drives its `amps` as a zero-phase AC current. Frequencies are in hertz, node voltages are complex phasors in volts, and branch currents are complex phasors in amperes. The sweep is deterministic: points are evaluated in request order, elements are assembled in insertion order, and repeated runs are bit-identical. `AcSweep::to_csv` writes a header `frequency_hz,node_1_db,node_1_phase_deg,...` followed by one row per frequency; magnitudes are `20·log10|V|` in dB relative to 1 V, phases are in degrees, every field has six decimals, and ground (node 0) has no column. The crate performs no file I/O.
+**AC sweep.** `Netlist::ac_sweep` evaluates the small-signal response of the same netlist over an explicit list of frequencies (`AcRequest::Frequencies`) or a log-spaced sweep (`AcRequest::Decades { start_hz, stop_hz, points_per_decade }`). It first solves the DC operating point and linearises every nonlinear device there: a diode becomes its junction conductance `(Id + Is)/(n·Vt)`, a BJT and a MOSFET use the `gm`/`gds` derivatives the Newton solve already computed, and an op-amp becomes its finite gain, or zero gain when its DC output rests on a rail, because a saturated amplifier does not answer a small input change. Resistors are `1/R`, capacitors `jωC`, inductors `1/(jωL)` written as the branch constraint `Vp − Vq = jωL·I` (a short at 0 Hz). Frequency dependence lives only in those impedances: the device models carry no junction capacitance, no transistor charge storage and no op-amp gain-bandwidth product, and there are no transmission lines or parasitics. An `AcVoltageSource` is the stimulus (a phasor with amplitude in volts and phase in degrees; exactly 0 V at DC and in transient). A plain DC `VoltageSource` is a zero AC source, an AC source used in DC or transient is a 0 V source, and a `CurrentSource` drives its `amps` as a zero-phase AC current. Frequencies are in hertz, node voltages are complex phasors in volts, and branch currents are complex phasors in amperes. The sweep is deterministic: points are evaluated in request order, elements are assembled in insertion order, and repeated runs are bit-identical. `AcSweep::to_csv` writes a header `frequency_hz,node_1_db,node_1_phase_deg,...` followed by one row per frequency; magnitudes are `20·log10|V|` in dB relative to 1 V, phases are in degrees, every field has six decimals, and ground (node 0) has no column. The crate performs no file I/O.
 
 ## 7. Validation
 
@@ -618,17 +618,17 @@ Version 0.1 imports only `host.console` and `host.fault`. Version 0.2 adds the i
 
 | Group | Host calls |
 |---|---|
-| analog | `analog-read(pin)` — the solved millivolts, or none |
-| buses | `i2c-transfer`, `spi-transfer`, `uart-write`, `uart-read` — transactions on the board's controllers and ports |
+| analog | `analog-read(pin)`: the solved millivolts, or none |
+| buses | `i2c-transfer`, `spi-transfer`, `uart-write`, `uart-read`: transactions on the board's controllers and ports |
 | Wi-Fi | `wifi-scan`, `wifi-join`, `wifi-leave`, `wifi-resolve` |
 | sockets | `tcp-connect`, `tcp-write`, `tcp-read`, `tcp-close`, `udp-open`, `udp-send`, `udp-read`, `udp-close` |
 | BLE | `ble-scan`, `ble-advertise`, `ble-stop-advertising` |
 | GATT | `ble-set-gatt`, `ble-connect`, `ble-disconnect`, `ble-discover`, `ble-read`, `ble-write`, `ble-subscribe`, `ble-notifications`, `ble-take-writes`, `ble-notify` |
-| raw radio | `radio-configure`, `radio-send`, `radio-receive` — the shared nRF24/SX1276/AT86RF233 medium, with the guest supplying its own airtime |
+| raw radio | `radio-configure`, `radio-send`, `radio-receive`: the shared nRF24/SX1276/AT86RF233 medium, with the guest supplying its own airtime |
 
 A runtime advertisement is heard by every other 0.2 station on the board and by no one else; the native esp32sim peer list is fixed when its board boots, so a native station hears the circuit's beacon parts but not a later wasm advertisement. Making the air shared across backend families would need esp32sim to accept new peers at run time. The same limit applies to GATT: `ble-connect` reaches circuit beacons and the tables other 0.2 stations register, not an esp32sim peer. A GATT link is simulated state with no timing: connect, discover, read, write and notify answer immediately, and the peripheral side reads centrals' writes with `ble-take-writes`.
 
-One invariant survives both versions: **one call runs a budget**. `run` is called once per few million instructions, not once per instruction, because a per-instruction boundary would cost more than the simulation. The 0.1 rule that only pins and console bytes cross is relaxed in 0.2 — a chip can start a bus transaction and join a network — but everything it reaches is still the circuit the diagram describes: bus devices are the parts the manifest attached, and every network answer comes from the deterministic router the circuit places.
+One invariant survives both versions: **one call runs a budget**. `run` is called once per few million instructions, not once per instruction, because a per-instruction boundary would cost more than the simulation. The 0.1 rule that only pins and console bytes cross is relaxed in 0.2 (a chip can start a bus transaction and join a network), but everything it reaches is still the circuit the diagram describes: bus devices are the parts the manifest attached, and every network answer comes from the deterministic router the circuit places.
 
 Under wasmtime on a native run, the host loads the module with no WASI, no filesystem, no clock and no randomness, caps its memory, and meters it with fuel, so a chip module from a pull request cannot hang a run or reach outside its sandbox. In the wasm build the component is transpiled with `jco` and instantiated by the JavaScript host (§12); it sees only the `litz:mcu/host` imports and runs inside the host engine's sandbox. A board whose guest carries its own program may omit `firmware` in `litz.toml`; the guest's `boot` starts whatever it has in flash.
 
@@ -649,7 +649,7 @@ Pins are indices into the part's own pin table, assigned in catalog order. The w
 | export `part` | `info()` | name, description and pin table; called once at load |
 | export `part` | `set-pin(pin, level, at-ns)` | a net on this pin resolved a level at a simulated time |
 | export `part` | `advance(to-ns)` / `next-event()` | the part's own timers; `next-event` returns the next tick it wants |
-| export `part` | `drive(pin)` | what the pin drives now — level and strength |
+| export `part` | `drive(pin)` | what the pin drives now: level and strength |
 | export `part` | `state()` | the `PartState` a UI or test reads back |
 | export `part` | `press(pressed)` / `set-control(permille)` | host interaction, returning whether the part has that input |
 | export `part` | `analog(pin)` | volts on a pin that sources one; `none` for a digital pin |
@@ -677,7 +677,7 @@ The reference MCU implementation is `crates/litz-chip-rv32`: RV32IMC plus enough
 
 `crates/litz-wasm` builds a `cdylib` for `wasm32-unknown-unknown` with a plain C ABI over linear memory: a host allocates a buffer with `litz_alloc`, writes bytes, passes `(ptr, len)`, and releases it with `litz_free`. There is no wasm-bindgen layer. The module has no WASI and reaches no filesystem, clock, network or random source on its own; everything it reads is passed in. The `@litz-sim/litz` 0.13.1 package in `js/`, built from `litz-wasm` and the JavaScript sources, wraps this ABI as a headless library and adds the custom-component bridge.
 
-### 12.1 Session options — `litz_new_json`
+### 12.1 Session options: `litz_new_json`
 
 `litz_new` takes the diagram and four images as separate pointer/length pairs and uses the defaults. `litz_new_json` takes one JSON document so a host can also choose the flash size, the MAC, analog co-simulation and catalog manifests:
 
@@ -752,7 +752,7 @@ The 0.2 host calls add no imports. `chipImports` routes each one to the module's
 
 A `litz:mcu@0.1.0` chip is fully bridged: images, pin inputs and outputs, console and fault. A `litz:mcu@0.2.0` chip is fully bridged too: its analog, bus, Wi-Fi, socket, BLE and raw-radio calls cross `litz_guest_call` and are answered by the registered `litz_mcu_wasm::HostState`, the same implementation the native wasmtime loader uses. `chipImports` in `js/src/jco.js` builds the transpiled module's import object and the Rust side owns the dispatch, so no 0.2 call falls back to an error. A `litz:part` component of either package is bridged: pins, state, controls, analog and the I2C/SPI/UART calls.
 
-## 13. Build recipe — `litz.build.toml`
+## 13. Build recipe: `litz.build.toml`
 
 Litz does not compile firmware. A project brings an ordered list of shell steps in `litz.build.toml`, shaped like a CI job, and `litz build` runs them with the user's permissions.
 
@@ -786,7 +786,7 @@ env = { STRIP = "1" }
 
 At least one `[[step]]` is required. Steps run in file order and the first failure stops the recipe with its exit code. `litz build [dir]` runs the recipe, `litz build [dir] --dry-run` prints the steps and their commands without running anything, and `litz test --build` or `litz run --build` runs the recipe first. The command exits 0 when every step succeeds and the named `firmware` exists, 1 when a step fails or the recipe is missing or invalid, and 2 for an unknown option.
 
-## 14. Automation scenario — `scenario.yaml`
+## 14. Automation scenario: `scenario.yaml`
 
 `litz test [dir] --scenario FILE` runs an ordered YAML scenario instead of the `[[test]]` entries. The document has an optional `name`, an optional integer `version`, and a `steps` list. Each step is a mapping with exactly one key; an unknown key is rejected when the scenario loads. Durations are relative to the previous step, and all timestamps are simulated.
 

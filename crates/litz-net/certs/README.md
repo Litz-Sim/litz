@@ -4,11 +4,11 @@ These are the router's TLS identity, not a secret. The private key is in the
 repository because every copy of the simulator must answer the same handshake;
 it protects nothing.
 
-- `ca.pem` / `ca.der` — the simulated CA, `CN=Litz Simulated CA`, valid
+- `ca.pem` / `ca.der`: the simulated CA, `CN=Litz Simulated CA`, valid
   2000-01-01 through 2100-01-01.
-- `server.pem` / `server.der` — `api.litz.dev`, signed by the CA, with
+- `server.pem` / `server.der`: `api.litz.dev`, signed by the CA, with
   `litz.local`, `localhost` and `10.0.2.3` as subject alternative names.
-- `server.key.der` — the server's Ed25519 key, PKCS#8.
+- `server.key.der`: the server's Ed25519 key, PKCS#8.
 
 A firmware trusts the server by loading `ca.pem` into its trust store. The
 validity window covers both a guest whose clock starts at zero and one that has

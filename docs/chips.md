@@ -4,7 +4,7 @@ A chip in Litz is a microcontroller that is itself a WebAssembly component. It i
 
 The reference implementation is `crates/litz-chip-rv32`, an RV32IMC core with enough of the ESP32-C3 memory map to run the repository's firmware. The scaffold that `litz catalog new board` writes is a smaller, self-contained example of the same contract.
 
-This page is the component route, where the chip ships as a bundle a project installs. A chip that is a workspace crate compiled into Litz — every builtin family — is covered in [Writing an ISA core](cores.md).
+This page covers the component route, where the chip ships as a bundle a project installs. The other route, a workspace crate compiled into Litz (every builtin family), is covered in [Writing an ISA core](cores.md).
 
 ## What a chip is
 
@@ -83,7 +83,7 @@ boards/board-vendor-mcu/
 | `wit/litz-mcu.wit` | A byte-identical copy of `crates/litz-mcu-wit/wit/litz-mcu.wit`, the contract the guest compiles against. |
 | `README.md` | Usage notes and the scaffold's opcode-to-host-call table. |
 
-The generated `board.toml` pins are `3V3`, `GND` with `repeat = 2`, `GPIO0` through `GPIO7`, and `RX`/`TX` aliases of GPIO 4 and 5 tagged `functions = ["uart"]`. The aliases carry no traffic on a wasm board — the guest's console is the `host.console` call, not a pad — but they let a diagram written for a real board validate.
+The generated `board.toml` pins are `3V3`, `GND` with `repeat = 2`, `GPIO0` through `GPIO7`, and `RX`/`TX` aliases of GPIO 4 and 5 tagged `functions = ["uart"]`. The aliases carry no traffic on a wasm board (the guest's console is the `host.console` call, not a pad), but they let a diagram written for a real board validate.
 
 ## Step-by-step authoring
 
@@ -260,7 +260,7 @@ The shim between Verilator and the contract is C rather than Rust, and `wit-bind
 
 `litz-componentize` reads the `component-type` custom section that `wit-bindgen` embeds and re-emits the core module as a component. It refuses a module that still imports anything, with `failed to decode world from module`. Verilator's runtime imports a great deal: a pthread thread pool, stdio to print warnings, `getenv` for `+verilator+` switches, a clock, `exit()` on `$fatal`. A part is allowed none of it, which is why the compile flags below exist and why `runtime_stubs.cpp` does.
 
-`verilated.cpp` is compiled with `-DVL_USER_FATAL` (the model calls the provided `vl_fatal` instead of the runtime's), with `VL_PRINTF` defined to nothing, and with `NDEBUG` so the runtime's own `assert` report path is compiled out. The model and the stubs are compiled with `-ffunction-sections -fdata-sections` and linked with `--gc-sections`, so every runtime function that is never entered — and the WASI imports behind it — is dropped. `-fno-exceptions -fno-threadsafe-statics` keep libc++'s unwinder and static guards out.
+`verilated.cpp` is compiled with `-DVL_USER_FATAL` (the model calls the provided `vl_fatal` instead of the runtime's), with `VL_PRINTF` defined to nothing, and with `NDEBUG` so the runtime's own `assert` report path is compiled out. The model and the stubs are compiled with `-ffunction-sections -fdata-sections` and linked with `--gc-sections`, so every runtime function that is never entered, and the WASI imports behind it, is dropped. `-fno-exceptions -fno-threadsafe-statics` keep libc++'s unwinder and static guards out.
 
 | What the runtime expects | What the stubs provide |
 |---|---|
@@ -296,7 +296,7 @@ void exports_litz_part_part_advance(uint64_t to_ns) {
 
 The digital level and the voltage come from the same latched sample: its sign drives `AUDIO_L` and `AUDIO_R` as levels for a passive buzzer, and `analog()` reports it as volts around 1.65 V.
 
-The RTL's mix is unipolar — the SSG is summed unsigned — so testing the raw sample's sign leaves the pin permanently high. The glue tracks a slow average of the two channels and tests each sample against it. That is what a real chip's coupling capacitor does: the pin carries the signal around its own average, and the edge follows the waveform's zero crossings instead of a fixed offset. Do not reach for a DC blocker in the host; the part owns the electrical interpretation of its own output.
+The RTL's mix is unipolar (the SSG is summed unsigned), so testing the raw sample's sign leaves the pin permanently high. The glue tracks a slow average of the two channels and tests each sample against it. That is what a real chip's coupling capacitor does: the pin carries the signal around its own average, and the edge follows the waveform's zero crossings instead of a fixed offset. Do not reach for a DC blocker in the host; the part owns the electrical interpretation of its own output.
 
 ### Licensing and what gets committed
 
@@ -376,28 +376,28 @@ Version 0.2 keeps those two and adds the groups below. The full WIT is in `docs/
 
 | Group | Call | Shape |
 |---|---|---|
-| analog | `analog-read` | `(pin: u8) -> option<u32>` — solved millivolts, or `none` when the pin floats or there is no analog solution |
+| analog | `analog-read` | `(pin: u8) -> option<u32>`: solved millivolts, or `none` when the pin floats or there is no analog solution |
 | buses | `i2c-transfer` | `(controller: u8, address: u8, write: list<u8>, read-len: u32) -> result<list<u8>, string>` |
 | buses | `spi-transfer` | `(controller: u8, chip-select: u8, tx: list<u8>, read-len: u32) -> result<list<u8>, string>` |
-| buses | `uart-write` | `(port: u8, bytes: list<u8>) -> bool` — false when nothing is wired there |
-| buses | `uart-read` | `(port: u8) -> list<u8>` — bytes a part has for the chip since the last call |
+| buses | `uart-write` | `(port: u8, bytes: list<u8>) -> bool`: false when nothing is wired there |
+| buses | `uart-read` | `(port: u8) -> list<u8>`: bytes a part has for the chip since the last call |
 | Wi-Fi | `wifi-scan` | `() -> list<wifi-network>` (ssid, channel, rssi, secure, joined) |
 | Wi-Fi | `wifi-join` | `(ssid: string, psk: option<string>) -> result<wifi-lease, string>` (ip, gateway, dns) |
 | Wi-Fi | `wifi-leave` | `()` |
-| Wi-Fi | `wifi-resolve` | `(name: string) -> result<list<u8>, string>` — four octets |
-| sockets | `tcp-connect` | `(host: list<u8>, port: u16) -> result<u32, string>` — returns a flow id |
-| sockets | `tcp-write` | `(id: u32, bytes: list<u8>) -> result<u32, string>` — bytes accepted |
-| sockets | `tcp-read` | `(id: u32, max: u32) -> result<list<u8>, string>` — empty means nothing ready |
+| Wi-Fi | `wifi-resolve` | `(name: string) -> result<list<u8>, string>`: four octets |
+| sockets | `tcp-connect` | `(host: list<u8>, port: u16) -> result<u32, string>`: returns a flow id |
+| sockets | `tcp-write` | `(id: u32, bytes: list<u8>) -> result<u32, string>`: bytes accepted |
+| sockets | `tcp-read` | `(id: u32, max: u32) -> result<list<u8>, string>`: empty means nothing ready |
 | sockets | `tcp-close` | `(id: u32)` |
 | sockets | `udp-open` | `(port: u16) -> result<u32, string>` |
 | sockets | `udp-send` | `(id: u32, host: list<u8>, port: u16, bytes: list<u8>) -> result<u32, string>` |
 | sockets | `udp-read` | `(id: u32, max: u32) -> result<list<u8>, string>` |
 | sockets | `udp-close` | `(id: u32)` |
 | BLE | `ble-scan` | `() -> list<ble-advertisement>` (address, name, rssi, data, scan-response) |
-| BLE | `ble-advertise` | `(address: list<u8>, data: list<u8>, scan-response: list<u8>) -> result<list<u8>, string>` — returns the address used |
+| BLE | `ble-advertise` | `(address: list<u8>, data: list<u8>, scan-response: list<u8>) -> result<list<u8>, string>`: returns the address used |
 | BLE | `ble-stop-advertising` | `(address: list<u8>)` |
 | GATT | `ble-set-gatt` | `(services: list<gatt-service>) -> result<_, string>` |
-| GATT | `ble-connect` | `(address: list<u8>) -> result<u16, string>` — returns a handle |
+| GATT | `ble-connect` | `(address: list<u8>) -> result<u16, string>`: returns a handle |
 | GATT | `ble-disconnect` | `(handle: u16)` |
 | GATT | `ble-discover` | `(handle: u16) -> result<list<gatt-service>, string>` |
 | GATT | `ble-read` | `(handle: u16, service: u16, characteristic: u16) -> result<list<u8>, string>` |
@@ -472,7 +472,7 @@ const session = litz.createSession({
 
 `chipFromJco` translates the exported chip interface, `chipImports(host)` supplies the host calls, and `host.call` forwards every 0.2 operation to the same circuit code the native runner uses. Both ABI versions are bridged there. A wrong component shape raises `TypeError`, and a failed `run` in the bridge becomes `{ cycles: 0, stop: "trap" }`.
 
-Images and flash are the guest's declaration. `info()` states the flash layout and the memory windows; the host writes each image at the offset the guest gives for its kind. The manifest's `flash_size` is the board's size hint. A guest may accept ROM, bootloader and partition-table images it does not use — the scaffold does, so a `litz.toml` written for a real board still loads — but it should do so deliberately and must not pretend to implement a device it does not. A board whose component ships its own program can omit `firmware`; the host then calls `boot()` with whatever is already in flash.
+Images and flash are the guest's declaration. `info()` states the flash layout and the memory windows; the host writes each image at the offset the guest gives for its kind. The manifest's `flash_size` is the board's size hint. A guest may accept ROM, bootloader and partition-table images it does not use (the scaffold does, so a `litz.toml` written for a real board still loads), but it should do so deliberately and must not pretend to implement a device it does not. A board whose component ships its own program can omit `firmware`; the host then calls `boot()` with whatever is already in flash.
 
 Traps are the failure mode, not invented behaviour. A guest that ignores its budget or exceeds the memory ceiling (256 MiB) is stopped: a trap reached during `run` surfaces as `Stop::Trap` with the detail from `host.fault`, and the host meters each call with fuel so a runaway guest cannot hang a run. An unmapped debug read is an error from `read`, not a page of zeroes. Where a chip cannot implement a piece of hardware, it should report that through `load-image`'s error or `host.fault` rather than returning plausible values: a model that pretends is worse than one that stops loudly.
 

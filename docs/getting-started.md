@@ -144,6 +144,8 @@ Beyond serial, the session exposes `parts()`, `part(id)`, `press(id, pressed)`, 
 ## Where to go next
 
 - [CLI reference](cli.md) documents every command and option.
+- [Litz Asm](asm.md) turns a hand-written 8051 source file into the image a board boots.
+- [Troubleshooting](troubleshooting.md) lists the errors that stop a run and what each asks for.
 - [File formats](formats.md) covers `diagram.json`, `litz.toml`, `litz.lock`, probes, decoders and the analog solver.
 - [Parts and boards](parts.md) describes catalog manifests and installing a bundle.
 - [Building firmware](build.md) describes `litz.build.toml`.

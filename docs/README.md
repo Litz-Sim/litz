@@ -15,10 +15,15 @@ litz test examples/blinky
 | [CLI reference](cli.md) | Every subcommand and flag of the `litz` binary |
 | [Rust reference](rust.md) | The crates, `Part` and `Chip` traits, and the runner |
 | [JavaScript reference](javascript.md) | `@litz-sim/litz` in the browser and under Node |
+| [Litz Asm](asm.md) | The 8051 source language, instruction set, expressions and diagnostics |
 | [Building firmware](build.md) | Toolchains, recipes and staging MicroPython or CircuitPython |
+| [Testing a project](testing.md) | `[[test]]` assertions, host input, multi-board runs, JSON and JUnit output, scenarios |
+| [Debugging a run](debugging.md) | Breakpoints, GDB and the editor, probes and decoders, coverage, heap and screenshots |
+| [Troubleshooting](troubleshooting.md) | Lock, image, staging and wiring errors, failing-test notes and refused options |
 | [Parts and boards](parts.md) | The catalog, part manifests, buses and analog parts |
+| [Wireless and networks](wireless.md) | The Wi-Fi access point, TLS and MQTT, Bluetooth beacons, packet radios and captures |
 | [Writing a chip](chips.md) | A wasm MCU: the board bundle, both ABIs, the host calls, and a chip built from Verilog |
-| [Writing an ISA core](cores.md) | A native backend: the bus, decoder, machine and `Chip` adapter, the conformance suite, and teaching `litz-asm` a new instruction set |
+| [Writing an ISA core](cores.md) | A native backend: the bus, decoder, machine and `Chip` adapter, the conformance suite, and how to teach `litz-asm` a new instruction set |
 | [MCP server](mcp.md) | Driving a simulation from an editor over the Model Context Protocol |
 | [Architecture](architecture.md) | How the crates fit together |
 | [File formats](formats.md) | `diagram.json`, `litz.toml`, `litz.lock`, probes, decoders and outputs |

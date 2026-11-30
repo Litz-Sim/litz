@@ -5,9 +5,9 @@ A chip in Litz is anything that implements `litz_board::chip::Chip`. There are t
 - a **WebAssembly component**, which a project installs as a board bundle and which needs no rebuild of Litz. [Writing a chip](chips.md) covers it, including the Verilog route.
 - a **native Rust backend**, a workspace crate whose decoder, machine and adapter are compiled into `litz-engine`. Every builtin family takes this route: `litz-avr`, `litz-rp`, `litz-rp2350`, `litz-8051` and `litz-ch32v003` are in-house cores, and `litz-esp` wraps the esp32sim fork.
 
-Pick the native route when the instruction set is new, when the core has to be fast enough for a browser build, when you want the debugger and the GDB stub, or when the chip is one the repository should ship. Pick the component route when the chip is meant to be installed beside a project without touching the workspace: a native backend is a change to Litz, not a bundle under `boards/`.
+Pick the native route for a new instruction set, a core that has to be fast in the browser, the debugger and GDB, or a chip the repository should ship. Pick the component route for a chip installed beside a project without touching the workspace: a native backend is a change to Litz, not a bundle under `boards/`.
 
-A working backend is a bus, a decoder, a machine and an adapter, the peripherals behind them, and the one-line registration that makes the engine find it. The rest of this page takes them one at a time, then covers the assembler, the tests, and the places that have to learn a new chip name.
+A working backend is a bus, a decoder, a machine and an adapter, the peripherals behind them, and the one-line registration that makes the engine find it.
 
 ## What a backend is made of
 
@@ -84,7 +84,7 @@ Give every peripheral a register file with the access kind written down, not inf
 
 ## Step 2: the decoder
 
-One function, one instruction, a cycle count or a fault:
+One function decodes and executes one instruction, and returns its cycle count or a fault:
 
 ```rust
 fn execute32<B: Bus>(
@@ -103,7 +103,7 @@ Rules that keep a core honest:
 
 - **Every instruction reports its cycles.** The machine advances time by that number, so timers, serial and pin edges see the same order the silicon would. A decoder that returns 1 for everything makes every wait loop run too fast and every delay too short.
 - **An unknown encoding is a fault with the pc and the opcode**, not a no-op. The message is the first thing a new firmware's author needs.
-- **Flags are the subtle part.** Sample them at the right moment: on the ARMv8-M, ADC and SBC read C before the shifted operand runs, and a shifted operand only writes C in the S forms, while every other arithmetic instruction restores the flags. Getting this wrong shows up as a program that computes one wrong value every few thousand instructions.
+- **Sample flags at the right moment.** On the ARMv8-M, ADC and SBC read C before the shifted operand runs, and a shifted operand only writes C in the S forms, while every other arithmetic instruction restores the flags. Getting this wrong shows up as a program that computes one wrong value every few thousand instructions.
 - **No host time, no randomness, no hash iteration.** `BTreeMap`/`BTreeSet` or sorted `Vec` wherever order could leak into a result. The run is the same on every machine, and a test can name the byte it expected.
 
 Keep the decoder and the register file free of board types. A core that reads `Board` directly cannot be tested against a bare bus.
@@ -124,20 +124,20 @@ pub fn step(&mut self) -> Result<(), Fault> {
 
 `boot` is the chip's reset story. A part that runs from flash either starts at a vector table or gets there through a ROM handoff: the RP2040 copies its stage 2 into SRAM, calls it with a defined return address, and the stage-2 code takes the application's stack and entry from the table after it (`crates/litz-rp/src/machine.rs::boot`). A stock RP2350 image carries that vector table at the base of flash, so nothing is copied first. A core that starts at address zero with a stack pointer from the first vector word is the same contract without the handoff. Report the entry address; a host prints it and a test can assert it.
 
-Two details every idle firmware depends on:
+Two things a firmware that idles depends on:
 
 - **`Stop::Idle` means "nothing will happen until the host changes an input"**, and the run may jump to the next scheduled event. If a timer alarm is pending, jump to it and wake the core instead of stepping an idle loop a million times. Reporting `Idle` while an alarm is pending makes a delay take the whole budget.
-- **Reset keeps memory.** Power coming back boots the reset vector; flash keeps what the firmware wrote. That is what makes `--flash-export` and a power cycle meaningful; `crates/litz-rp/tests/power.rs` and the ESP backend's `tests/power.rs` are the tests that pin it down.
+- **Reset keeps memory.** Power coming back boots the reset vector; flash keeps what the firmware wrote. That is what makes `--flash-export` and a power cycle meaningful; `crates/litz-rp/tests/power.rs`, `crates/litz-rp2350/tests/power.rs` and `crates/litz-esp/tests/power.rs` are the tests that pin it down.
 
 ## Step 4: peripherals, pads and the mux
 
-A peripheral model is a register file plus the behaviour behind the registers. Two lessons from the builtin backends are worth copying:
+A peripheral model is a register file plus the behaviour behind the registers. Three rules from the builtin backends:
 
-**The mux decides who owns a pad.** A pad is driven only when its function select names the block that wants it (SIO, PWM, PIO, UART, I2C). On its reset function it drives nothing, which is `HIGH_Z` on the net and what real silicon does. Firmware that skips the mux write — the `gpio_set_function` call the SDK would make for it — must not appear to work in simulation: a board whose LED lights without the mux set is a board that will fail on hardware. `crates/litz-rp/src/machine.rs::pin_drive` is the reference implementation, and `only_a_pin_the_mux_gives_to_sio_is_driven` is the test that pins it down.
+**The mux decides who owns a pad.** A pad is driven only when its function select names the block that wants it (SIO, PWM, PIO, UART, I2C). On its reset function it drives nothing, which is `HIGH_Z` on the net and what real silicon does. Firmware that skips the mux write, the `gpio_set_function` call the SDK would make for it, must not appear to work in simulation. A board whose LED lights without the mux set is a board that will fail on hardware. `crates/litz-rp/src/machine.rs::pin_drive` is the reference implementation, and `only_a_pin_the_mux_gives_to_sio_is_driven` is the test that pins it down.
 
-**A pad's level is the first thing that drives it.** What the chip reads back on a pin is, in order: the block's drive if the mux gives the pin to one, else the level the board holds on the net, else the pad's own pull. `INOVER` (inversion, forced low, forced high) applies last, and an output-disable bit cuts the drive instead of inverting it.
+**Read-back takes the first driver.** A pin reads the block's drive if the mux gives the pin to one, else the level the board holds on the net, else the pad's own pull. `INOVER` (inversion, forced low, forced high) applies last, and an output-disable bit cuts the drive instead of inverting it.
 
-Peripherals do not call the board. They expose a level, a pending byte or an IRQ line, and the machine publishes it in `advance`; that one direction is why adding a peripheral cannot change the order of events in another.
+**Peripherals do not call the board.** They expose a level, a pending byte or an IRQ line, and the machine publishes it in `advance`, so adding a peripheral cannot change the order of events in another.
 
 ## Step 5: the adapter
 
@@ -164,15 +164,15 @@ impl Chip for MyIsa {
 What each one owes the runner:
 
 - `load_image` accepts the image kinds the chip has. A part with one flat flash image refuses a partition table by name instead of writing it somewhere plausible.
-- `run(budget)` steps until the budget is gone or something happens. Return the cycles actually consumed and one of `Stop::Budget`, `Idle`, `Halted`, `Trap`, `Reset` or `Breakpoint(pc)`.
+- `run(budget)` steps until the budget is gone or a stop condition fires. Return the cycles actually consumed and one of `Stop::Budget`, `Idle`, `Halted`, `Trap`, `Reset` or `Breakpoint(pc)`.
 - `seconds` is the cycle count over `info().cpu_hz`. `--vcd`, probes and scenario times are all in the same clock.
 - `take_console` drains what the serial model produced since the last call. `write_console` feeds the receive path.
 - `state`, `press`, `set_control` and `part_pin_level` forward to the board for the onboard parts a diagram can address (`led1`, a button, a display).
 - `conflicts` is the board's answer, unchanged: `self.board.as_ref().map(|board| board.borrow().conflicts().to_vec()).unwrap_or_default()`. A backend does not invent electrical faults.
 
-The optional surface is where a backend becomes pleasant to use: `registers()` for a register dump, `enable_coverage` plus `report()` for the pc histogram, `flash_image()` so the host can keep what the firmware wrote, `vcd()` for a trace, `display()` and `save_display()`, `sample_heap()`, and `debug()` + the `debug_*` calls for the browser debugger. A GDB stub is a `ChipDebug`: the protocol lives in the CLI, the register and memory access stays on the backend that owns them.
+The optional methods give a host more to work with: `registers()` for a register dump, `enable_coverage` plus `report()` for the pc histogram, `flash_image()` so the host can keep what the firmware wrote, `vcd()` for a trace, `display()` and `save_display()`, `sample_heap()`, and `debug()` + the `debug_*` calls for the browser debugger. A GDB stub is a `ChipDebug`: the protocol lives in the CLI, the register and memory access stays on the backend that owns them.
 
-The adapter is also where the board comes in. A chip is built with `with_shared_board(board, index)` and every adapter follows the same rule: push the pad levels in at the top of a step, publish the drive out at the bottom, never call back into the board from a peripheral.
+The adapter is also where the board attaches. A chip is built with `with_shared_board(board, index)` and every adapter follows the same rule: push the pad levels in at the top of a step, publish the drive out at the bottom, never call back into the board from a peripheral.
 
 ## Step 6: register the chip
 
@@ -180,7 +180,7 @@ A native backend is reachable once four places know its name:
 
 1. `crates/litz-engine/Cargo.toml` gains the dependency.
 2. `crates/litz-engine/src/machine.rs::builtin_chip` gains a match arm. Refuse `network` and `bluetooth` by name for a part that has neither: a diagram with `[sim] wifi` on an ATmega is a wiring mistake, and the message says which line to remove.
-3. The browser build compiles the engine and every backend for `wasm32-unknown-unknown`, so the same list applies there. A backend that needs a host JIT — the Xtensa parts — has to be gated out of that target.
+3. The browser build compiles the engine and every backend for `wasm32-unknown-unknown`, so the same list applies there. A backend that needs a host JIT (the Xtensa parts) has to be gated out of that target.
 4. The board manifest names it: `chip = "myisa"` under `[board]`, with `flash_size`, `psram` and `schematic`. The schematic's single `$chip` entry is the MCU; the header pins are the ones a diagram sees.
 
 A board with `[board.simulator] kind = "wasm"` never reaches `builtin_chip`; that is the component route and the manifest's `abi` selects the contract.
@@ -209,7 +209,7 @@ End to end, add an example project under `examples/` and a `litz test` line to `
 
 ## Teaching the assembler your ISA
 
-`litz-asm` turns one source file into the flat image a board boots, and the `@litz-sim/litz` module object exposes it as `assemble(chip, source)`. A new ISA is a new module plus a name:
+`litz-asm` turns one source file into the flat image a board boots, and the `@litz-sim/litz` module object exposes it as `assemble(chip, source)`. The source language, its directives and the 8051 tables are in [Litz Asm](asm.md); this section is about adding another ISA to the same pipeline. A new ISA is a new module plus a name:
 
 ```rust
 // src/lib.rs
@@ -242,9 +242,9 @@ The encoder has one entry point per ISA module:
 pub(crate) fn encode(mnemonic: &str, ops: &[Op], at: u16, strict: bool) -> Result<Vec<u8>, String>
 ```
 
-`ops` are the parsed operands (register, immediate, indirect form, condition code — whatever the ISA has), `at` is the address the line assembles to, and `strict` is false during the first pass, when a forward label reads as zero and a range check would be premature.
+`ops` are the parsed operands (register, immediate, indirect form, condition code, or whatever else the ISA has), `at` is the address the line assembles to, and `strict` is false during the first pass, when a forward label reads as zero and a range check would be premature.
 
-The assembler runs two passes and uses the same encoder for both. The first pass fixes every label's address from the sizes it gets with forward references reading as zero; the second writes bytes and reports the operand that does not fit. That contract holds only while **an encoding's length does not depend on its operand**. The 8051 satisfies it. An ISA with variable-length forms — a compressed/wide choice, or an immediate whose width follows its value — needs a first pass that resolves widths without bytes, or a relaxation loop. Say which one you did in the module comment.
+The assembler runs two passes and uses the same encoder for both. The first pass fixes every label's address from the sizes it gets with forward references reading as zero; the second writes bytes and reports the operand that does not fit. That contract holds only while an encoding's length does not depend on its operand. The 8051 satisfies it. An ISA with variable-length forms (a compressed/wide choice, or an immediate whose width follows its value) needs a first pass that resolves widths without bytes, or a relaxation loop. Say which one you did in the module comment.
 
 Diagnostics carry the source line, counted from 1, with 0 for the whole file. Symbols come back in name order. The image starts at address zero, a `.org` gap reads `0xFF` (what erased flash reads as), and the file ends at the last byte the program wrote.
 
@@ -258,4 +258,4 @@ Diagnostics carry the source line, counted from 1, with 0 for the whole file. Sy
 | Debugger and GDB | the debug surface on every backend; the RISC-V ESP adapters also serve GDB | the debug calls exist, `ChipDebug` does not |
 | Best for | a new ISA, a part the repository should own, a backend that must be fast | a third-party or experimental chip, a Verilog design, a teaching example |
 
-The two routes meet at `Chip`. A component that passes `litz-chip-conformance` is a peer of the builtin ones, and moving a chip from one route to the other changes its packaging, not its behaviour.
+The two routes meet at `Chip`. A component that passes `litz-chip-conformance` is a peer of the builtin ones, and moving a chip between routes changes only its packaging.
