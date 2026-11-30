@@ -8,20 +8,25 @@ flash_size = "4MB"
 psram = false
 schematic = "board-esp32-c3-devkitm-1.onboard.json"
 
+# J1 and J3 carry two 3V3 pads, two 5V pads and ten grounds between them; the
+# count is the header's, so a diagram may reach GND.10 the way the silkscreen
+# numbers it.
 [[pins]]
 name = "3V3"
 fixed = "3v3"
+repeat = 2
 label = "3.3 V rail"
 
 [[pins]]
 name = "5V"
 fixed = "5v"
+repeat = 2
 label = "USB 5 V rail"
 
 [[pins]]
 name = "GND"
 fixed = "gnd"
-repeat = 2
+repeat = 10
 
 [[pins]]
 name = "GPIO0"
