@@ -14,6 +14,7 @@ pub mod board;
 pub mod bus;
 pub mod coproc;
 pub mod periph;
+mod sleep;
 pub mod soc;
 
 pub use esp_soc::Stop;

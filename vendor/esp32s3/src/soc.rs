@@ -69,6 +69,15 @@ impl Soc for S3 {
         out[0] = l0;
         out[1] = l1;
     }
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        if bus.deep_sleep {
+            // The digital domain is off: park the cores so no instruction retires
+            // until the RTC wakes the chip or a system reset arrives.
+            for core in cores {
+                core.waiting = true;
+            }
+        }
+    }
     /// Core 0 is always running. SYSTEM_CORE_1_CONTROL_0 controls core 1's clock gate, reset,
     /// and run-stall state.
     fn core_state(bus: &SocBus, core: usize) -> CoreState {
@@ -139,6 +148,18 @@ impl esp_soc::SocBus for SocBus {
         self.refresh_tick_budget();
         Ok(())
     }
+    /// A guest in AP mode: its own libpp sends the beacons and answers the
+    /// virtual station over the same shared MAC model the station uses.
+    fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
+        let log = self.debug.has("wifi-frames");
+        self.flush_ticks();
+        self.periph
+            .wifi
+            .link
+            .attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))?;
+        self.refresh_tick_budget();
+        Ok(())
+    }
     fn wifi_nearby(
         &mut self,
         list: Vec<esp_soc::wifi::BeaconAp>,
@@ -196,7 +217,9 @@ impl esp_soc::SocBus for SocBus {
         // between samples cannot create a second edge at the CPU.
         let dirty = self.periph.lines_dirty() || self.periph.intmatrix_dirty;
         self.periph.intmatrix_dirty = false;
-        dirty
+        // A sleeping chip has no digital interrupt to show, but the cores still
+        // have to be parked (Soc::peripheral_event) until the RTC wakes them.
+        dirty || self.deep_sleep
     }
     fn flush_ticks(&mut self) {
         SocBus::flush_ticks(self)
@@ -308,6 +331,8 @@ impl esp_soc::SocBus for SocBus {
         p.rtc.ram = old.rtc.ram;
         p.rtc.slow_ticks = old.rtc.slow_ticks;
         p.rtc.reset_cause = cause;
+        self.woke_from_deep_sleep = false;
+        self.deep_sleep = false;
         p.usb.connected = old.usb.connected; // the host side of the USB cable is not reset
         p.rtc.ram.write(0x38, cause | (cause << 6));
         p.rtc.ram.write(0x98, 0); // watchdog disarmed by the reset; the ROM re-arms it
@@ -336,6 +361,15 @@ impl esp_soc::SocBus for SocBus {
     }
     fn reset_cause(&self) -> u32 {
         self.periph.rtc.reset_cause
+    }
+    fn woke_from_deep_sleep(&self) -> bool {
+        self.woke_from_deep_sleep
+    }
+    fn set_touch_input(&mut self, pin: u8, touched: bool) {
+        self.set_touch_pad(pin, touched);
+    }
+    fn has_touch_pad(&self, pin: u8) -> bool {
+        (1..=14).contains(&pin)
     }
     fn last_fault(&self) -> Option<(u32, bool)> {
         self.last_fault
@@ -384,6 +418,9 @@ impl esp_soc::SocBus for SocBus {
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.set_input(pin, level);
+        self.ext0_wake();
+        self.ext1_wake();
+        self.gpio_wake();
         // Host edges queue PCNT work without going through the MMIO refresh hook.
         // Recompute the threshold without dropping cycles already pending.
         self.refresh_tick_budget();

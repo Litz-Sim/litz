@@ -195,9 +195,9 @@ impl esp_periph::gdma::OutMemory for AxiOut<'_> {
 
 pub struct S31Bus {
     sram: Vec<u8>,
-    lp: Vec<u8>,
+    pub(crate) lp: Vec<u8>,
     rom: Vec<u8>,
-    lp_store: [u32; 16],
+    pub(crate) lp_store: [u32; 16],
     /// `Bus::page_versions`: see `CODE_PAGES`
     code_ver: Vec<u32>,
     /// whether the PSRAM window can be fetched from (`psram_fetch_ok`), as last checked
@@ -965,7 +965,8 @@ impl S31Bus {
             return;
         }
         let desc = self.wifi_mac.addr(self.wifi_mac.rx_next);
-        let log = self.wifi_mac.link.ap().is_some_and(|ap| ap.log);
+        let log = self.wifi_mac.link.ap().is_some_and(|ap| ap.log)
+            || self.wifi_mac.link.station().is_some_and(|s| s.log);
         let (dw0, buf, next) = (
             self.wifi_word(desc),
             self.wifi_word(desc.wrapping_add(4)),
@@ -979,7 +980,18 @@ impl S31Bus {
         let group = frame.len() >= 5 && frame[4] & 1 == 1;
         let mut words = [0u32; RX_CTRL / 4];
         let rssi = self.wifi_mac.link.rx_meta(frame).1;
-        words[0] = (rssi as u8 as u32) | 1 << 28 | if group { 0 } else { 1 << 29 };
+        // A unicast frame addressed to the guest's access point belongs to
+        // interface 1 (bit 29 alone); every other frame keeps the station's
+        // flags. With no virtual station the old word stays byte for byte.
+        let to_ap = self.wifi_mac.link.station().is_some()
+            && !group
+            && frame.get(4..10) != Some(&self.wifi_mac.link.station().unwrap().cfg.mac[..]);
+        words[0] = (rssi as u8 as u32)
+            | if to_ap {
+                1 << 29
+            } else {
+                1 << 28 | if group { 0 } else { 1 << 29 }
+            };
         words[3] = now_us as u32;
         words[5] = 0xa6;
         words[14] = (frame.len() as u32 + 4) & 0x3fff;

@@ -183,6 +183,14 @@ impl<R: Revision> Soc for Esp32p4<R> {
             CoreState::Reset
         }
     }
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        if bus.deep_sleep {
+            // The HP domain is off: park both cores until a wake source reboots the chip.
+            for core in cores {
+                core.waiting = true;
+            }
+        }
+    }
 }
 
 impl esp_soc::SocBus for SocBus {
@@ -283,6 +291,10 @@ impl esp_soc::SocBus for SocBus {
         p.lp = old.lp;
         p.lp.sw_reset = false;
         p.lp.reset_cause = cause;
+        // The PMU keeps the wake cause the boot code reads after a deep sleep.
+        p.pmu = old.pmu;
+        self.woke_from_deep_sleep = false;
+        self.deep_sleep = false;
         // ASSIST_DEBUG's PDEBUGPC: the requesting core at its reset store, the other where it was;
         // core 1 still held in reset records nothing (silicon prints no `Core1 Saved PC` then)
         let request = self.reset_request.take();
@@ -342,6 +354,9 @@ impl esp_soc::SocBus for SocBus {
     fn reset_cause(&self) -> u32 {
         self.periph.lp.reset_cause
     }
+    fn woke_from_deep_sleep(&self) -> bool {
+        self.woke_from_deep_sleep
+    }
     fn last_fault(&self) -> Option<(u32, bool)> {
         self.last_fault
     }
@@ -369,6 +384,8 @@ impl esp_soc::SocBus for SocBus {
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.g.set_input(pin, level);
+        self.ext1_wake();
+        self.gpio_wake();
         if let Some(ev) = &mut self.gpio_events {
             ev.push((self.cycles, pin, level));
         }

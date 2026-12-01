@@ -53,6 +53,10 @@ pub struct SocBus {
     pub gpio_events: Option<Vec<(u64, u8, bool)>>,
     pub debug: esp_soc::DebugFlags,
     board_edges: bool,
+    /// PMU deep sleep: the HP domain is off and only the LP domain runs.
+    pub(crate) deep_sleep: bool,
+    /// The pending reset is a deep-sleep wake; the adapter reboots and runs on.
+    pub(crate) woke_from_deep_sleep: bool,
 }
 
 impl SocBus {
@@ -100,6 +104,8 @@ impl SocBus {
             gpio_events: None,
             debug: Default::default(),
             board_edges: false,
+            deep_sleep: false,
+            woke_from_deep_sleep: false,
         }
     }
 
@@ -246,6 +252,9 @@ impl SocBus {
         let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
         let old_drive = (self.periph.gpio.enable, self.periph.gpio.out);
         self.periph.write32(a, v);
+        if std::mem::take(&mut self.periph.pmu.sleep_req) {
+            self.enter_deep_sleep();
+        }
         if matches!(a & !0xfff, 0x6009_0000 | 0x6009_1000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(
                 self.cycles,
@@ -499,7 +508,8 @@ impl SocBus {
             return;
         }
         let desc = mac.addr(mac.rx_next);
-        let log = mac.link.ap().is_some_and(|ap| ap.log);
+        let log =
+            mac.link.ap().is_some_and(|ap| ap.log) || mac.link.station().is_some_and(|s| s.log);
         let (dw0, buf, next) = (
             self.sram32(desc),
             self.sram32(desc.wrapping_add(4)),
@@ -514,7 +524,15 @@ impl SocBus {
         let group = frame.len() >= 5 && frame[4] & 1 == 1;
         let mut words = [0u32; RX_CTRL / 4];
         let rssi = self.periph.wifi_mac.link.rx_meta(frame).1;
-        words[0] = (rssi as u8 as u32) | 1 << 28 | if group { 0 } else { 1 << 29 }; // rssi (-40 dBm for the access point), 1 Mbps legacy; match 0, and match 1 for our own address
+        let to_ap = self.periph.wifi_mac.link.station().is_some()
+            && !group
+            && frame.get(4..10) != Some(&self.periph.wifi_mac.link.station().unwrap().cfg.mac[..]);
+        words[0] = (rssi as u8 as u32)
+            | if to_ap {
+                1 << 29
+            } else {
+                1 << 28 | if group { 0 } else { 1 << 29 }
+            };
         words[3] = now_us as u32; // timestamp
         words[5] = 0xa6; // noise floor -90 dBm
         words[21] = (frame.len() as u32 + 4) & 0x3fff; // byte 84: the frame's length with its FCS
@@ -932,7 +950,7 @@ impl SocBus {
         if !self.periph.wifi_mac.tx_pending.is_empty() {
             self.wifi_tx_step();
         }
-        if self.periph.wifi_mac.link.ap().is_some() {
+        if self.periph.wifi_mac.link.air_attached() {
             self.wifi_air_step();
             let now_us = self.now_us();
             self.periph.wifi_mac.link.net_step(now_us);
@@ -1055,6 +1073,10 @@ impl Bus for SocBus {
             self.irq_dirty = true;
         }
         self.devices(cycles);
+        if self.deep_sleep {
+            self.timer_wake();
+            self.gpio_wake();
+        }
         u32::from(self.irq_dirty)
     }
     #[inline(always)]

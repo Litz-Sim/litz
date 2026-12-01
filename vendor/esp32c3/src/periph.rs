@@ -383,7 +383,7 @@ impl Peripherals {
                 // BT_LPCK_DIV_FRAC reset: SEL_8M=1, DIV_A=1, DIV_B=1.
                 // Guest read/modify/write snapshots checked on C3 rev v0.3.
                 s.ram.write(0x24, 0x0200_1001);
-                s
+                s.with_mem_crc(0x48)
             },
             extmem: Extmem::new(),
             intc: Intc::new(),
@@ -556,7 +556,7 @@ impl Peripherals {
             || self.spi_exec
             || self.aes.dma_pending
             || !self.wifi.tx_pending.is_empty()
-            || self.wifi.link.ap().is_some()
+            || self.wifi.link.air_attached()
             || self.i2s_rx;
     }
 

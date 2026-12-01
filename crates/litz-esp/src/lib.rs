@@ -663,6 +663,18 @@ pub mod backend {
             self.machine.bus.attach_wifi(ap, None)
         }
 
+        /// Put a virtual station on the air the chip's radio hears, to join
+        /// the guest's own access point. `spec` is
+        /// `ssid=NAME[,psk=PASS][,mac=xx:xx:xx:xx:xx:xx]`. The station follows
+        /// the guest's beacons, authenticates and associates, takes the
+        /// supplicant's side of the WPA2 handshake and takes a lease from the
+        /// guest's DHCP server. It replaces the virtual access point: AP+STA is
+        /// not modelled.
+        pub fn attach_station(&mut self, spec: &str) -> Result<(), String> {
+            let cfg = esp_soc::wifi::sta::StaConfig::parse(spec)?;
+            self.machine.bus.attach_wifi_station(cfg)
+        }
+
         /// Put a whole simulated network on the air: the joinable access points,
         /// the networks a scan should see, and a router that answers TCP and UDP
         /// without a host socket.
@@ -2094,6 +2106,15 @@ pub mod backend {
             let stop = match EspChip::run(self, budget_cycles) {
                 esp_soc::Stop::MaxInsns => litz_board::Stop::Budget,
                 esp_soc::Stop::Halted => litz_board::Stop::Halted,
+                esp_soc::Stop::SwReset if self.machine.bus.woke_from_deep_sleep() => {
+                    // A deep-sleep wake is a reboot, not the end of the run: the
+                    // firmware that follows the wake has to execute.
+                    if self.boot_after_power().is_err() {
+                        litz_board::Stop::Trap
+                    } else {
+                        litz_board::Stop::Budget
+                    }
+                }
                 esp_soc::Stop::SwReset => litz_board::Stop::Reset,
                 esp_soc::Stop::Breakpoint(pc) => litz_board::Stop::Breakpoint(pc),
                 _ => litz_board::Stop::Idle,

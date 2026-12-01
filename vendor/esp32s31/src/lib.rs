@@ -32,6 +32,7 @@ pub mod rtc_calibration;
 pub mod rtc_timer;
 pub mod rtc_wdt;
 pub mod sha;
+mod sleep;
 pub mod soc;
 pub mod spi_nand;
 pub mod startup_clocks;

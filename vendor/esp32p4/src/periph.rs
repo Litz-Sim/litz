@@ -455,6 +455,74 @@ impl Device for LpAon {
     }
 }
 
+/// PMU (0x50115000). Deep sleep is entered at SLP_WAKEUP_CNTL0.SLEEP_REQ and the wake
+/// sources are enabled in SLP_WAKEUP_CNTL2.WAKEUP_ENA, one bit per source
+/// (components/soc/esp32p4/register/hw_ver1/soc/pmu_reg.h:2338, 2369, 2481). The wake cause
+/// the boot code reads survives the reset; so do the EXT1 selection, level and status.
+pub struct Pmu {
+    pub ram: RegRam,
+    /// PMU_SLP_WAKEUP_CNTL0.SLEEP_REQ was set and the bus has not entered sleep yet.
+    pub sleep_req: bool,
+    /// PMU_SLP_WAKEUP_CNTL2.WAKEUP_ENA.
+    pub wakeup_ena: u32,
+    /// PMU_SLP_WAKEUP_STATUS0.WAKEUP_CAUSE, kept across the wake reboot.
+    pub wake_cause: u32,
+}
+impl Default for Pmu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Pmu {
+    pub fn new() -> Self {
+        Pmu {
+            ram: RegRam::new(),
+            sleep_req: false,
+            wakeup_ena: 0,
+            wake_cause: 0,
+        }
+    }
+    pub fn read(&self, off: u32) -> u32 {
+        match off {
+            0x120 => self.ram.read(off) & !(1 << 31), // SLEEP_REQ is write-only
+            0x128 => self.wakeup_ena,
+            0x144 => self.wake_cause,
+            _ => self.ram.read(off),
+        }
+    }
+    pub fn write(&mut self, off: u32, v: u32) {
+        match off {
+            0x120 => {
+                if v & (1 << 31) != 0 {
+                    self.sleep_req = true;
+                }
+                self.ram.write(off, v & !(1 << 31));
+            }
+            0x128 => {
+                self.wakeup_ena = v;
+                self.ram.write(off, v);
+            }
+            // EXT_WAKEUP_CNTL.STATUS_CLR is bit 30 and clears the EXT1 status.
+            0x1f4 => {
+                if v & (1 << 30) != 0 {
+                    self.ram.write(0x1f0, 0);
+                }
+                self.ram.write(off, v & !(1 << 30));
+            }
+            _ => self.ram.write(off, v),
+        }
+    }
+}
+impl Device for Pmu {
+    fn read(&mut self, off: u32) -> u32 {
+        Pmu::read(self, off)
+    }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        Pmu::write(self, off, v);
+        WriteEffect::NONE
+    }
+}
+
 /// The analog I2C master (I2C_ANA_MST, 0x50124000): the regi2c path to the PLL, bias and SAR
 /// trim registers, a CTRL word per host — [7:0] block, [15:8] register, [23:16] data, [24]
 /// write, [25] busy. A transfer completes at once; written values read back per (block,
@@ -869,6 +937,7 @@ pub struct Peripherals {
     pub hp_sys: HpSys,
     pub hp_clkrst: HpClkRst,
     pub lp: LpAon,
+    pub pmu: Pmu,
     pub ana_mst: AnaMst,
     /// GPSPI2 (0x500D0000): the shared model, the C6's register map
     pub spi2: GpSpi,
@@ -944,6 +1013,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x50110 "LP_SYS" (lp) => [];
     0x50111 "LP_CLKRST" alias (lp) delta 0x1000 => [];
     0x50112 "LP_TIMER" alias (lp) delta 0x2000 => [];
+    0x50115 "PMU" (pmu) => [];
     0x50124 "I2C_ANA_MST" (ana_mst) => [];
     0x5012d "EFUSE" (efuse) => [];
 }
@@ -1025,6 +1095,7 @@ impl Peripherals {
             hp_sys: HpSys::default(),
             hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(),
+            pmu: Pmu::new(),
             ana_mst: AnaMst::default(),
             assist_debug: AssistDebug::default(),
             rng: Rng::new(),

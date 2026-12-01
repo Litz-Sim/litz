@@ -5,6 +5,7 @@ pub mod i2c;
 pub mod memory_cost_model;
 pub mod periph;
 pub mod rough_memory;
+mod sleep;
 pub mod soc;
 pub mod timing;
 pub use approximate_timing::{

@@ -46,6 +46,14 @@ impl Soc for C6 {
     fn irqs(bus: &SocBus, out: &mut [Option<u32>]) {
         out[0] = bus.periph.intc.lines.pending();
     }
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        if bus.deep_sleep {
+            // The HP domain is off: park the core until the PMU wakes the chip.
+            for core in cores {
+                core.waiting = true;
+            }
+        }
+    }
 }
 
 impl esp_soc::SocBus for SocBus {
@@ -97,6 +105,15 @@ impl esp_soc::SocBus for SocBus {
     ) -> Result<(), String> {
         self.periph.wifi_mac.link.attach_new(cfg, nat, &self.debug);
         Ok(())
+    }
+    /// The C6 in AP mode: its own Wi-Fi library puts beacons and management
+    /// replies through the MAC's TX queues, the same path the station uses.
+    fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
+        let log = self.debug.has("wifi-frames");
+        self.periph
+            .wifi_mac
+            .link
+            .attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))
     }
     fn wifi_nearby(
         &mut self,
@@ -235,6 +252,10 @@ impl esp_soc::SocBus for SocBus {
         p.lpsys = old.lpsys;
         p.lpsys.sw_reset = false;
         p.lpsys.reset_cause = cause;
+        // The PMU keeps the wake cause the firmware reads after deep sleep.
+        p.pmu = old.pmu;
+        self.woke_from_deep_sleep = false;
+        self.deep_sleep = false;
         p.assist_debug.saved_pc = old.misc.cur_pc; // where the core was when the reset took effect
                                                    // The flash chip is on the board, not in the chip: its JEDEC capacity survives a reset.
         p.spi0.0.jedec = old.spi0.0.jedec;
@@ -262,6 +283,9 @@ impl esp_soc::SocBus for SocBus {
     }
     fn reset_cause(&self) -> u32 {
         self.periph.lpsys.reset_cause
+    }
+    fn woke_from_deep_sleep(&self) -> bool {
+        self.woke_from_deep_sleep
     }
     fn last_fault(&self) -> Option<(u32, bool)> {
         self.last_fault
@@ -309,6 +333,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.set_input(pin, level);
+        self.gpio_wake();
         if let Some(ev) = &mut self.gpio_events {
             ev.push((self.cycles, pin, level));
         }

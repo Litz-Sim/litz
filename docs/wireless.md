@@ -80,6 +80,30 @@ What the router answers:
 
 The TLS handshake takes its randomness from a ChaCha20 generator seeded at compile time, so two runs of the same firmware produce identical records, and the same bytes appear in a native run and a wasm host. A guest trusts the server by loading `ca.pem`.
 
+## The guest as an access point
+
+The model also runs the guest in AP mode. There the chip is the access point and a virtual station takes the client's side: it follows the guest's beacons, completes open-system authentication and association, answers the WPA2-PSK four-way handshake as the supplicant, and takes a lease from the DHCP server the guest's own firmware runs. Nothing in that path is `litz-net`; the firmware under test supplies the beacons, management replies and DHCP answers.
+
+Configure it with `[sim] wifi_sta`, or `--wifi-sta SPEC` for one run:
+
+```toml
+[sim]
+wifi_sta = "ssid=litz-ap,psk=litz-pass"
+```
+
+`ssid` is the network the guest advertises. `psk` is the passphrase the virtual station offers; absent means an open network. `mac` sets the station's address, default `02:53:54:41:00:01`. `examples/micropython-softap` starts `network.WLAN(network.AP_IF)` on a classic ESP32 and prints the station and its address once it joins:
+
+```python
+ap = network.WLAN(network.AP_IF)
+ap.active(True)
+ap.config(essid="litz-ap", password="litz-pass", authmode=network.AUTH_WPA2_PSK)
+print(ap.status("stations"))
+```
+
+`LITZ_ROM_DIR=build/micropython litz test examples/micropython-softap` runs it, after `tools/fetch-micropython.sh`. The same model works on the ESP32-C3, S3 and C6, all exercised by `crates/litz-cli/tests/softap.rs` with the official MicroPython images. The ESP32-P4 has no Wi-Fi radio. The ESP32-S31 has the Wi-Fi MAC model but no AP-mode firmware in the tree, so its AP path is not covered end to end.
+
+The guest is either a station or an access point in one run: `wifi_sta` beside `wifi` (or a `litz-wifi-router` part) is refused, because AP+STA is not modelled. One virtual station is attached at a time. Probe requests are not sent, so a hidden SSID is not found; leases are not renewed; and keep-alive frames are not sent, so a guest that idles its stations out will disassociate the virtual one, which then rejoins. `--pcap-eth` records the Ethernet frames the guest carries; `--pcap` needs the virtual network and is refused here. `--pcap-air` works and records the beacons, authentication and association exchanges.
+
 ## Capturing the traffic
 
 `--pcap FILE` writes every exchange the router answered as a nanosecond pcap: synthetic Ethernet II frames carrying IPv4, TCP, UDP and DNS, timestamped from simulated time. TLS records appear as ciphertext. The capture belongs to the network, not the backend, so an ESP32, a C6 and a wasm MCU produce the same bytes for the same firmware, and two runs produce byte-identical files.

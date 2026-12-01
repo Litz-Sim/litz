@@ -76,6 +76,8 @@ pub struct SocBus {
     pub(crate) pins_active: bool,
     pub ble: esp_soc::ble::vhci::Ble,
     pub(crate) deep_sleep: bool,
+    /// The pending reset is a deep-sleep wake; the adapter reboots and runs on.
+    pub(crate) woke_from_deep_sleep: bool,
     // One allocation shared by CPU translation and the command adapter (no flat CPU window).
     pub(crate) psram: Vec<u8>,
 }
@@ -105,6 +107,7 @@ impl SocBus {
             pins_active: false,
             ble: Default::default(),
             deep_sleep: false,
+            woke_from_deep_sleep: false,
             psram: Vec::new(),
         }
     }
@@ -451,6 +454,7 @@ impl SocBus {
         for edge in self.board.take_edges() {
             self.periph.gpio.set_input(edge.pin, edge.level);
             self.ext0_wake();
+            self.ext1_wake();
             self.irq_dirty = true;
             if let Some(events) = &mut self.gpio_events {
                 events.push((edge.cycle, edge.pin, edge.level));

@@ -228,6 +228,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.deep_sleep = false;
+        self.woke_from_deep_sleep = false;
         self.reset_psram();
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset();
@@ -269,6 +270,9 @@ impl esp_soc::SocBus for SocBus {
     }
     fn reset_cause(&self) -> u32 {
         self.periph.rtc.0.reset_cause
+    }
+    fn woke_from_deep_sleep(&self) -> bool {
+        self.woke_from_deep_sleep
     }
     fn last_fault(&self) -> Option<(u32, bool)> {
         self.last_fault
@@ -320,6 +324,7 @@ impl esp_soc::SocBus for SocBus {
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.periph.gpio.set_input(pin, level);
         self.ext0_wake();
+        self.ext1_wake();
         self.irq_dirty = true;
         if let Some(ev) = &mut self.gpio_events {
             ev.push((self.cycles, pin, level));
@@ -338,7 +343,9 @@ impl esp_soc::SocBus for SocBus {
         self.periph.adc.analog.set(pin, src);
     }
     fn set_touch_input(&mut self, pin: u8, touched: bool) {
-        self.periph.adc.set_touch_input(pin, touched);
+        if self.periph.adc.set_touch_input(pin, touched) {
+            self.touch_wake();
+        }
     }
     fn has_touch_pad(&self, pin: u8) -> bool {
         crate::adc::touch_pin(pin)

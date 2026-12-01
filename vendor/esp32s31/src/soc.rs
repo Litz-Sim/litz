@@ -111,6 +111,15 @@ impl Soc for S31 {
             CoreState::Reset
         }
     }
+
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        if bus.deep_sleep {
+            // The HP domain is off: park both cores until a wake source reboots the chip.
+            for core in cores {
+                core.waiting = true;
+            }
+        }
+    }
 }
 
 /// Machine-facing bus: flash + Misc + cycle/IRQ bookkeeping around the existing `S31Bus`.
@@ -146,6 +155,10 @@ pub struct SocBus {
     /// What the machine last presented to each core (`Soc::irqs` after `refresh_irq`), until a
     /// core reset drops it.
     presented: Option<[Option<u32>; 2]>,
+    /// the HP domain is powered down: both cores wait for a wake source
+    pub(crate) deep_sleep: bool,
+    /// the chip woke from deep sleep and its boot code has yet to read the wake cause
+    pub(crate) woke_from_deep_sleep: bool,
 }
 
 /// Explicit board-level inputs needed to run an IDF v6.1 image from the mask ROM. None of
@@ -325,6 +338,8 @@ impl SocBus {
             board_inputs: None,
             pin_levels: !0,
             ledc_pins: 0,
+            deep_sleep: false,
+            woke_from_deep_sleep: false,
         }
     }
 
@@ -623,7 +638,7 @@ impl SocBus {
             self.inner.wifi_tx_step(now_us, frames);
             self.irq_dirty = true;
         }
-        if self.inner.wifi_mac.link.ap().is_some() {
+        if self.inner.wifi_mac.link.air_attached() {
             if self.inner.wifi_air_step(now_us) {
                 self.irq_dirty = true;
             }
@@ -783,6 +798,15 @@ impl esp_soc::SocBus for SocBus {
         self.inner.wifi_mac.link.attach_new(cfg, nat, &self.debug);
         Ok(())
     }
+    /// The S31 in AP mode. The virtual station is chip-independent; the
+    /// guest's own Wi-Fi library supplies the beacons and management replies.
+    fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
+        let log = self.debug.has("wifi-frames");
+        self.inner
+            .wifi_mac
+            .link
+            .attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))
+    }
     /// The host on the other end of the high-speed USB-OTG port (DR_REG_USB_OTGHS_BASE).
     fn attach_usb_host(&mut self, timing: esp_periph::usb_otg::UsbTiming) -> Result<(), String> {
         let now = self.cycles;
@@ -872,6 +896,7 @@ impl esp_soc::SocBus for SocBus {
 
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         let cause = self.reset_cause;
+        let wake = self.woke_from_deep_sleep;
         let efuse = self.inner.periph.efuse.clone();
         let strap = self.inner.pads.strap;
         let usb_attached = true;
@@ -882,6 +907,15 @@ impl esp_soc::SocBus for SocBus {
         inner.pads.strap = strap;
         inner.periph.usb.attach_host(usb_attached);
         inner.spi2.log = self.inner.spi2.log;
+        if wake {
+            // The LP domain is not reset by a deep-sleep core reset: LP SRAM, the LP
+            // scratch registers, the RTC clock and the PMU's wake cause survive.
+            inner.lp = std::mem::take(&mut self.inner.lp);
+            inner.lp_store = self.inner.lp_store;
+            inner.rtc_timer = std::mem::take(&mut self.inner.rtc_timer);
+            inner.power.policy = std::mem::take(&mut self.inner.power.policy);
+            inner.power.policy.sleep_req = false;
+        }
         // Publish the cause the ROM reads (HPCOREn_RESET_CAUSE[6:1]).
         inner.interrupts.reset_cause = [cause << 1; 2];
         // Non-volatile across a chip reset: NOR contents (with guest writes), mask ROM, PCB.
@@ -906,6 +940,8 @@ impl esp_soc::SocBus for SocBus {
         self.misc.log_unknown = log_unknown;
         self.misc.log_all = log_all;
         self.sw_reset = false;
+        self.deep_sleep = false;
+        self.woke_from_deep_sleep = false;
         self.irq_dirty = true;
         self.dev_dirty = true;
         self.presented = None;
@@ -924,6 +960,10 @@ impl esp_soc::SocBus for SocBus {
 
     fn reset_cause(&self) -> u32 {
         self.reset_cause
+    }
+
+    fn woke_from_deep_sleep(&self) -> bool {
+        self.woke_from_deep_sleep
     }
 
     fn last_fault(&self) -> Option<(u32, bool)> {
@@ -966,6 +1006,7 @@ impl esp_soc::SocBus for SocBus {
 
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         let _ = self.inner.pads.set_input(pin as usize, Some(level));
+        self.ext1_wake();
         if let Some(ev) = &mut self.gpio_events {
             ev.push((self.cycles, pin, level));
         }
@@ -1184,6 +1225,9 @@ impl Bus for SocBus {
                 Ok(())
             }
             Ok(()) => {
+                if std::mem::take(&mut self.inner.power.policy.sleep_req) {
+                    self.enter_deep_sleep();
+                }
                 self.deliver_board_events(a);
                 self.irq_dirty = true;
                 self.dev_dirty = true;
@@ -1286,6 +1330,10 @@ impl Bus for SocBus {
         self.inner
             .rtc_timer
             .advance_cpu_cycles(cycles as u64, hz, self.inner.clocks.rtc_slow_hz());
+        if self.deep_sleep {
+            self.timer_wake();
+            self.ext1_wake();
+        }
         self.inner.check_psram_fetch();
         let source = self
             .inner

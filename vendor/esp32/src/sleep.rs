@@ -34,6 +34,8 @@ impl SocBus {
         }
         self.deep_sleep = true;
         self.ext0_wake();
+        self.ext1_wake();
+        self.touch_wake();
         self.timer_wake();
     }
 
@@ -51,6 +53,7 @@ impl SocBus {
         rtc.ram.write(0x18, rtc.ram.read(0x18) & !(1 << 31));
         rtc.reset_cause = 5; // esp_rom/esp32/include/esp32/rom/rtc.h DEEPSLEEP_RESET
         rtc.sw_reset = true;
+        self.woke_from_deep_sleep = true;
         self.irq_dirty = true;
     }
 
@@ -65,9 +68,7 @@ impl SocBus {
         if rtc.ram.read(0x34) & (1 << 11) == 0 {
             return;
         }
-        let pwc = rtc.ram.read(0x80);
-        // RTC peripheral domain must be powered (PWC PD_EN/FORCE_PU/FORCE_PD).
-        if pwc & (1 << 18) != 0 || pwc & (1 << 20) != 0 && pwc & (1 << 19) == 0 {
+        if !Self::rtc_domain_powered(rtc) {
             return;
         }
         let Some(pin) = self.periph.adc.ext0_pad() else {
@@ -81,12 +82,73 @@ impl SocBus {
         // An already active EXT0 level therefore immediately wakes, not SLP_REJECT.
         self.wake(1);
     }
+
+    /// EXT1: a mask of RTC pads wakes on any selected pad at the wrong level
+    /// (`EXT_WAKEUP1_LV` low) or on all selected pads high (`LV` high).
+    /// rtc_cntl_reg.h:1951-1971; soc/rtc.h RTC_EXT1_TRIG_EN.
+    pub(crate) fn ext1_wake(&mut self) {
+        if !self.deep_sleep {
+            return;
+        }
+        let rtc = &mut self.periph.rtc.0;
+        if rtc.ram.read(0x34) & (1 << 12) == 0 {
+            return;
+        }
+        if !Self::rtc_domain_powered(rtc) {
+            return;
+        }
+        let sel = (rtc.ram.read(0xcc) & 0x3ffff) as u64;
+        if sel == 0 {
+            return;
+        }
+        let high = rtc.ram.read(0x60) & (1 << 31) != 0; // EXT_WAKEUP1_LV
+        let inputs = self.periph.gpio.gpio.input;
+        let status = if high {
+            if inputs & sel != sel {
+                return;
+            }
+            sel
+        } else {
+            let low = !inputs & sel;
+            if low == 0 {
+                return;
+            }
+            low
+        };
+        rtc.ram.write(0xd0, status as u32); // EXT_WAKEUP1_STATUS
+        self.wake(1 << 1);
+    }
+
+    /// Touch pads wake while a pad is being touched. The FSM, threshold and
+    /// debounce are not simulated: `set_touch_input` is the touch event, the
+    /// same level-style approximation EXT0 uses. soc/rtc.h RTC_TOUCH_TRIG_EN.
+    pub(crate) fn touch_wake(&mut self) {
+        if !self.deep_sleep {
+            return;
+        }
+        let rtc = &mut self.periph.rtc.0;
+        if rtc.ram.read(0x34) & (1 << 13) == 0 {
+            return;
+        }
+        if !Self::rtc_domain_powered(rtc) || !self.periph.adc.any_touch() {
+            return;
+        }
+        self.wake(1 << 2);
+    }
+
+    /// PWC RTC-domain power: PD_EN/FORCE_PU/FORCE_PD = 18/20/19
+    /// (`rtc_cntl_reg.h`). A powered-down RTC domain cannot watch its pads.
+    fn rtc_domain_powered(rtc: &esp_periph::RtcCntl) -> bool {
+        let pwc = rtc.ram.read(0x80);
+        pwc & (1 << 18) == 0 && (pwc & (1 << 20) == 0 || pwc & (1 << 19) != 0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use emu_core::Bus as _;
+    use esp_soc::SocBus as _;
 
     fn asleep_with_alarm_at(b: &mut SocBus, target: u64) {
         b.write32(0x3ff4_8004, target as u32).unwrap(); // RTC_CNTL_SLP_TIMER0_REG
@@ -184,6 +246,58 @@ mod tests {
             1 << (11 + 3) | 1 << 3,
             "WAKEUP_ENA kept, WAKEUP_CAUSE timer"
         );
+    }
+
+    #[test]
+    fn ext1_wakes_on_any_selected_pad_at_the_low_level() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.write32(0x3ff4_8038, 1 << (11 + 1)).unwrap(); // WAKEUP_ENA: RTC_EXT1_TRIG_EN
+        b.write32(0x3ff4_80cc, 0b101).unwrap(); // EXT_WAKEUP1_SEL: GPIO0 | GPIO2
+        b.gpio_set_input(0, true);
+        b.gpio_set_input(2, true);
+        b.write32(0x3ff4_8084, 1 << 31).unwrap();
+        b.write32(0x3ff4_8018, 1 << 31).unwrap();
+        assert!(b.deep_sleep);
+        assert!(!b.periph.rtc.0.sw_reset, "both pads still high");
+        b.gpio_set_input(2, false);
+        assert!(b.periph.rtc.0.sw_reset);
+        assert_eq!(b.read32(0x3ff4_8038).unwrap() & 0x7ff, 1 << 1);
+        assert_eq!(
+            b.read32(0x3ff4_80d0).unwrap() & 0b101,
+            0b100,
+            "EXT_WAKEUP1_STATUS names the pad that woke the chip"
+        );
+    }
+
+    #[test]
+    fn ext1_at_the_high_level_needs_every_selected_pad() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.write32(0x3ff4_8038, 1 << (11 + 1)).unwrap();
+        b.write32(0x3ff4_80cc, 0b101).unwrap();
+        b.write32(0x3ff4_8060, 1 << 31).unwrap(); // EXT_WAKEUP1_LV: high
+        b.gpio_set_input(0, false);
+        b.gpio_set_input(2, false);
+        b.write32(0x3ff4_8084, 1 << 31).unwrap();
+        b.write32(0x3ff4_8018, 1 << 31).unwrap();
+        assert!(b.deep_sleep, "both pads low: no wake at entry");
+        b.gpio_set_input(0, true);
+        assert!(!b.periph.rtc.0.sw_reset, "GPIO2 is still low");
+        b.gpio_set_input(2, true);
+        assert!(b.periph.rtc.0.sw_reset);
+        assert_eq!(b.read32(0x3ff4_8038).unwrap() & 0x7ff, 1 << 1);
+    }
+
+    #[test]
+    fn a_touched_pad_wakes_with_the_touch_cause() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.write32(0x3ff4_8038, 1 << (11 + 2)).unwrap(); // RTC_TOUCH_TRIG_EN
+        b.write32(0x3ff4_8084, 1 << 31).unwrap();
+        b.write32(0x3ff4_8018, 1 << 31).unwrap();
+        assert!(b.deep_sleep);
+        assert!(!b.periph.rtc.0.sw_reset);
+        b.set_touch_input(4, true);
+        assert!(b.periph.rtc.0.sw_reset);
+        assert_eq!(b.read32(0x3ff4_8038).unwrap() & 0x7ff, 1 << 2);
     }
 
     #[test]

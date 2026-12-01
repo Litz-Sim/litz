@@ -88,11 +88,18 @@ cargo run -p litz-cli -- test examples/sn76489
 cargo run -p litz-cli -- test examples/ym2610
 ```
 
-`micropython-esp32`, `micropython-s3`, `micropython-c3` and `micropython-c6` boot pinned MicroPython images, paste `main.py` over the REPL and assert on the LED. The images and the mask ROMs they need are not vendored; fetch them once:
+`micropython-esp32`, `micropython-s3`, `micropython-c3` and `micropython-c6` boot pinned MicroPython images, paste `main.py` over the REPL and assert on the LED. The images and the mask ROMs they need are not vendored; fetch them once. They land in one directory, which `LITZ_ROM_DIR` names:
 
 ```sh
 ./tools/fetch-micropython.sh
-cargo run -p litz-cli -- test examples/micropython-esp32
+LITZ_ROM_DIR=build/micropython cargo run -p litz-cli -- test examples/micropython-esp32
+```
+
+`micropython-softap` turns the board around: the guest starts `network.WLAN(network.AP_IF)`, and the virtual station of `[sim] wifi_sta` joins it, authenticates and takes a lease from the guest's DHCP server. It uses the same image:
+
+```sh
+./tools/fetch-micropython.sh
+LITZ_ROM_DIR=build/micropython cargo run -p litz-cli -- test examples/micropython-softap
 ```
 
 `circuitpython` runs the official CircuitPython build for the ESP32-C3-DevKitM-1. It is a different interpreter from MicroPython, not a flag on the same one: it runs its own `code.py` on boot, waits at "Press any key to enter the REPL", brings the Bluetooth controller up before that, and prints over the chip's USB serial/JTAG console. Fetch it once, then run it:

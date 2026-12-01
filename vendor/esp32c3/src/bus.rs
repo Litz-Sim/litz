@@ -58,6 +58,10 @@ pub struct SocBus {
     /// GPIO edges for observers, while one wants them: (cycle, pin, level)
     pub gpio_events: Option<Vec<(u64, u8, bool)>>,
     pub debug: esp_soc::DebugFlags,
+    /// RTC deep sleep: the digital domain is off and only the RTC timer runs.
+    pub(crate) deep_sleep: bool,
+    /// The pending reset is a deep-sleep wake; the adapter reboots and runs on.
+    pub(crate) woke_from_deep_sleep: bool,
 }
 
 impl SocBus {
@@ -82,6 +86,8 @@ impl SocBus {
             uart_busy: false,
             gpio_events: None,
             debug: Default::default(),
+            deep_sleep: false,
+            woke_from_deep_sleep: false,
         }
     }
 
@@ -134,6 +140,9 @@ impl SocBus {
                 &mut self.gpio_events,
                 self.cycles,
             );
+            if self.deep_sleep {
+                self.gpio_wake();
+            }
         }
         if (MMU_TABLE..MMU_TABLE + (MMU_ENTRIES as u32) * 4).contains(&addr) {
             return self.mmu[((addr - MMU_TABLE) >> 2) as usize];
@@ -217,6 +226,9 @@ impl SocBus {
         // Reuse the peripheral's pin-block classification; only those blocks start or stop I2C/RMT.
         if self.periph.write32(a, v) {
             self.pins_active = self.pins_active();
+        }
+        if a == crate::sleep::RTC_BASE + crate::sleep::STATE0 && self.sleep_enabled() {
+            self.enter_deep_sleep();
         }
         if matches!(a & !0xfff, 0x6000_4000 | 0x6000_9000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(
@@ -597,13 +609,23 @@ impl SocBus {
         let (chan, rssi, log) = {
             let link = &self.periph.wifi.link;
             let (c, r) = link.rx_meta(frame);
-            (c as u32, r, link.ap().unwrap().log)
+            let log = link
+                .ap()
+                .map_or_else(|| link.station().is_some_and(|s| s.log), |ap| ap.log);
+            (c as u32, r, log)
         };
         let mut b = Vec::with_capacity(total);
         let bcast = frame.len() >= 5 && frame[4] & 1 == 1;
-        // filter-match nibble: bit 28 is the "accepted by the address filter" bit the blob's RX path
-        // requires in the C3 blob; inherited from the S3 model, not measured on C3 silicon.
-        let fm = if bcast {
+        // A frame addressed to the guest's own access point belongs to interface 1
+        // (bit 29 alone), the way the classic MAC flags it; anything else keeps the
+        // station interface's flags. With no virtual station every frame is the
+        // station's, so the old flags stay byte for byte.
+        let to_ap = self.periph.wifi.link.station().is_some()
+            && !bcast
+            && frame.get(4..10) != Some(&self.periph.wifi.link.station().unwrap().cfg.mac[..]);
+        let fm = if to_ap {
+            1u32 << 29
+        } else if bcast {
             1u32 << 28
         } else {
             (1u32 << 28) | (1u32 << 29)
@@ -773,7 +795,7 @@ impl SocBus {
         if !self.periph.wifi.tx_pending.is_empty() {
             self.wifi_tx_step();
         }
-        if self.periph.wifi.link.ap().is_some() {
+        if self.periph.wifi.link.air_attached() {
             self.wifi_air_step();
             let now_us = self.now_us();
             self.periph.wifi.link.net_step(now_us);
@@ -937,6 +959,12 @@ impl Bus for SocBus {
         self.cycles += cycles as u64;
         if self.uart_busy && self.ena_latency.tick(cycles as u64) {
             self.irq_dirty = true;
+        }
+        if self.deep_sleep {
+            self.devices(cycles);
+            self.timer_wake();
+            self.gpio_wake();
+            return u32::from(self.irq_dirty);
         }
         if self.pins_active {
             return self.tick_with_pins(cycles);

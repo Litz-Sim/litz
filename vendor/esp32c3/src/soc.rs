@@ -43,6 +43,15 @@ impl Soc for C3 {
     fn irqs(bus: &SocBus, out: &mut [Option<u32>]) {
         out[0] = bus.periph.intc.lines.pending();
     }
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        if bus.deep_sleep {
+            // The digital domain is off: park the core so no instruction retires
+            // until the RTC wakes the chip or a system reset arrives.
+            for core in cores {
+                core.waiting = true;
+            }
+        }
+    }
 }
 
 impl esp_soc::SocBus for SocBus {
@@ -113,6 +122,18 @@ impl esp_soc::SocBus for SocBus {
         nat: Option<esp_soc::nat::Nat>,
     ) -> Result<(), String> {
         self.periph.wifi.link.attach_new(cfg, nat, &self.debug);
+        self.periph.refresh_work();
+        Ok(())
+    }
+    /// A C3 in AP mode drives the same shared MAC model as the station, and
+    /// libpp puts the guest's beacons and management replies through its TX
+    /// queues, so the virtual station needs no chip-specific code.
+    fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
+        let log = self.debug.has("wifi-frames");
+        self.periph
+            .wifi
+            .link
+            .attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))?;
         self.periph.refresh_work();
         Ok(())
     }
@@ -263,6 +284,15 @@ impl esp_soc::SocBus for SocBus {
         p.misc.log_unknown = old.misc.log_unknown;
         p.usb.connected = old.usb.connected;
         p.rtc.reset_cause = cause;
+        // RTC_CNTL and the RTC slow memory survive a CPU reset. The wake cause
+        // written at +0xf8 is what `esp_sleep_get_wakeup_cause` reads after a
+        // deep-sleep reboot.
+        p.rtc.ram = old.rtc.ram;
+        p.rtc.slow_ticks = old.rtc.slow_ticks;
+        p.rtc.time_latch = old.rtc.time_latch;
+        p.rtc.analog = old.rtc.analog;
+        self.woke_from_deep_sleep = false;
+        self.deep_sleep = false;
         // The flash chip is on the board, not in the chip: its JEDEC capacity survives a reset.
         // (Real silicon reported 4 MB on every boot; without this the emulator re-detected the
         // default 8 MB from the second boot onward.)
@@ -290,6 +320,9 @@ impl esp_soc::SocBus for SocBus {
     }
     fn reset_cause(&self) -> u32 {
         self.periph.rtc.reset_cause
+    }
+    fn woke_from_deep_sleep(&self) -> bool {
+        self.woke_from_deep_sleep
     }
     fn last_fault(&self) -> Option<(u32, bool)> {
         self.last_fault
@@ -337,6 +370,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.set_input(pin, level);
+        self.gpio_wake();
         self.periph.gpio.input_changes.clear();
         if let Some(ev) = &mut self.gpio_events {
             ev.push((self.cycles, pin, level));

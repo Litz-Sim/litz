@@ -4,6 +4,7 @@
 //! Peripheral models are shared with `esp32s3` where the IP is the same (see `periph.rs`).
 pub mod bus;
 pub mod periph;
+mod sleep;
 pub mod soc;
 
 pub use esp_soc::Stop;

@@ -81,6 +81,14 @@ pub struct PmuPolicy {
     applied_func: [u32; 2],
     applied_apb: [u32; 2],
     modem_code: u32,
+    /// SLP_WAKEUP_CNTL0.SLEEP_REQ was written and the bus has not entered sleep yet.
+    pub sleep_req: bool,
+    /// SLP_WAKEUP_STATUS0.WAKEUP_CAUSE, kept across the wake reboot.
+    pub wake_cause: u32,
+    /// EXT_WAKEUP_SEL/LV (21 LP pad bits) and the latched EXT_WAKEUP_STATUS.
+    ext_sel: u32,
+    ext_lv: u32,
+    ext_status: u32,
     pub updates: u64,
     pub dbias_requests: u64,
     pub readonly_write_attempts: u64,
@@ -96,6 +104,11 @@ impl Default for PmuPolicy {
             applied_func: [u32::MAX; 2],
             applied_apb: [u32::MAX; 2],
             modem_code: 0,
+            sleep_req: false,
+            wake_cause: 0,
+            ext_sel: 0,
+            ext_lv: 0,
+            ext_status: 0,
             updates: 0,
             dbias_requests: 0,
             readonly_write_attempts: 0,
@@ -111,7 +124,30 @@ impl PmuPolicy {
     }
     pub fn is_mmio(address: u32) -> bool {
         let off = (address & !3).wrapping_sub(BASE);
-        Self::spec(off).is_some() || matches!(off, 0xf8 | 0xfc | 0x100 | 0x104)
+        Self::spec(off).is_some()
+            || matches!(
+                off,
+                0xf8 | 0xfc | 0x100 | 0x104 | 0x150 | 0x170 | 0x1f0 | 0x1f4 | 0x1f8 | 0x1fc
+            )
+    }
+    /// HP_SLEEP_DIG_POWER.PD_TOP_EN: a deep sleep powers the HP domain down.
+    pub fn deep_sleep_selected(&self) -> bool {
+        self.regs[0x80 / 4] & (1 << 31) != 0
+    }
+    pub fn wakeup_ena(&self) -> u32 {
+        self.regs[0x158 / 4]
+    }
+    pub fn ext1_selection(&self) -> (u32, u32) {
+        (self.ext_sel, self.ext_lv)
+    }
+    pub fn set_ext1_status(&mut self, status: u32) {
+        self.ext_status = status & 0x1f_ffff;
+    }
+    pub fn wake_cause(&self) -> u32 {
+        self.wake_cause
+    }
+    pub fn set_wake_cause(&mut self, cause: u32) {
+        self.wake_cause = cause;
     }
     pub fn psram_enabled(&self) -> bool {
         self.regs[0x1e8 / 4] & (1 << 31) != 0
@@ -127,10 +163,17 @@ impl PmuPolicy {
         if Self::spec(off).is_some() {
             return Ok(self.regs[off as usize / 4]);
         }
-        if matches!(off, 0xf8 | 0xfc | 0x100 | 0x104) {
+        if matches!(off, 0xf8 | 0xfc | 0x100 | 0x104 | 0x150) {
             return Ok(0);
         } // WT commands
-        Err(Fault::Unmapped)
+        match off {
+            0x170 => Ok(self.wake_cause),
+            0x1f0 => Ok(self.ext_lv),
+            0x1f4 => Ok(self.ext_sel),
+            0x1f8 => Ok(self.ext_status),
+            0x1fc => Ok(0),
+            _ => Err(Fault::Unmapped),
+        }
     }
     pub fn write(&mut self, address: u32, value: u32) -> Result<(), Fault> {
         if address & 3 != 0 {
@@ -168,6 +211,20 @@ impl PmuPolicy {
             return Ok(());
         }
         match off {
+            0x150 => {
+                if value & (1 << 31) != 0 {
+                    self.sleep_req = true;
+                }
+            }
+            0x170 => {} // WAKEUP_CAUSE is read-only
+            0x1f0 => self.ext_lv = value & 0x1f_ffff,
+            0x1f4 => self.ext_sel = value & 0x1f_ffff,
+            0x1f8 => {} // WAKEUP_STATUS is read-only
+            0x1fc => {
+                if value & (1 << 30) != 0 {
+                    self.ext_status = 0;
+                }
+            }
             0xfc | 0x100 | 0x104 => {
                 if value & 0x8000_0000 == 0 {
                     return Ok(());
@@ -233,7 +290,9 @@ mod tests {
         assert_eq!(p.write(BASE + 0x13c, 1), Err(Fault::Prohibited));
         assert_eq!(p.write(BASE + 0x13c, 16), Err(Fault::Prohibited));
         assert_eq!(p.read(BASE + 0x13c), Ok(0));
-        assert_eq!(p.read(BASE + 0x150), Err(Fault::Unmapped)); // sleep request is not implemented
+        assert_eq!(p.read(BASE + 0x150), Ok(0)); // SLEEP_REQ is write-only
+        p.write(BASE + 0x150, 1 << 31).unwrap();
+        assert!(p.sleep_req);
     }
     #[test]
     fn bias_readonly_header_fields_and_request_are_not_fake_voltage_completion() {

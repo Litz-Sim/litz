@@ -266,6 +266,66 @@ impl Device for Cache {
     }
 }
 
+/// The PMU at 0x600B_0000: the sleep request, the wake-source enables and the
+/// cause a wake leaves for the freshly booted firmware. Only the registers the
+/// sleep path needs are stateful; the rest is register RAM.
+pub struct Pmu {
+    pub ram: RegRam,
+    /// PMU_SLP_WAKEUP_CNTL0.SLEEP_REQ was set and the bus has not entered sleep yet.
+    pub sleep_req: bool,
+    /// PMU_SLP_WAKEUP_CNTL2.WAKEUP_ENA.
+    pub wakeup_ena: u32,
+    /// PMU_SLP_WAKEUP_STATUS0.WAKEUP_CAUSE, kept across the wake reboot.
+    pub wake_cause: u32,
+}
+impl Default for Pmu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Pmu {
+    pub fn new() -> Self {
+        Pmu {
+            ram: RegRam::new(),
+            sleep_req: false,
+            wakeup_ena: 0,
+            wake_cause: 0,
+        }
+    }
+    pub fn read(&self, off: u32) -> u32 {
+        match off {
+            0x120 => self.ram.read(off) & !(1 << 31), // SLEEP_REQ is write-only
+            0x128 => self.wakeup_ena,
+            0x140 => self.wake_cause,
+            _ => self.ram.read(off),
+        }
+    }
+    pub fn write(&mut self, off: u32, v: u32) {
+        match off {
+            0x120 => {
+                if v & (1 << 31) != 0 {
+                    self.sleep_req = true;
+                }
+                self.ram.write(off, v & !(1 << 31));
+            }
+            0x128 => {
+                self.wakeup_ena = v;
+                self.ram.write(off, v);
+            }
+            _ => self.ram.write(off, v),
+        }
+    }
+}
+impl Device for Pmu {
+    fn read(&mut self, off: u32) -> u32 {
+        Pmu::read(self, off)
+    }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        Pmu::write(self, off, v);
+        WriteEffect::NONE
+    }
+}
+
 /// The always-on LP system blocks, one device: LP_CLKRST at 0x000 (reset cause, CPU reset),
 /// LP_AON at 0x400 (the ten STORE registers, the software-reset bits), LP_WDT at 0x800, LP_TIMER
 /// at 0xc00 (the RTC counter the app reads for wall time). All of it survives a CPU reset.
@@ -546,6 +606,7 @@ pub struct OptionalPeripherals {
 }
 
 pub struct Peripherals {
+    pub pmu: Pmu,
     pub adc: esp_periph::sar_adc::SarAdc,
     pub uart: [Uart; 2],
     pub usb: UsbSerialJtag,
@@ -627,7 +688,8 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0xa3 "IEEE802154" (radio) => [src::ZB_MAC];
     0xa4 "WIFI_MAC" (wifi_mac) => [src::WIFI_MAC];
     0xaf "I2C_ANA_MST" (ana_mst) delta -0x800 @ 0x800..=0xfff => [];
-    // the LP address space: PMU at 0xb0000 is generic; the four LP blocks below are one device
+    // the LP address space: PMU at 0xb0000, the four LP blocks below are one device
+    0xb0 "PMU" (pmu) @ 0x000..=0x3ff => [];
     0xb0 "LP_CLKRST" (lpsys) delta -0x400 @ 0x400..=0x7ff => [];
     0xb0 "EFUSE" (efuse) delta -0x800 @ 0x800..=0xbff => [];
     0xb0 "LP_TIMER" alias (lpsys) @ 0xc00..=0xfff => [];
@@ -677,6 +739,7 @@ impl DeviceSet for Peripherals {
 impl Peripherals {
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
+            pmu: Pmu::new(),
             adc: esp_periph::sar_adc::SarAdc::new(true, CPU_HZ),
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)],
             usb: UsbSerialJtag::new(CPU_HZ),

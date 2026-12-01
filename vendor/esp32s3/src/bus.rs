@@ -116,6 +116,12 @@ pub struct SocBus {
     cache_resource: CacheResource,
     pub(crate) fetch_cache: xtensa_lx7::state::SharedFetchCache,
     board_edges: bool,
+    /// RTC deep sleep: the digital domain is off and only the RTC domain runs.
+    pub(crate) deep_sleep: bool,
+    /// The pending reset is a deep-sleep wake; the adapter reboots and runs on.
+    pub(crate) woke_from_deep_sleep: bool,
+    /// Touch pads held down by the host, for touch wake (pads 1..=14 on the S3).
+    pub(crate) touch_pads: u16,
 }
 
 /// One shared external resource, occupied only by priced fills/writebacks.
@@ -230,6 +236,9 @@ impl SocBus {
             approximate_cache_yield_miss: false,
             cache_resource: CacheResource::default(),
             fetch_cache: xtensa_lx7::state::SharedFetchCache::default(),
+            deep_sleep: false,
+            woke_from_deep_sleep: false,
+            touch_pads: 0,
         };
         let mut b = bus_uninit;
         b.periph.spi0.set_psram_size(psram_size);
@@ -693,6 +702,11 @@ impl SocBus {
                 &mut self.gpio_events,
                 self.cycles,
             );
+            if self.deep_sleep {
+                self.ext0_wake();
+                self.ext1_wake();
+                self.gpio_wake();
+            }
             self.refresh_tick_budget();
         }
         let a = addr & !3;
@@ -821,6 +835,9 @@ impl SocBus {
             self.spi3_pins = self.board.uses_spi_pins().then(|| self.periph.spi3_pins());
         }
         self.periph.write32(a, v);
+        if a == crate::sleep::RTC_BASE + crate::sleep::STATE0 && self.sleep_enabled() {
+            self.enter_deep_sleep();
+        }
         if a & !0xfff == TWAI_BLOCK {
             self.twai_service_tx();
         }
@@ -991,7 +1008,10 @@ impl SocBus {
         let (chan, rssi, log) = {
             let link = &self.periph.wifi.link;
             let (c, r) = link.rx_meta(frame);
-            (c as u32, r, link.ap().unwrap().log)
+            let log = link
+                .ap()
+                .map_or_else(|| link.station().is_some_and(|s| s.log), |ap| ap.log);
+            (c as u32, r, log)
         };
         let mut b = Vec::with_capacity(total);
         // rx_ctrl word 0 (silicon: a real broadcast beacon reads 0x111b20ad — bit 28 set, signed rssi in the low
@@ -1001,9 +1021,16 @@ impl SocBus {
         // addr1 is our unicast MAC must carry the unicast-match bit (29), not the broadcast bit (28), or
         // wDev_IndicateFrame drops it as "not for me".
         let bcast = frame.len() >= 5 && frame[4] & 1 == 1;
-        // filter-match nibble: bit 28 is the "accepted by the address filter" bit the blob's RX path
-        // requires (silicon: a broadcast beacon reads 0x111b20ad); unicast frames add bit 29.
-        let fm = if bcast {
+        // A frame addressed to the guest's own access point belongs to interface 1
+        // (bit 29 alone), as on the classic MAC; the station interface keeps 28
+        // (broadcast) or 28 and 29 (unicast). Without a virtual station every frame
+        // is the station's, so the old flags stay byte for byte.
+        let to_ap = self.periph.wifi.link.station().is_some()
+            && !bcast
+            && frame.get(4..10) != Some(&self.periph.wifi.link.station().unwrap().cfg.mac[..]);
+        let fm = if to_ap {
+            1u32 << 29
+        } else if bcast {
             1u32 << 28
         } else {
             (1u32 << 28) | (1u32 << 29)
@@ -1480,6 +1507,18 @@ impl Bus for SocBus {
     /// without requesting a full interrupt-source scan.
     fn tick(&mut self, cycles: u32) -> u32 {
         self.cycles += cycles as u64;
+        if self.deep_sleep {
+            // Only the RTC domain runs. Bring the devices up to now so the slow
+            // clock reaches the alarm, then test the wake sources.
+            self.tick_pending += cycles;
+            self.flush_ticks();
+            self.timer_wake();
+            self.ext0_wake();
+            self.ext1_wake();
+            self.gpio_wake();
+            self.touch_wake();
+            return u32::from(self.irq_dirty);
+        }
         self.tick_pending += cycles;
         let due = self.ena_latency.tick(cycles as u64);
         if due {
@@ -1502,7 +1541,7 @@ impl SocBus {
             // (capture or VSYNC enabled), AES (dma_pending) and mem-to-mem (needs the OUT side running),
             // all listed here, so an armed-but-idle receive channel does not hold the cadence.
             || p.gdma.out.iter().any(|c| c.running)
-            || p.wifi.link.ap().is_some() || p.wifi.link.net().is_some() || !p.wifi.tx_pending.is_empty()
+            || p.wifi.link.air_attached() || p.wifi.link.net().is_some() || !p.wifi.tx_pending.is_empty()
             || p.aes.dma_pending || p.sha.dma_pending
             || p.spi2.has_pending_transfer() || p.spi2.dma_tx_pending.is_some()
             || p.spi3.has_pending_transfer() || p.spi3.dma_tx_pending.is_some()
@@ -1631,7 +1670,7 @@ impl SocBus {
         if self.periph.sha.dma_pending {
             self.sha_dma_step();
         }
-        if self.periph.wifi.link.ap().is_some() {
+        if self.periph.wifi.link.air_attached() {
             self.wifi_air_step();
         }
         // the S3 runs its network even without an access point (the C3 and C6 only with one); nothing

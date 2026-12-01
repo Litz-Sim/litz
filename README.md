@@ -18,7 +18,7 @@ Litz is an open-source electronics and firmware simulator. A `diagram.json` file
 | Buses | I2C by 7-bit address, SPI by chip select and UART by port, as transfers rather than pin wiggles, with device-side implementations in the parts. |
 | Instruments | Probes on `<board>:<GPIO>` or `<part>:<pin>`, edges, frequency, duty, pulse widths and voltage range; `--scope` CSV, `--vcd` traces and `--decode` for UART, I2C and SPI. |
 | Analog | MNA co-simulation with `--analog` or `[sim] analog = true`; an ADC reads the solved node voltage, a DAC sets one, a running PWM pin is its duty average, zener breakdown, linear regulators (7805/7812/7905/LM317 with dropout and LM317 adjust feedback) and buck/boost converter modules are in the netlist. |
-| Wireless | A Wi-Fi router (DNS, TCP, UDP, TLS, WebSocket, MQTT), BLE beacons with optional GATT tables, nRF24L01/SX1276/AT86RF233 peers and IEEE 802.15.4 decoding. |
+| Wireless | A Wi-Fi router (DNS, TCP, UDP, TLS, WebSocket, MQTT) the guest joins, or the guest run as an access point with a virtual station joining it, BLE beacons with optional GATT tables, nRF24L01/SX1276/AT86RF233 peers and IEEE 802.15.4 decoding. |
 | Multi-board | Several boards per diagram, each with its own firmware, pins and buses; a wire between boards is one net. |
 | CLI | `run`, `test`, `check`/`lint`, `build`, `serve`, `catalog`, `heap`, `board check`, `toolchain`/`doctor`, `editor` and `mcp`, with fixed exit codes, JSON/JUnit reports, GDB, screenshots and coverage. |
 | Extensibility | Custom parts and boards as sandboxed WebAssembly components speaking `litz:part` and `litz:mcu`, with no WASI. |
@@ -118,7 +118,7 @@ The composite action in `action.yml` downloads the release binary for the tag it
 | `litz editor --vscode [dir] [--force] [--gdb-port N]` | writes VS Code launch/tasks files | 0 success, 1 failure |
 | `litz mcp` | serves the Model Context Protocol over stdio | runs until interrupted |
 
-`--strict` (also `--warnings-as-errors`) turns validation warnings into failures. Other run and test flags include `--json`, `--junit FILE`, `--build`, `--update-lock`, `--vcd FILE`, `--pcap FILE`, `--wifi SPEC`, `--probe [NAME=]POINT`, `--scope FILE`, `--decode SPEC`, `--analog`, `--coverage`, `--interactive`, `--heap`, `--gdb [BOARD@]PORT` and `--screenshot [BOARD@]FILE`. An unknown option exits 2. `check` needs only `diagram.json`; `run` and `test` also need the firmware named in `litz.toml`, and ESP-IDF images need a mask ROM.
+`--strict` (also `--warnings-as-errors`) turns validation warnings into failures. Other run and test flags include `--json`, `--junit FILE`, `--build`, `--update-lock`, `--vcd FILE`, `--pcap FILE`, `--wifi SPEC`, `--wifi-sta SPEC`, `--probe [NAME=]POINT`, `--scope FILE`, `--decode SPEC`, `--analog`, `--coverage`, `--interactive`, `--heap`, `--gdb [BOARD@]PORT` and `--screenshot [BOARD@]FILE`. An unknown option exits 2. `check` needs only `diagram.json`; `run` and `test` also need the firmware named in `litz.toml`, and ESP-IDF images need a mask ROM.
 
 ## Chips
 

@@ -182,6 +182,10 @@ pub struct SocBus {
     pub reset_request: Option<(usize, u32)>,
     /// where each core was when the reset took effect (`SocBus::note_core_pcs`)
     pub core_pcs: [u32; 2],
+    /// the HP domain is powered down: both cores wait for a wake source
+    pub(crate) deep_sleep: bool,
+    /// the chip woke from deep sleep and its boot code has yet to read the wake cause
+    pub(crate) woke_from_deep_sleep: bool,
 }
 
 impl SocBus {
@@ -212,6 +216,8 @@ impl SocBus {
             reservation: [None; 2],
             reset_request: None,
             core_pcs: [0; 2],
+            deep_sleep: false,
+            woke_from_deep_sleep: false,
         }
     }
 
@@ -380,6 +386,9 @@ impl SocBus {
         let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
         let resetting = self.periph.lp.sw_reset;
         self.periph.write32(a, v);
+        if std::mem::take(&mut self.periph.pmu.sleep_req) {
+            self.enter_deep_sleep();
+        }
         // the store that asks for a software reset is where ASSIST_DEBUG finds this core
         if !resetting && self.periph.lp.sw_reset {
             self.reset_request = Some((self.cur_core, self.periph.misc.cur_pc));
@@ -925,6 +934,11 @@ impl Bus for SocBus {
             self.irq_dirty = true;
         }
         self.devices(cycles);
+        if self.deep_sleep {
+            self.timer_wake();
+            self.ext1_wake();
+            self.gpio_wake();
+        }
         1
     }
     #[inline(always)]

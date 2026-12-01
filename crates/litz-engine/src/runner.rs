@@ -65,6 +65,10 @@ pub struct Options {
     pub analog: bool,
     /// Override the project's Wi-Fi access point for this run.
     pub wifi: Option<String>,
+    /// Put a virtual station on the air for a guest in AP mode, in the
+    /// `ssid=NAME[,psk=PASS][,mac=..]` syntax. It replaces the access point:
+    /// AP+STA is not modelled, so a run with both is refused.
+    pub wifi_sta: Option<String>,
     /// Turn on instruction coverage and print the backend's report after the
     /// run. A backend without coverage ignores it.
     pub coverage: bool,
@@ -1967,12 +1971,31 @@ fn boot(prepared: &Prepared, options: &Options) -> Result<Booted, String> {
     // advertisers; `[sim.wifi]` or `--wifi` replaces the network for one run.
     let mut network =
         network_config(options, &prepared.config)?.or_else(|| board.network().cloned());
+    // The guest as an access point puts the virtual station where the access
+    // points would be, so the two cannot share a run: one `StationLink` is
+    // either a station or an access point, and AP+STA is not modelled.
+    let station = match (&options.wifi_sta, &prepared.config.sim.wifi_sta) {
+        (Some(spec), _) => Some(spec.clone()),
+        (None, Some(spec)) => Some(spec.clone()),
+        (None, None) => None,
+    };
+    if station.is_some() && network.is_some() {
+        return Err(
+            "a virtual station and an access point on the same air (AP+STA) are not modelled; \
+             remove `--wifi`, `[sim] wifi` or the `litz-wifi-router` part"
+                .into(),
+        );
+    }
     let capture = if options.pcap.is_some() {
         let Some(config) = network.as_mut() else {
-            return Err(
+            return Err(if station.is_some() {
+                "--pcap needs a simulated network; with `--wifi-sta` write the guest's Ethernet \
+                 frames with `--pcap-eth`"
+                    .into()
+            } else {
                 "--pcap needs a simulated network: add a `litz-wifi-router` part or [sim.wifi]"
-                    .into(),
-            );
+                    .into()
+            });
         };
         let capture = std::rc::Rc::new(std::cell::RefCell::new(litz_net::capture::Capture::new([
             10, 0, 2, 15,
@@ -1996,6 +2019,7 @@ fn boot(prepared: &Prepared, options: &Options) -> Result<Booted, String> {
             std::rc::Rc::clone(&shared),
             index as u16,
             network.as_ref(),
+            station.as_deref(),
             bluetooth.as_ref(),
         )?;
         chips.push(boot_chip(chip, plan)?);
@@ -2107,6 +2131,7 @@ fn build_chip(
     board: std::rc::Rc<std::cell::RefCell<Board>>,
     index: u16,
     network: Option<&NetworkConfig>,
+    station: Option<&str>,
     bluetooth: Option<&litz_ble::BleConfig>,
 ) -> Result<Box<dyn Chip>, String> {
     let info = plan
@@ -2140,6 +2165,7 @@ fn build_chip(
         index,
         Attachments {
             network,
+            station,
             bluetooth,
             elf: plan.elf.as_deref(),
             ble_controller: plan.python == crate::python::PythonRuntime::CircuitPython,

@@ -108,6 +108,13 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--wifi-sta" => match args.next() {
+                Some(spec) => options.wifi_sta = Some(spec),
+                None => {
+                    eprintln!("litz: --wifi-sta needs a station (ssid=NAME[,psk=PASS][,mac=..])");
+                    return ExitCode::from(2);
+                }
+            },
             "--probe" => match args.next() {
                 Some(point) => options.probes.push(point),
                 None => {
@@ -1111,6 +1118,10 @@ fn usage() {
         "  --interactive[=BOARD]  forward lines typed on stdin to that board's console (default: the first board)"
     );
     eprintln!("  --wifi SPEC    give the ESP32 radio an access point (ssid=NAME[,psk=PASS])");
+    eprintln!(
+        "  --wifi-sta SPEC  put a virtual station on the air for a guest in AP mode \
+         (ssid=NAME[,psk=PASS][,mac=..])"
+    );
     eprintln!("  --break ADDR   stop at this program counter (hex or decimal); inspect with --vcd");
     eprintln!(
         "  --screenshot [BOARD@]FILE  write that board's display as a PNG when the run ends or a test fails"

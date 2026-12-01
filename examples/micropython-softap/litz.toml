@@ -1,0 +1,17 @@
+[project]
+diagram = "diagram.json"
+
+[sim]
+# tools/fetch-micropython.sh fetches this image into build/micropython.
+firmware = "../../build/micropython/ESP32_GENERIC-20260824-v1.29.0.bin"
+runtime = "micropython"
+script = "main.py"
+flash_size = "4MB"
+# The guest is the access point and the virtual station is its client. A run
+# with `wifi` as well is refused: AP+STA is not modelled.
+wifi_sta = "ssid=litz-ap,psk=litz-pass"
+
+[[test]]
+name = "a virtual station joins the guest's access point"
+timeout = "40s"
+expect = "litz: station"

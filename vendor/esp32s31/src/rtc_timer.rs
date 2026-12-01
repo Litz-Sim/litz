@@ -1,7 +1,7 @@
-//! S31 RTC slow-clock counter/snapshot subset. ESP-IDF v6.1
+//! S31 RTC slow-clock counter/snapshot/alarm subset. ESP-IDF v6.1
 //! fff9895c82d744c7237be8847347bdd1b07c6643: rtc_timer_reg.h,
-//! rtc_timer_ll.h and lp_clkrst_reg.h. Alarm/wakeup/REGDMA and LP hart
-//! delivery are not implemented; requesting those features faults explicitly.
+//! rtc_timer_ll.h and lp_clkrst_reg.h. The target alarm latches here for the sleep
+//! model to read; REGDMA and LP hart delivery are not implemented.
 use emu_core::Fault;
 pub const BASE: u32 = 0x2080_0000;
 pub const RESET: u32 = 0x2070_100c;
@@ -13,6 +13,8 @@ pub struct RtcTimer {
     counter: u64,
     snapshot: u64,
     target: [u64; 2],
+    /// RTC_TIMER_MAIN_TIMER_TAR_ENn (TAR high bit 31, write-only): the alarm is armed.
+    target_en: [bool; 2],
     raw: [u32; 2],
     reset: bool,
     phase: u128,
@@ -21,6 +23,11 @@ pub struct RtcTimer {
 impl RtcTimer {
     pub fn counter(&self) -> u64 {
         self.counter
+    }
+    /// Timer 0 or 1 reached its armed target. The RTC timer keeps counting while the
+    /// HP domain sleeps, so this is what `esp_sleep_enable_timer_wakeup` waits for.
+    pub fn alarm_due(&self, id: usize) -> bool {
+        self.target_en[id] && self.counter >= self.target[id]
     }
     pub fn reset_read(&self) -> u32 {
         u32::from(self.reset) << 31
@@ -85,9 +92,11 @@ impl RtcTimer {
                 let t = &mut self.target[(off / 8) as usize];
                 *t = (*t & !0xffff_ffff) | u64::from(value);
             }
-            4 | 12 if value & !0xffff == 0 => {
-                let t = &mut self.target[(off / 8) as usize];
-                *t = (*t & 0xffff_ffff) | (u64::from(value) << 32);
+            4 | 12 if value & !(0xffff | 1 << 31) == 0 => {
+                let id = (off / 8) as usize;
+                let t = &mut self.target[id];
+                *t = (*t & 0xffff_ffff) | (u64::from(value & 0xffff) << 32);
+                self.target_en[id] = value & (1 << 31) != 0;
             }
             0x10 if value & !(1 << 27) == 0 => {
                 if value & (1 << 27) != 0 && !self.reset {
@@ -130,7 +139,7 @@ mod tests {
         assert_eq!(t.read(0x14), Ok(u32::MAX));
         t.write(0x10, 1 << 27).unwrap();
         assert_eq!(t.read(0x14), Ok(6));
-        assert_eq!(t.write(4, 1 << 31), Err(Fault::Prohibited));
+        assert_eq!(t.write(4, 1 << 30), Err(Fault::Prohibited));
         assert_eq!(t.write(0x30, DONE), Err(Fault::Prohibited));
         assert_eq!(t.write(0x10, 1 << 26), Err(Fault::Prohibited));
         t.reset_write(1 << 31);
@@ -144,6 +153,24 @@ mod tests {
         assert_eq!(t.counter(), 0);
         assert_eq!(t.read(0x28), Ok(OVERFLOW));
     }
+    #[test]
+    fn an_armed_target_fires_when_the_counter_reaches_it() {
+        let mut t = RtcTimer::default();
+        t.write(0, 100).unwrap();
+        t.write(4, 1 << 31).unwrap(); // TAR high: the write-only enable
+        assert!(!t.alarm_due(0), "the counter is still below the target");
+        t.advance(99);
+        assert!(!t.alarm_due(0));
+        t.advance(1);
+        assert!(t.alarm_due(0));
+        // Disabling clears the alarm; the target itself stays readable.
+        t.write(4, 0).unwrap();
+        assert!(!t.alarm_due(0));
+        // TAR1 is independent and starts disarmed.
+        t.write(8, 5).unwrap();
+        assert!(!t.alarm_due(1));
+    }
+
     #[test]
     fn optional_cycle_conversion_preserves_fraction_and_clock_change() {
         let mut t = RtcTimer::default();

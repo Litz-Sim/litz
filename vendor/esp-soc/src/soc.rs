@@ -288,6 +288,12 @@ pub trait SocBus: Bus {
     /// through the same path as a reset the firmware asked for.
     fn request_reset(&mut self, cause: u32);
     fn reset_cause(&self) -> u32;
+    /// Whether the reset now pending is a deep-sleep wake rather than a reset
+    /// the firmware asked for. A board keeps running across this one: the wake
+    /// reboots the chip and the freshly booted image reads the wake cause.
+    fn woke_from_deep_sleep(&self) -> bool {
+        false
+    }
     fn last_fault(&self) -> Option<(u32, bool)>;
     /// Console bytes since the last call: USB-Serial/JTAG, UART0, UART1, UART2.
     fn console_take(&mut self) -> [Vec<u8>; 4];

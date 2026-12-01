@@ -1640,7 +1640,7 @@ impl Peripherals {
             mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)],
             rtc: RtcCntl::new(),
             efuse: Efuse::new(mac),
-            system: SystemRegs::new(0x30),
+            system: SystemRegs::new(0x30).with_mem_crc(0x50),
             extmem: Extmem::new(),
             spi0: SpiMem::new(false),
             spi1: SpiMem::new(true),

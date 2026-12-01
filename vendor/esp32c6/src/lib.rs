@@ -14,6 +14,7 @@ mod parlio;
 pub mod periph;
 pub mod radio;
 pub mod sdio;
+mod sleep;
 pub mod soc;
 pub mod wifi;
 

@@ -120,6 +120,9 @@ struct OwnedImages {
 /// advertisers, and the firmware's symbol table.
 pub(crate) struct Attachments<'a> {
     pub(crate) network: Option<&'a litz_net::NetworkConfig>,
+    /// A virtual station for a guest in AP mode (`--wifi-sta`), as the
+    /// `ssid=NAME[,psk=PASS][,mac=..]` spec.
+    pub(crate) station: Option<&'a str>,
     pub(crate) bluetooth: Option<&'a litz_ble::BleConfig>,
     pub(crate) elf: Option<&'a [u8]>,
     /// Bring the Bluetooth controller up even when the project asks for no
@@ -138,10 +141,23 @@ pub(crate) fn builtin_chip(
 ) -> Result<Box<dyn Chip>, String> {
     let Attachments {
         network,
+        station,
         bluetooth,
         elf,
         ble_controller,
     } = attachments;
+    // Only a chip with a modelled Wi-Fi MAC can hear the virtual station. The
+    // P4 has the radio block left out of its model, so it is not in this list.
+    if station.is_some()
+        && !matches!(
+            name,
+            "esp32" | "esp32c3" | "esp32c6" | "esp32s3" | "esp32s31"
+        )
+    {
+        return Err(format!(
+            "{name} has no Wi-Fi radio; remove [sim] wifi_sta / --wifi-sta"
+        ));
+    }
     // A radio is part of the ESP32-family adapters, not of `Chip`; the macro
     // attaches it before the machine is boxed and erased.
     macro_rules! esp {
@@ -152,6 +168,9 @@ pub(crate) fn builtin_chip(
             }
             if let Some(config) = network {
                 chip.attach_network(config)?;
+            }
+            if let Some(spec) = station {
+                chip.attach_station(spec)?;
             }
             if let Some(config) = bluetooth {
                 chip.attach_ble(config)?;
@@ -370,6 +389,7 @@ pub fn boot(diagram: &str, images: Images<'_>, options: &BootOptions) -> Result<
             0,
             Attachments {
                 network: network.as_ref(),
+                station: None,
                 bluetooth: bluetooth.as_ref(),
                 elf: None,
                 ble_controller: python == PythonRuntime::CircuitPython,
@@ -643,6 +663,7 @@ pub fn boot_fleet(
                 index as u16,
                 Attachments {
                     network: network.as_ref(),
+                    station: None,
                     bluetooth: bluetooth.as_ref(),
                     elf: None,
                     ble_controller: python == PythonRuntime::CircuitPython,

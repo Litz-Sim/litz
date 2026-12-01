@@ -98,6 +98,10 @@ impl ClassicAdc {
         true
     }
 
+    pub fn any_touch(&self) -> bool {
+        self.touched.iter().any(|&t| t)
+    }
+
     pub(crate) fn ext0_pad(&self) -> Option<u8> {
         // IDF v5.5.4 rtc_io_reg.h:1895-1901; rtc_io_periph.c maps RTC IO
         // indices (not digital GPIO numbers). Require the selected pad's RTC mux.

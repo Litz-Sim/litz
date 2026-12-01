@@ -283,6 +283,12 @@ pub struct SimSection {
     /// Absent means the radio has no network.
     #[serde(default)]
     pub wifi: Option<WifiSpec>,
+    /// A virtual station that joins the guest's own access point (`--wifi-sta`),
+    /// for a firmware in AP mode: `ssid=NAME[,psk=PASS][,mac=..]`. It takes the
+    /// place of `wifi`; a run with both is refused because AP+STA is not
+    /// modelled.
+    #[serde(default)]
+    pub wifi_sta: Option<String>,
 }
 
 /// `[sim] wifi = "..."` or `[sim.wifi]` with fields.

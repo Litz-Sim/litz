@@ -1115,6 +1115,13 @@ impl StationLink {
         self.sta.as_ref()
     }
 
+    /// Something is on the air to serve: an access point for the guest station,
+    /// or a virtual station for a guest in AP mode. A chip's bus uses this to
+    /// decide whether the air has to be stepped at all.
+    pub fn air_attached(&self) -> bool {
+        !self.aps.is_empty() || self.sta.is_some()
+    }
+
     /// The first access point, the one `--wifi` named first.
     pub fn ap(&self) -> Option<&VirtualAp> {
         self.aps.first()

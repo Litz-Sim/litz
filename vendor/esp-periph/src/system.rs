@@ -8,6 +8,8 @@ pub struct SystemRegs {
     pub ram: RegRam,
     pub sw_int: u32,
     sw_int_off: u32,
+    /// SYSTEM_RTC_FASTMEM_CONFIG: +0x48 on the C3, +0x50 on the S3.
+    mem_crc: Option<u32>,
 }
 impl SystemRegs {
     /// values the 2nd-stage bootloader leaves behind; used by the HLE app-boot shortcut
@@ -20,11 +22,19 @@ impl SystemRegs {
             ram: RegRam::new(),
             sw_int: 0,
             sw_int_off,
+            mem_crc: None,
         };
         s.ram.write(0x60, 0x000a_8001); // SYSCLK_CONF reset value (XTAL 40 MHz selected) as read on silicon
         s.ram.write(0x18, 0xffff_ffff);
         s.ram.write(0x1c, 0xffff_ffff);
         s
+    }
+    /// Model the hardware RTC-memory CRC engine at `off`. `rtc_deep_sleep_start` spins on
+    /// RTC_MEM_CRC_FINISH before it sets SLEEP_EN, so the finish has to arrive; the CRC value
+    /// itself is only checked by a wake stub, which this model does not run.
+    pub fn with_mem_crc(mut self, off: u32) -> Self {
+        self.mem_crc = Some(off);
+        self
     }
     fn sw_bit(&self, off: u32) -> Option<u32> {
         if (self.sw_int_off..self.sw_int_off + 16).contains(&off) {
@@ -49,6 +59,12 @@ impl SystemRegs {
             } else {
                 self.sw_int &= !(1 << b)
             }
+        }
+        if Some(off) == self.mem_crc && v & (1 << 8) != 0 {
+            // RTC_MEM_CRC_START: the engine clears it and raises RTC_MEM_CRC_FINISH. The read
+            // happens in the same quantum on silicon, so no tick is modelled.
+            self.ram.write(off, (v & !(1 << 8)) | 1 << 31);
+            return;
         }
         self.ram.write(off, v);
     }

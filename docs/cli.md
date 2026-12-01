@@ -133,10 +133,11 @@ A probe point is `<board>:<pin>` (`esp:GPIO8`, `esp:GP0`, `esp:3V3`, `esp:VSYS`,
 | `--analog` | Solves the analog network while the firmware runs. |
 | `--coverage` | Prints the backend's instruction-coverage report after the run. |
 | `--wifi SPEC` | Gives the ESP32-family radio an access point for this run. |
+| `--wifi-sta SPEC` | Puts a virtual station on the air for a guest running in AP mode. |
 | `--net` | Puts host sockets behind the Wi-Fi gateway. |
 | `--hostfwd SPEC` | Forwards a host port into the guest; implies `--net`. |
 
-`--analog` turns on MNA co-simulation for one invocation, without editing `[sim] analog`. `--coverage` is a report, not an assertion: it does not change the exit code, and a backend without coverage ignores it. `--wifi` uses `ssid=NAME[,psk=PASS][,channel=N][,bssid=AA:BB:CC:DD:EE:FF][,epoch=SECONDS]`; `pass`, `password`, `chan` and `ch` are accepted as aliases, and the flag overrides `[sim.wifi]`. A radio only exists on the ESP32-family chips, so an `atmega328p` board refuses the option. `--hostfwd` takes `tcp:[host:]port-[guest:]port`. `--net` is non-deterministic by nature and is intended for interactive work, not CI.
+`--analog` turns on MNA co-simulation for one invocation, without editing `[sim] analog`. `--coverage` is a report, not an assertion: it does not change the exit code, and a backend without coverage ignores it. `--wifi` uses `ssid=NAME[,psk=PASS][,channel=N][,bssid=AA:BB:CC:DD:EE:FF][,epoch=SECONDS]`; `pass`, `password`, `chan` and `ch` are accepted as aliases, and the flag overrides `[sim.wifi]`. A radio only exists on the ESP32-family chips, so an `atmega328p` board refuses the option. `--wifi-sta` takes `ssid=NAME[,psk=PASS][,mac=AA:BB:CC:DD:EE:FF]`, puts a virtual station on the air instead of an access point, and overrides `[sim] wifi_sta`; it cannot be combined with `--wifi`, `[sim] wifi` or a `litz-wifi-router` part because AP+STA is not modelled. `--hostfwd` takes `tcp:[host:]port-[guest:]port`. `--net` is non-deterministic by nature and is intended for interactive work, not CI.
 
 ### Interaction and debugging
 

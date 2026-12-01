@@ -12,6 +12,7 @@
 - [Troubleshooting](troubleshooting.md)
 - [Parts and boards](parts.md)
 - [Wireless and networks](wireless.md)
+- [Deep sleep and wake](sleep.md)
 - [Writing a chip](chips.md)
 - [Writing an ISA core](cores.md)
 - [MCP server](mcp.md)
