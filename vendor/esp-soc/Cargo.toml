@@ -1,6 +1,6 @@
 [package]
 name = "litz-esp-soc"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 description = "Litz fork of esp32sim: The machine around an Espressif SoC: scheduler, device time, console, scripts, web push, loaders, boards — generic over the chip"
@@ -20,7 +20,7 @@ name = "esp_soc"
 
 [dependencies]
 litz-emu-core = { version = "0.1.0", path = "../emu-core" }
-litz-esp-periph = { version = "0.1.0", path = "../esp-periph" }
+litz-esp-periph = { version = "0.1.1", path = "../esp-periph" }
 
 [features]
 wasm-cpu-profile = []
