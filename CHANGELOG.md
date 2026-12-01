@@ -4,6 +4,12 @@ All notable changes to Litz. The format follows [Keep a Changelog](https://keepa
 
 Every crate in the workspace and the npm package carry the same version. Releases before `0.2.0` were published to crates.io as `0.1.x` without tags or notes.
 
+## [0.13.3] - 2026-12-01
+
+### Fixed
+
+- `cargo install litz-cli --locked --version 0.13.2` fails to compile: the published tarball's lockfile pins the vendored ESP crates that predate the sleep and guest-access-point work (`litz-esp-soc 0.1.2`, `litz-esp-periph 0.1.0` and the chip forks `0.1.1`), which lack `SocBus::woke_from_deep_sleep`, `SystemRegs::with_mem_crc` and the per-chip sleep models. The forks now have registry versions of their own (`litz-esp-soc 0.1.3`, `litz-esp-periph 0.1.1` and the six chips `0.1.2`), and this release's lockfile pins them. `0.13.2` stays on crates.io and npm without a release page; its crates build when the resolver is allowed to pick newer compatible versions.
+
 ## [0.13.2] - 2026-12-01
 
 ### Added
