@@ -4,6 +4,18 @@ All notable changes to Litz. The format follows [Keep a Changelog](https://keepa
 
 Every crate in the workspace and the npm package carry the same version. Releases before `0.2.0` were published to crates.io as `0.1.x` without tags or notes.
 
+## [0.13.2] - 2026-12-01
+
+### Added
+
+- Deep sleep on the whole ESP32 family. Firmware writes the chip's own sleep-enable register, the digital domain stops, a wake source fires, and the chip reboots in the same run, so `machine.deepsleep()` in MicroPython and `esp_deep_sleep_start()` in ESP-IDF are observable end to end. Entry is `RTC_CNTL_STATE0.SLEEP_EN` with `DIG_PWC` on the classic ESP32, C3 and S3, and `PMU_SLP_WAKEUP_CNTL0.SLEEP_REQ` on the C6, P4 and S31. The wake sources are the RTC or LP timer, GPIO and LP GPIO, EXT0, EXT1 and touch-pad levels where the chip has them; the wake cause lands in `RTC_CNTL_WAKEUP_CAUSE`, `RTC_CNTL_SLP_WAKEUP_CAUSE` or `PMU_SLP_WAKEUP_STATUS0`, and the reset decodes as a core power-down, which MicroPython reports as `machine.DEEPSLEEP_RESET`. RTC memory, the LP blocks and the PMU survive the wake while the digital peripherals are rebuilt, so the boot code sees the previous boot. A run that wakes continues instead of ending at the reset.
+- The guest as a Wi-Fi access point. The firmware under test runs in AP mode and supplies the beacons, management replies and DHCP answers; a virtual station follows its beacons, completes open-system authentication and association, takes the supplicant's side of the WPA2-PSK four-way handshake and takes a lease from the guest's own DHCP server. `[sim] wifi_sta = "ssid=NAME[,psk=PASS][,mac=..]"`, or `--wifi-sta SPEC` for one run, configures it. It replaces the access point, because AP+STA is not modelled, and `--pcap-eth` and `--pcap-air` record what the guest carries and emits. `examples/micropython-softap` runs it on the classic ESP32; `crates/litz-cli/tests/softap.rs` covers the C3, S3 and C6 as well.
+
+### Fixed
+
+- The C3, S3, C6 and S31 advance the air when only a virtual station is attached. The step was gated on a virtual access point, so a guest in AP mode never saw its client answer.
+- Those chips deliver a frame addressed to the guest's access point on the AP interface, marked by bit 29 alone, instead of the station interface. A guest in AP mode no longer drops the station's authentication request.
+
 ## [0.13.1] - 2026-11-30
 
 ### Fixed
