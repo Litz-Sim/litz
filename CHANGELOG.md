@@ -4,6 +4,32 @@ All notable changes to Litz. The format follows [Keep a Changelog](https://keepa
 
 Every crate in the workspace and the npm package carry the same version. Releases before `0.2.0` were published to crates.io as `0.1.x` without tags or notes.
 
+## [0.14.0] - 2026-12-06
+
+### Added
+
+- The board's 48 kHz audio graph. A part declares the voltage it sources on a pin, the board resolves each net once per sample with the rails held stiff, and the part advances its own filters between samples. The graph runs only when a part asks for it, and it interleaves with the digital events `advance_to` already processes rather than waking the chip. `Part::audio_source`, `audio_sample`, `audio_advance` and `audio_active` are the seam; `Board::start_audio_capture` records one speaker or output pair, and `litz run --wav FILE` writes it as 16-bit mono PCM at 48 kHz, falling back to the chip's own I2S PCM when the circuit has no audio part.
+- Audio input and output parts. `litz-speaker` takes its rated `power` and voice-coil `resistance`, and `PartState::Speaker` reports the milliwatts the solved circuit actually delivers into the coil plus the tone over a 100 ms zero-crossing window; with the analog view off it behaves like a buzzer. `litz-microphone` runs a sine, square, triangle or sawtooth around a bias and sources it on `OUT` without ever driving the pad digitally, so an ADC reads the wave through the solve. `litz-i2s-dac` decodes 16-bit I2S to two line outputs.
+- The amplifier parts. `litz-lm386`, `litz-tda2822m`, `litz-lm4871` and `litz-lm1875` build a small class-AB netlist and solve it once per sample: a finite-gain error amplifier, a Vbe-spread bias between the driver bases, a complementary output pair with emitter degeneration, and the feedback, compensation, coupling and load an application circuit fits. Quiescent current, gain error, clipping, crossover and harmonic distortion, and supply rejection versus frequency come from the solve, not from a curve fit. The LM4871 is two such stages in opposition and the LM1875 runs on mirrored rails. `litz-pam8403`, `litz-pam8302`, `litz-tpa2016` and `litz-max98357a` keep an averaged class-D model: a 48 kHz clock cannot resolve edges tens of nanoseconds wide, so gain, rail clipping and output-filter roll-off are modelled without dead-time harmonics. The TPA2016 decodes its I2C register map at `0x58`: register 5's 6-bit gain in 1 dB steps applies to the next sample and register 1's speaker-enable bits mute it, and every register reads back.
+- The SN76489 and YM3812 sound chips as builtin engines. A diagram gets either from the catalog with no component to build. The SN76489 is the register, counter and mixer code the example carried, with three tone dividers, a 15-bit noise shift register and a 2 dB-step attenuator. The YM3812 is a bus, timer and status layer over the MIT-licensed `oplon` OPL2 core, with nine two-operator channels, the OPL2 waveforms, rhythm mode, both timers and the native `clock / 72` rate. Both drive `AUDIO` as a thresholded digital level and report the mix around 1.65 V through `Part::analog`, so a buzzer, a probe and a coupling capacitor see the same signal.
+- `litz-oscillator`, a powered oscillator can. `OUT` is high-Z until `VCC` is high, the first edge waits for the `startup` delay, `EN` stops it in either polarity, and `duty` sets the high time. Frequencies run from 1 Hz to 100 MHz; the edges are scheduled from a fractional-tick phase, so a 16 MHz period of 62.5 ns does not accumulate rounding error.
+- `litz-crystal`, a two-terminal quartz resonator for the analog view. It solves the Butterworth-Van Dyke model, with the `ESR`-`Lm`-`Cm` motional branch in parallel with the package capacitance `C0`; `frequency` is the load resonance and `load_capacitance` places the series resonance. A crystal alone does not oscillate, so the part has no digital behaviour.
+- The classic ESP32's remaining peripherals: I2S transmission with its DMA descriptors, RMT receive with the half-duration decoder, glitch filter and memory-full stop, the RMT carrier, MCPWM's generators and routed outputs, the TIMG main watchdog with its interrupt and reset, TWAI (CAN) transmit and receive, PCNT matrix-routed counting, DAC1 and DAC2 voltage through the analog solve, and continuous ADC through I2S0's built-in SAR mode, which walks the pattern table at the bit clock and feeds `(channel << 12) | data` into the receive DMA chain.
+- TWAI and PCNT on the C3 and C6, each controller on its own board channel.
+- BLE LE Extended Advertising and Extended Scanning, including reports longer than the legacy 31 bytes; LE Encryption with Just Works pairing and the SMP confirm exchange; and 128-bit UUIDs in the guest's GATT table.
+- The ESP32-P4's rev-3 wafer as `esp32p4rev3`, with its own mask ROM name and chip id. A board manifest can name the chip crate's model of physical hardware (`model`), which supplies the board's own panel, touch controller, codec, IMU and other devices beside the diagram's wires; `board-waveshare-p4-lcd35` and `board-esp32-s31-mosaico` are the first two. `psram_size` tells the adapter how much external PSRAM to expose, and the S3 and P4 boards now state theirs.
+- `--sd IMAGE` puts a card image in the chip's SD socket before boot, and `--usb-host FILE` runs a USB-host command file against the chip's USB-OTG device port after boot.
+
+### Changed
+
+- `litz-analog`'s op-amp rests its output at the midpoint of its rails at zero differential, as a real single-supply output stage does, instead of at the lower rail. `out = clamp(mid + gain × (plus − minus), rails)`, and the AC solver's rail detection uses the same target, so a transient and a sweep agree on where the part sits.
+- `litz-analog` gains a PNP element. It is the mirror of the NPN's Ebers-Moll model with its own terminal currents, not an NPN with two nodes swapped, and it reports in the NPN sign convention the MNA stamps expect. A voltage source can also be re-set in place (`set_source_voltage`), and a transient keeps its reactive state across the change.
+
+### Fixed
+
+- A BLE characteristic discovery lists the declarations the peer's GATT table holds, not the value handles, so a guest that walks the table finds every service and characteristic once.
+- The S3's PCNT and TWAI models come from `esp-periph` instead of the chip crate's own copies, so the shared controllers cannot drift apart.
+
 ## [0.13.3] - 2026-12-01
 
 ### Fixed
