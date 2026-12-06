@@ -29,6 +29,8 @@ pub const IROM_MASK_LOW: u32 = 0x4000_0000;
 pub const IROM_MASK_HIGH: u32 = 0x4007_0000;
 pub const DROM_MASK_LOW: u32 = 0x3ff9_0000;
 pub const DROM_MASK_HIGH: u32 = 0x3ffa_0000;
+/// TWAI (CAN) block 0x6b, DR_REG_TWAI_BASE 0x3ff6b000 (IDF v5.5 reg_base.h).
+const TWAI_BLOCK: u32 = PERIPH_BASE + 0x6b000;
 pub const DBUS_LOW: u32 = 0x3f40_0000;
 pub const DBUS_HIGH: u32 = 0x3f80_0000;
 pub const IBUS_LOW: u32 = 0x400d_0000;
@@ -287,6 +289,11 @@ impl SocBus {
             return self.mmu[cpu][n];
         }
         let a = Self::ahb_to_apb(addr & !3).unwrap_or(addr & !3);
+        // A TWAI register read is the driver's polling point: let a queued board frame become
+        // a real receive event before the registers are sampled.
+        if a & !0xfff == TWAI_BLOCK {
+            self.twai_poll_rx();
+        }
         // A read of a UART FIFO can drop RXFIFO_FULL (it follows the FIFO level), which changes the source's level:
         // tell the CPU interrupt presentation, or the old level would stay latched on the CPU line.
         // Every FIFO is at offset 0 of its block, so one mask test keeps this off other reads.
@@ -365,6 +372,13 @@ impl SocBus {
             self.periph.adc.now_cycles = self.cycles;
         }
         self.periph.write32(a, v);
+        if a & !0x7f == 0x3ff6_6000 {
+            // SYSCON's SARADC window paces the continuous ADC; keep the mirror the controller reads.
+            self.periph.adc.syscon_write(a & 0x7f, v);
+        }
+        if a & !0xfff == TWAI_BLOCK {
+            self.twai_service_tx();
+        }
         // IDF v5.5.4 esp32/rtc_cntl_reg.h:2017-2039. Only a CRC START write
         // touches RTC memory; no new state or work in reads, ticks or instruction execution.
         if a == 0x3ff4_8100 && v & (1 << 8) != 0 {
@@ -426,6 +440,44 @@ impl SocBus {
         }
         self.irq_dirty = true;
     }
+
+    /// The TWAI controller's receive buffer is empty: ask the board for the next frame
+    /// addressed to this controller and present it as a hardware receive event.
+    fn twai_poll_rx(&mut self) {
+        if !self.periph.twai.can_receive() || self.periph.twai.has_rx_frame() {
+            return;
+        }
+        let Some(bytes) = self.board.can_take(0) else {
+            return;
+        };
+        match esp_periph::twai::TwaiFrame::decode_wire(&bytes) {
+            Some(frame) => self.periph.twai.receive_frame(&frame),
+            // A board that hands back a truncated or impossible frame is a bus error, not
+            // silence: count it so the controller can reach error-passive.
+            None => self.periph.twai.receive_malformed(),
+        }
+        self.irq_dirty = true;
+    }
+
+    /// Execute a transmission latched by a TWAI register write against the board fabric.
+    /// A self-reception request (loopback/self-test) also delivers the frame locally. The
+    /// controller's own counters move back toward zero when the wire accepts the frame.
+    fn twai_service_tx(&mut self) {
+        let Some((frame, self_rx)) = self.periph.twai.take_tx_request() else {
+            return;
+        };
+        let wire = frame.encode_wire();
+        if !self.periph.twai.bus_off() {
+            self.board.can_tx(0, &wire);
+        }
+        if self_rx {
+            self.periph.twai.receive_frame(&frame);
+        }
+        self.periph.twai.record_success();
+        self.periph.twai.complete_tx();
+        self.irq_dirty = true;
+    }
+
     #[inline]
     fn flush_gpio(&mut self) {
         if self.periph.gpio.gpio.changes.is_empty() {
@@ -581,6 +633,13 @@ impl SocBus {
             .into_iter()
             .enumerate()
             .all(|(i, byte)| self.dma_write_byte(addr + i as u32, byte))
+    }
+    /// Copy `len` bytes a DMA engine reads from internal DRAM. `None` when any of
+    /// them is outside the DMA-capable window, the way a descriptor pointing at
+    /// registers or flash fails on silicon.
+    pub(crate) fn dma_read_bytes(&mut self, addr: u32, len: usize) -> Option<Vec<u8>> {
+        let range = dma_range(addr, len)?;
+        self.dram.get(range).map(|bytes| bytes.to_vec())
     }
     pub(crate) fn dma_write_byte(&mut self, addr: u32, value: u8) -> bool {
         let Some(range) = dma_range(addr, 1) else {
@@ -1521,5 +1580,166 @@ mod tests {
         assert_eq!(b.periph.cpu_lines(0), 0);
         b.write32(0x3ff0_00c4, 0).unwrap();
         assert!(b.periph.rmt.clock_enabled);
+    }
+}
+
+#[cfg(test)]
+mod twai_pcnt_tests {
+    use super::*;
+    use esp_periph::twai::{TWAI_INT_TI, TWAI_STATUS_RBS, TWAI_STATUS_TBS};
+    use esp_soc::board::{BoardModel, CanFrame};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    const TWAI: u32 = 0x3ff6_b000;
+    const PCNT: u32 = 0x3ff5_7000;
+    const MODE: u32 = 0x00;
+    const CMD: u32 = 0x04;
+    const STATUS: u32 = 0x08;
+    const INT_RAW: u32 = 0x0c;
+    const INT_ENA: u32 = 0x10;
+    const BUS_TIMING_0: u32 = 0x18;
+    const BUS_TIMING_1: u32 = 0x1c;
+
+    /// The board's CAN wire: frames the firmware transmitted, and frames the network is
+    /// waiting to deliver to the controller.
+    struct CanProbe {
+        tx: Rc<RefCell<Vec<Vec<u8>>>>,
+        rx: Rc<RefCell<VecDeque<Vec<u8>>>>,
+    }
+
+    impl BoardModel for CanProbe {
+        fn name(&self) -> &'static str {
+            "twai-probe"
+        }
+        fn can_tx(&mut self, _host: u8, frame: &[u8]) {
+            self.tx.borrow_mut().push(frame.to_vec());
+        }
+        fn can_take(&mut self, _host: u8) -> Option<Vec<u8>> {
+            self.rx.borrow_mut().pop_front()
+        }
+    }
+
+    fn bus_with_probe() -> (
+        SocBus,
+        Rc<RefCell<Vec<Vec<u8>>>>,
+        Rc<RefCell<VecDeque<Vec<u8>>>>,
+    ) {
+        let mut bus = SocBus::new(0, [0; 6]);
+        let tx = Rc::new(RefCell::new(Vec::new()));
+        let rx = Rc::new(RefCell::new(VecDeque::new()));
+        bus.board = Box::new(CanProbe {
+            tx: Rc::clone(&tx),
+            rx: Rc::clone(&rx),
+        });
+        (bus, tx, rx)
+    }
+
+    fn wr(bus: &mut SocBus, off: u32, v: u32) {
+        bus.write32(TWAI + off, v).unwrap();
+    }
+
+    fn rd(bus: &mut SocBus, off: u32) -> u32 {
+        bus.read32(TWAI + off).unwrap()
+    }
+
+    #[test]
+    fn twai_transmits_a_standard_frame_to_the_board() {
+        let (mut bus, tx, _rx) = bus_with_probe();
+        wr(&mut bus, MODE, 1);
+        wr(&mut bus, BUS_TIMING_0, 0x0012);
+        wr(&mut bus, BUS_TIMING_1, 0x0014);
+        wr(&mut bus, INT_ENA, 0x03);
+        wr(&mut bus, MODE, 0);
+
+        for (i, b) in [3u8, 0x24, 0x60, 0x11, 0x22, 0x33].iter().enumerate() {
+            wr(&mut bus, 0x40 + 4 * i as u32, u32::from(*b));
+        }
+        assert_ne!(rd(&mut bus, STATUS) & TWAI_STATUS_TBS, 0, "TX buffer free");
+        wr(&mut bus, CMD, 1);
+
+        let sent = tx.borrow();
+        assert_eq!(sent.len(), 1, "exactly one frame reached the board");
+        let decoded = CanFrame::decode(&sent[0]).unwrap();
+        assert_eq!(
+            (decoded.id, decoded.extended, decoded.rtr, decoded.len),
+            (0x123, false, false, 3)
+        );
+        assert_eq!(&decoded.data[..3], &[0x11, 0x22, 0x33]);
+        drop(sent);
+
+        let sources = bus.periph.source_status(0);
+        let src = 45usize;
+        assert_ne!(
+            sources[src / 32] & (1 << (src % 32)),
+            0,
+            "TWAI interrupt source 45 is asserted while enabled"
+        );
+        assert_ne!(
+            rd(&mut bus, INT_RAW) & TWAI_INT_TI,
+            0,
+            "the transmission-complete interrupt is latched"
+        );
+    }
+
+    #[test]
+    fn twai_receives_a_frame_queued_on_the_board() {
+        let (mut bus, _tx, rx) = bus_with_probe();
+        wr(&mut bus, MODE, 0);
+        wr(&mut bus, INT_ENA, 0x01);
+        rx.borrow_mut().push_back(
+            CanFrame {
+                id: 0x321,
+                extended: false,
+                rtr: false,
+                len: 2,
+                data: [0xaa, 0xbb, 0, 0, 0, 0, 0, 0],
+            }
+            .encode()
+            .to_vec(),
+        );
+        assert_eq!(
+            rd(&mut bus, 0x74),
+            1,
+            "the read polling point presents the queued frame"
+        );
+        assert_ne!(
+            rd(&mut bus, STATUS) & TWAI_STATUS_RBS,
+            0,
+            "receive buffer status"
+        );
+        let mut buffer = [0u8; 13];
+        for (i, byte) in buffer.iter_mut().enumerate() {
+            *byte = rd(&mut bus, 0x40 + 4 * i as u32) as u8;
+        }
+        assert_eq!(buffer[0] & 0x0f, 2, "DLC");
+        assert_eq!(&buffer[3..5], &[0xaa, 0xbb]);
+        wr(&mut bus, CMD, 4); // release receive buffer
+        assert_eq!(rd(&mut bus, 0x74), 0);
+    }
+
+    #[test]
+    fn pcnt_counts_an_edge_routed_through_the_matrix() {
+        let mut bus = SocBus::new(0, [0; 6]);
+        // Unit 0 channel 0: a rising edge increments (POS_MODE is bits 18:19).
+        bus.write32(PCNT, 1 << 18).unwrap();
+        // PCNT_SIG_CH0_IN0 is matrix input signal 39 on the classic ESP32.
+        bus.write32(0x3ff4_4130 + 4 * 39, 0x80 | 4).unwrap();
+        esp_soc::SocBus::gpio_set_input(&mut bus, 4, false);
+        bus.tick(1);
+        assert_eq!(
+            bus.read32(PCNT + 0x60),
+            Ok(0),
+            "a falling edge does not count"
+        );
+        esp_soc::SocBus::gpio_set_input(&mut bus, 4, true);
+        bus.tick(1);
+        assert_eq!(bus.read32(PCNT + 0x60), Ok(1));
+        esp_soc::SocBus::gpio_set_input(&mut bus, 4, false);
+        bus.tick(1);
+        esp_soc::SocBus::gpio_set_input(&mut bus, 4, true);
+        bus.tick(1);
+        assert_eq!(bus.read32(PCNT + 0x60), Ok(2));
     }
 }

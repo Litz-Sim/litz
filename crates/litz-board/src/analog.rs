@@ -263,16 +263,21 @@ impl AnalogSolution {
 /// `config` supplies the rail and driver values. The result is deterministic:
 /// nodes are numbered in net order, elements are added in part order, and the
 /// solver itself has no nondeterminism.
+#[allow(clippy::too_many_arguments)] // The board's whole solve context.
 pub(crate) fn solve(
     flat: &FlatBoard,
     drives: &BTreeMap<(u16, u8), Drive>,
     pwm: &BTreeMap<(u16, u8), f64>,
+    analog: &BTreeMap<(u16, u8), f64>,
     parts: &[Box<dyn Part>],
     config: &AnalogConfig,
     powered: &[bool],
     driven: &BTreeMap<u16, f64>,
 ) -> Result<AnalogSolution, String> {
-    build_operating(flat, drives, pwm, parts, config, false, powered, driven)?.solve_dc(config)
+    build_operating(
+        flat, drives, pwm, analog, parts, config, false, powered, driven,
+    )?
+    .solve_dc(config)
 }
 
 /// Build the circuit at its operating point, with every regulated source that
@@ -294,6 +299,7 @@ pub(crate) fn build_operating(
     flat: &FlatBoard,
     drives: &BTreeMap<(u16, u8), Drive>,
     pwm: &BTreeMap<(u16, u8), f64>,
+    analog: &BTreeMap<(u16, u8), f64>,
     parts: &[Box<dyn Part>],
     config: &AnalogConfig,
     transient: bool,
@@ -308,8 +314,8 @@ pub(crate) fn build_operating(
     // that keeps moving with the input it depends on.
     for _ in 0..16 {
         let circuit = build(
-            flat, drives, pwm, parts, config, transient, &limited, &drooped, &converted, powered,
-            driven,
+            flat, drives, pwm, analog, parts, config, transient, &limited, &drooped, &converted,
+            powered, driven,
         )?;
         let solution = circuit.solve_dc(config)?;
         let folded = folded_sources(flat, parts, &solution);
@@ -324,8 +330,8 @@ pub(crate) fn build_operating(
         converted = next_converted;
     }
     build(
-        flat, drives, pwm, parts, config, transient, &limited, &drooped, &converted, powered,
-        driven,
+        flat, drives, pwm, analog, parts, config, transient, &limited, &drooped, &converted,
+        powered, driven,
     )
 }
 
@@ -650,6 +656,7 @@ pub(crate) fn build(
     flat: &FlatBoard,
     drives: &BTreeMap<(u16, u8), Drive>,
     pwm: &BTreeMap<(u16, u8), f64>,
+    analog: &BTreeMap<(u16, u8), f64>,
     parts: &[Box<dyn Part>],
     config: &AnalogConfig,
     transient: bool,
@@ -711,6 +718,7 @@ pub(crate) fn build(
                 && chip_volts(
                     drives.get(&(board, gpio)).copied().unwrap_or(Drive::HIGH_Z),
                     pwm.get(&(board, gpio)).copied(),
+                    analog.get(&(board, gpio)).copied(),
                     config,
                 )
                 .is_some()
@@ -779,6 +787,7 @@ pub(crate) fn build(
                 && chip_volts(
                     drives.get(&(board, gpio)).copied().unwrap_or(Drive::HIGH_Z),
                     pwm.get(&(board, gpio)).copied(),
+                    analog.get(&(board, gpio)).copied(),
                     config,
                 )
                 .is_some()
@@ -852,6 +861,7 @@ pub(crate) fn build(
             let Some(volts) = chip_volts(
                 drives.get(&(board, gpio)).copied().unwrap_or(Drive::HIGH_Z),
                 pwm.get(&(board, gpio)).copied(),
+                analog.get(&(board, gpio)).copied(),
                 config,
             ) else {
                 continue;
@@ -903,7 +913,17 @@ pub(crate) fn build(
 /// return `None`: an input is not a source. A running PWM replaces the level
 /// with its average, `duty × v33`, because a DC solve asks what the pin
 /// delivers over time rather than which half of the cycle it is in.
-fn chip_volts(drive: Drive, pwm_duty: Option<f64>, config: &AnalogConfig) -> Option<f64> {
+fn chip_volts(
+    drive: Drive,
+    pwm_duty: Option<f64>,
+    analog_volts: Option<f64>,
+    config: &AnalogConfig,
+) -> Option<f64> {
+    // A DAC is a programmed output level, not a duty: it wins over the pad's digital level and
+    // over an average PWM reading on the same pin.
+    if let Some(volts) = analog_volts {
+        return Some(volts.clamp(0.0, config.v33));
+    }
     if let Some(duty) = pwm_duty {
         return Some(config.v33 * duty.clamp(0.0, 1.0));
     }
@@ -1014,6 +1034,17 @@ enum Model {
         b: Option<usize>,
         henries: f64,
     },
+    /// A quartz crystal's Butterworth-Van Dyke model: a motional series
+    /// branch (ESR, Lm, Cm) in parallel with the package capacitance C0.
+    Crystal {
+        part: u16,
+        a: Option<usize>,
+        b: Option<usize>,
+        rm: f64,
+        lm: f64,
+        cm: f64,
+        c0: f64,
+    },
     /// A pushbutton: two contacts, each with two internally joined legs.
     Pushbutton {
         part: u16,
@@ -1039,6 +1070,13 @@ enum Model {
         total_ohms: f64,
     },
     Bjt {
+        part: u16,
+        collector: Option<usize>,
+        base: Option<usize>,
+        emitter: Option<usize>,
+        model: BjtModel,
+    },
+    Pnp {
         part: u16,
         collector: Option<usize>,
         base: Option<usize>,
@@ -1120,6 +1158,14 @@ impl Model {
                 b: Some(b),
                 ..
             } => sets.union(*a, *b),
+            // A crystal is an open circuit at DC. In transient it conducts
+            // through C0 and the motional arm, so its terminals belong to the
+            // same piece of the circuit.
+            Model::Crystal {
+                a: Some(a),
+                b: Some(b),
+                ..
+            } if transient => sets.union(*a, *b),
             Model::Pushbutton {
                 contacts, closed, ..
             } => {
@@ -1169,6 +1215,12 @@ impl Model {
                 base: Some(b),
                 emitter: Some(e),
                 ..
+            }
+            | Model::Pnp {
+                collector: Some(c),
+                base: Some(b),
+                emitter: Some(e),
+                ..
             } => {
                 sets.union(*c, *e);
                 sets.union(*b, *e);
@@ -1203,6 +1255,18 @@ impl Model {
                 node_of_net.get(*out).copied().flatten().is_some()
                     && node_of_net.get(*adjust).copied().flatten().is_some(),
             ),
+            // The motional arm needs one node between the resistor and the
+            // inductor, and one between the inductor and the capacitor.
+            Model::Crystal {
+                a: Some(a),
+                b: Some(b),
+                ..
+            } => {
+                2 * usize::from(
+                    node_of_net.get(*a).copied().flatten().is_some()
+                        && node_of_net.get(*b).copied().flatten().is_some(),
+                )
+            }
             _ => 0,
         }
     }
@@ -1469,6 +1533,57 @@ impl Model {
                     currents.push((*part, id));
                 }
             }
+            Model::Crystal {
+                part,
+                a,
+                b,
+                rm,
+                lm,
+                cm,
+                c0,
+            } => {
+                if let (Some(a), Some(b)) = (node(*a), node(*b)) {
+                    let after_esr = alloc();
+                    let after_lm = alloc();
+                    let id = add(
+                        netlist,
+                        Element::Resistor {
+                            a,
+                            b: after_esr,
+                            ohms: (*rm).max(MIN_OHMS),
+                        },
+                        "crystal ESR",
+                    )?;
+                    add(
+                        netlist,
+                        Element::Inductor {
+                            a: after_esr,
+                            b: after_lm,
+                            henries: (*lm).max(f64::MIN_POSITIVE),
+                        },
+                        "crystal motional inductance",
+                    )?;
+                    add(
+                        netlist,
+                        Element::Capacitor {
+                            a: after_lm,
+                            b,
+                            farads: (*cm).max(f64::MIN_POSITIVE),
+                        },
+                        "crystal motional capacitance",
+                    )?;
+                    add(
+                        netlist,
+                        Element::Capacitor {
+                            a,
+                            b,
+                            farads: (*c0).max(f64::MIN_POSITIVE),
+                        },
+                        "crystal shunt capacitance",
+                    )?;
+                    currents.push((*part, id));
+                }
+            }
             Model::Pushbutton {
                 part,
                 contacts,
@@ -1599,6 +1714,29 @@ impl Model {
                     currents.push((*part, id));
                 }
             }
+            Model::Pnp {
+                part,
+                collector,
+                base,
+                emitter,
+                model,
+            } => {
+                if let (Some(collector), Some(base), Some(emitter)) =
+                    (node(*collector), node(*base), node(*emitter))
+                {
+                    let id = add(
+                        netlist,
+                        Element::Pnp {
+                            collector,
+                            base,
+                            emitter,
+                            model: *model,
+                        },
+                        "PNP",
+                    )?;
+                    currents.push((*part, id));
+                }
+            }
             Model::Mosfet {
                 part,
                 drain,
@@ -1710,6 +1848,15 @@ fn part_model(
                 ohms,
             })
         }
+        // A speaker is the load its voice coil presents; the rated power is
+        // not an electrical element, it is what the board compares the
+        // solved power against when it reports the part's state.
+        "speaker" => Some(Model::Resistor {
+            part: index,
+            a: net(pin(&["1"])),
+            b: net(pin(&["2"])),
+            ohms: attr("resistance").and_then(parse_resistance).unwrap_or(8.0),
+        }),
         // The meter is one two-terminal element whose resistance is the mode:
         // a voltmeter stands across the circuit, an ammeter in series with
         // it. Its reading is the voltage across (or current through) that same
@@ -1890,7 +2037,7 @@ fn part_model(
                 volts,
             })
         }
-        "signal-generator" => {
+        "signal-generator" | "microphone" | "sn76489" | "ym3812" => {
             // The engine owns the waveform; the source's value is whatever it
             // reports on OUT at the current phase. A pin that reports no
             // voltage contributes no source to the solve.
@@ -1938,6 +2085,26 @@ fn part_model(
                 a: net(pin(&["1", "A"])),
                 b: net(pin(&["2", "B"])),
                 henries,
+            })
+        }
+        "crystal" => {
+            let hz = attr("frequency").and_then(parse_hz).unwrap_or(16_000_000.0);
+            let load = attr("load_capacitance")
+                .and_then(parse_capacitance)
+                .unwrap_or(12e-12);
+            let c0 = attr("shunt_capacitance")
+                .and_then(parse_capacitance)
+                .unwrap_or(5e-12);
+            let esr = attr("esr").and_then(parse_resistance).unwrap_or(50.0);
+            let values = crystal_values(hz, load, c0, esr);
+            Some(Model::Crystal {
+                part: index,
+                a: net(pin(&["1", "A"])),
+                b: net(pin(&["2", "B"])),
+                rm: values.rm,
+                lm: values.lm,
+                cm: values.cm,
+                c0: values.c0,
             })
         }
         "pushbutton" => {
@@ -1996,12 +2163,7 @@ fn part_model(
             })
         }
         "bjt" => {
-            // The solver's Ebers-Moll model is NPN. A PNP device is not the
-            // mirror of these equations, so leave it unsolved rather than
-            // compute a wrong operating point.
-            if attr("polarity").is_some_and(|polarity| polarity.eq_ignore_ascii_case("pnp")) {
-                return None;
-            }
+            let pnp = attr("polarity").is_some_and(|polarity| polarity.eq_ignore_ascii_case("pnp"));
             let beta = attr("beta")
                 .and_then(|text| text.trim().parse::<f64>().ok())
                 .unwrap_or(100.0);
@@ -2012,16 +2174,32 @@ fn part_model(
             let early_voltage = attr("early_voltage")
                 .and_then(|text| text.trim().parse::<f64>().ok())
                 .unwrap_or(100.0);
-            Some(Model::Bjt {
-                part: index,
-                collector: net(pin(&["C", "collector", "c"])),
-                base: net(pin(&["B", "base", "b"])),
-                emitter: net(pin(&["E", "emitter", "e"])),
-                model: BjtModel {
-                    beta,
-                    vbe_on,
-                    early_voltage,
-                },
+            let (collector, base, emitter) = (
+                net(pin(&["C", "collector", "c"])),
+                net(pin(&["B", "base", "b"])),
+                net(pin(&["E", "emitter", "e"])),
+            );
+            let model = BjtModel {
+                beta,
+                vbe_on,
+                early_voltage,
+            };
+            Some(if pnp {
+                Model::Pnp {
+                    part: index,
+                    collector,
+                    base,
+                    emitter,
+                    model,
+                }
+            } else {
+                Model::Bjt {
+                    part: index,
+                    collector,
+                    base,
+                    emitter,
+                    model,
+                }
             })
         }
         "mosfet" => {
@@ -2123,6 +2301,68 @@ fn diode_at(vf: f64, ideality: f64) -> DiodeModel {
 
 /// Parse a resistance as a diagram writes it: `220`, `10k`, `4k7`, `1M`,
 /// `2.2k`, `4R7`. Returns `None` for text that is not a number.
+/// A crystal frequency as a manifest writes it. The catalog's clock parts use
+/// `k` and `m` for kilo and mega, so `16m` is a 16 MHz part, not millihertz.
+fn parse_hz(text: &str) -> Option<f64> {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text.strip_suffix("hz").unwrap_or(&text).trim();
+    let (number, scale) = if let Some(number) = text.strip_suffix('k') {
+        (number, 1e3)
+    } else if let Some(number) = text.strip_suffix('m') {
+        (number, 1e6)
+    } else if let Some(number) = text.strip_suffix('g') {
+        (number, 1e9)
+    } else {
+        (text, 1.0)
+    };
+    number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|value| value * scale)
+        .filter(|value| *value > 0.0)
+}
+
+/// The lumped parameters of a quartz crystal.
+struct CrystalValues {
+    /// Series resistance at the series resonance, in ohms.
+    rm: f64,
+    /// Motional inductance, in henries.
+    lm: f64,
+    /// Motional capacitance, in farads.
+    cm: f64,
+    /// Package and electrode capacitance, in farads.
+    c0: f64,
+}
+
+/// Quartz has a motional capacitance of a few tens of femtofarads; 20 fF is a
+/// representative HC-49 value and keeps the model stable across the parts a
+/// diagram is likely to use.
+const CRYSTAL_MOTIONAL_CAPACITANCE: f64 = 20e-15;
+
+/// Build the Butterworth-Van Dyke arms from the frequency printed on the can.
+///
+/// A crystal's nominal frequency is its load resonance with the specified
+/// load capacitance, so the series resonance sits slightly below it:
+/// `f_load = f_series · (1 + Cm / (2 · (C0 + CL)))`. Solving that for the
+/// series resonance and then `Lm` from `f_series = 1 / (2π·√(Lm·Cm))` gives a
+/// model whose parallel resonance with the application's load capacitors is
+/// where the datasheet says it should be.
+fn crystal_values(hz: f64, load: f64, c0: f64, esr: f64) -> CrystalValues {
+    let c0 = c0.max(1e-15);
+    let load = load.max(1e-15);
+    let nominal = hz.max(1.0);
+    let cm = CRYSTAL_MOTIONAL_CAPACITANCE;
+    let series = nominal / (1.0 + cm / (2.0 * (c0 + load)));
+    let lm = 1.0 / ((std::f64::consts::TAU * series).powi(2) * cm);
+    CrystalValues {
+        rm: esr.max(1e-3),
+        lm,
+        cm,
+        c0,
+    }
+}
+
 pub(crate) fn parse_resistance(text: &str) -> Option<f64> {
     let cleaned = text.trim().replace([' ', '_'], "");
     let mut text = cleaned.as_str();
@@ -2305,5 +2545,95 @@ mod tests {
         let model = led_model("green");
         let vf = 2.0 * THERMAL_VOLTAGE * (0.02 / model.saturation_current + 1.0).ln();
         assert!((vf - 2.0).abs() < 1e-9, "{vf}");
+    }
+
+    #[test]
+    fn a_crystal_model_puts_its_load_resonance_at_the_nominal_frequency() {
+        let values = crystal_values(16e6, 12e-12, 5e-12, 50.0);
+        let series = 1.0 / (std::f64::consts::TAU * (values.lm * values.cm).sqrt());
+        let load = series * (1.0 + values.cm / (2.0 * (values.c0 + 12e-12)));
+        assert!(
+            (load - 16e6).abs() / 16e6 < 1e-12,
+            "load resonance {load:e} Hz"
+        );
+        assert!(
+            series < 16e6,
+            "the series resonance sits below the load one"
+        );
+        assert_eq!(values.rm, 50.0);
+    }
+
+    #[test]
+    fn crystal_frequency_text_uses_mega_not_milli() {
+        assert_eq!(parse_hz("16m"), Some(16e6));
+        assert_eq!(parse_hz("16MHz"), Some(16e6));
+        assert_eq!(parse_hz("32.768k"), Some(32_768.0));
+        assert_eq!(parse_hz("8G"), Some(8e9));
+        assert_eq!(parse_hz("nonsense"), None);
+    }
+
+    #[test]
+    fn the_crystal_arms_resonate_in_an_ac_sweep() {
+        use litz_analog::AcRequest;
+
+        let values = crystal_values(1e6, 12e-12, 5e-12, 10.0);
+        let series = 1.0 / (std::f64::consts::TAU * (values.lm * values.cm).sqrt());
+        let mut net = Netlist::new(5); // 0 gnd, 1 source, 2 crystal, 3 after ESR, 4 after Lm
+        net.add(Element::AcVoltageSource {
+            p: 1,
+            n: 0,
+            amplitude: 1.0,
+            phase_deg: 0.0,
+        })
+        .unwrap();
+        net.add(Element::Resistor {
+            a: 1,
+            b: 2,
+            ohms: 1_000.0,
+        })
+        .unwrap();
+        net.add(Element::Resistor {
+            a: 2,
+            b: 3,
+            ohms: values.rm,
+        })
+        .unwrap();
+        net.add(Element::Inductor {
+            a: 3,
+            b: 4,
+            henries: values.lm,
+        })
+        .unwrap();
+        net.add(Element::Capacitor {
+            a: 4,
+            b: 0,
+            farads: values.cm,
+        })
+        .unwrap();
+        net.add(Element::Capacitor {
+            a: 2,
+            b: 0,
+            farads: values.c0,
+        })
+        .unwrap();
+
+        let sweep = net
+            .ac_sweep(AcRequest::frequencies([series * 0.8, series, series * 1.2]))
+            .unwrap();
+        let at = |index: usize| {
+            sweep
+                .point(index)
+                .unwrap()
+                .node_voltage(2)
+                .unwrap()
+                .magnitude()
+        };
+        assert!(
+            at(1) < at(0) && at(1) < at(2),
+            "the crystal should pull the node down at resonance: {:.6}, {:.6}, {:.6}",
+            at(0),
+            at(1),
+            at(2)
+        );
     }
 }

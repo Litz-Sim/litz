@@ -61,14 +61,17 @@ fn a_guest_central_discovers_and_uses_the_scan_lists_table() {
         scan_response: Vec::new(),
         gatt: vec![GattService {
             uuid: 0x180f,
+            uuid128: None,
             characteristics: vec![
                 GattCharacteristic {
                     uuid: 0x2a19,
+                    uuid128: None,
                     flags: 1,
                     value: vec![0x64],
                 },
                 GattCharacteristic {
                     uuid: 0x2a1a,
+                    uuid128: None,
                     flags: 3,
                     value: Vec::new(),
                 },

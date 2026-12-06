@@ -96,6 +96,23 @@ pub trait Chip {
         Err("this backend has no external PSRAM".into())
     }
 
+    /// Put a card holding `image` in the chip's SD socket. Returns a one-line
+    /// description of what went in. A backend without an SD host leaves the
+    /// default, which reports the absence rather than pretending.
+    fn attach_sd_card(&mut self, _image: Vec<u8>) -> Result<String, String> {
+        Err("this backend has no SD card host".into())
+    }
+
+    /// Run a USB-host command file against the chip's USB-OTG device port, as
+    /// `--usb-host` does: `attach`, `msc`, `mount`, `ls`, `fat-read`, and the
+    /// rest of the vendor script language. Emulated time advances as it runs,
+    /// so the firmware answers the host on its own. A backend without a device
+    /// port leaves the default, which reports the absence rather than
+    /// pretending.
+    fn run_usb_host(&mut self, _script: &str) -> Result<(), String> {
+        Err("this backend has no USB-OTG device port".into())
+    }
+
     /// Start the firmware and return its entry address.
     fn boot(&mut self) -> Result<u32, String>;
 
@@ -240,6 +257,13 @@ pub trait Chip {
         None
     }
 
+    /// The PCM samples the chip's I2S transmitter has sent, as signed 16-bit
+    /// mono, with the rate it ran at. A backend with no I2S model, or a run
+    /// that sent no frames, answers with an empty slice and the default rate.
+    fn audio(&self) -> (&[i16], u32) {
+        (&[], 44_100)
+    }
+
     /// The debugger surface, when the backend has one. The protocol lives in
     /// the CLI; handing it a `ChipDebug` keeps every register and memory
     /// access on the backend that owns it.
@@ -308,6 +332,12 @@ impl<T: Chip + ?Sized> Chip for Box<T> {
     fn set_psram_size(&mut self, bytes: usize) -> Result<(), String> {
         (**self).set_psram_size(bytes)
     }
+    fn attach_sd_card(&mut self, image: Vec<u8>) -> Result<String, String> {
+        (**self).attach_sd_card(image)
+    }
+    fn run_usb_host(&mut self, script: &str) -> Result<(), String> {
+        (**self).run_usb_host(script)
+    }
     fn boot(&mut self) -> Result<u32, String> {
         (**self).boot()
     }
@@ -352,6 +382,15 @@ impl<T: Chip + ?Sized> Chip for Box<T> {
     }
     fn flash_image(&self) -> Option<Vec<u8>> {
         (**self).flash_image()
+    }
+    fn audio(&self) -> (&[i16], u32) {
+        (**self).audio()
+    }
+    fn display(&mut self) -> Option<(u32, u32, Vec<u16>, u64)> {
+        (**self).display()
+    }
+    fn display_version(&mut self) -> u64 {
+        (**self).display_version()
     }
     fn save_display(&mut self, path: &std::path::Path) -> Result<(), String> {
         (**self).save_display(path)

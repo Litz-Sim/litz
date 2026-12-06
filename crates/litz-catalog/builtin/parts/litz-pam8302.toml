@@ -1,0 +1,42 @@
+[part]
+id = "litz-pam8302"
+name = "PAM8302"
+version = "1.0.0"
+description = "Mono 2.5 W class-D audio amplifier module"
+license = "MIT"
+
+[pins.VIN]
+kind = "power"
+
+[pins.GND]
+kind = "ground"
+
+[pins.SD]
+kind = "digital-in"
+label = "enable, high to run"
+
+[pins."IN+"]
+kind = "analog-in"
+
+[pins."IN-"]
+kind = "analog-in"
+
+[pins."OUT+"]
+kind = "analog-out"
+label = "bridge output, positive"
+
+[pins."OUT-"]
+kind = "analog-out"
+label = "bridge output, negative"
+
+[attrs.gain]
+type = "string"
+default = "16"
+
+[attrs.supply]
+type = "string"
+default = "5"
+
+[simulation]
+backend = "builtin"
+engine = "pam8302"

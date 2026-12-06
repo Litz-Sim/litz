@@ -17,6 +17,8 @@ const BOARDS: &[(&str, &str, u32)] = &[
     ("board-esp32-s3-devkitc-1-n16r8", "esp32s3", 48),
     ("board-esp32-c6-devkitm-1", "esp32c6", 23),
     ("board-esp32-c3-supermini", "esp32c3", 21),
+    ("board-waveshare-p4-lcd35", "esp32p4rev3", 56),
+    ("board-esp32-s31-mosaico", "esp32s31", 61),
     ("board-seeed-xiao-esp32c6", "esp32c6", 23),
     ("board-seeed-xiao-rp2040", "rp2040", 29),
     ("board-raspberry-pi-pico-2", "rp2350", 29),
@@ -73,5 +75,22 @@ fn new_board_manifests_load_and_map_their_pins() {
             );
         }
         assert!(!seen.is_empty(), "{id} maps no GPIO pins");
+    }
+}
+
+/// A board whose parts the chip crate carries records the vendor model name,
+/// so the runner can hand it to the backend instead of leaving the board's
+/// panel and touch controller out of the run.
+#[test]
+fn a_vendor_board_names_its_model() {
+    let models = [
+        ("board-waveshare-p4-lcd35", "waveshare-p4-lcd35"),
+        ("board-esp32-s31-mosaico", "mosaico"),
+    ];
+    for (id, model) in models {
+        let (catalog, loaded) = load(id);
+        assert_eq!(loaded, id);
+        let info = catalog.get(id).and_then(|manifest| manifest.board.as_ref());
+        assert_eq!(info.and_then(|info| info.model.as_deref()), Some(model));
     }
 }

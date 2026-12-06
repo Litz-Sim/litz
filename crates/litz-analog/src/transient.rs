@@ -97,6 +97,16 @@ impl Transient {
         &self.netlist
     }
 
+    /// Starts stepping with a new voltage on an ideal source.
+    ///
+    /// This is how a caller drives a transient from a changing waveform: the
+    /// netlist and the reactive state stay as they are, only the source value
+    /// changes. The next [`Transient::step`] uses it. Non-source elements are
+    /// rejected with [`Error::NotAVoltageSource`].
+    pub fn set_source_voltage(&mut self, id: ElementId, volts: f64) -> Result<(), Error> {
+        self.netlist.set_voltage(id, volts)
+    }
+
     /// Simulation time at the end of the last step, in seconds.
     pub fn time(&self) -> f64 {
         self.time

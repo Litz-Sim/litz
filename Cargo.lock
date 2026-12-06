@@ -1204,6 +1204,7 @@ dependencies = [
  "litz-net",
  "litz-part-wasm",
  "litz-radio",
+ "oplon",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -1348,14 +1349,14 @@ dependencies = [
 
 [[package]]
 name = "litz-esp-periph"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "litz-emu-core",
 ]
 
 [[package]]
 name = "litz-esp-soc"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "litz-emu-core",
  "litz-esp-periph",
@@ -1363,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "litz-esp32"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "litz-emu-core",
  "litz-esp-periph",
@@ -1373,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "litz-esp32c3"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "litz-emu-core",
  "litz-esp-periph",
@@ -1383,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "litz-esp32c6"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "litz-emu-core",
  "litz-esp-periph",
@@ -1404,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "litz-esp32s3"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "litz-emu-core",
  "litz-esp-periph",
@@ -1705,6 +1706,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "oplon"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0df1044d4a29bc6db30e653b263b80599bcb4f15c0c0e2c61f9ac32f71d58de3"
 
 [[package]]
 name = "p256"

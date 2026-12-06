@@ -96,6 +96,13 @@ pub struct Controller {
     default_link_policy: u16,
     /// LL Privacy's resolving list: the peers' identity addresses (type, address in HCI order).
     resolving: Vec<(u8, [u8; 6])>,
+    /// LE Extended Advertising is enabled on set 0, whose data may exceed the legacy 31 bytes.
+    ext_adv: bool,
+    ext_adv_data: Vec<u8>,
+    /// The host asked for LE Extended Scanning, so reports use the extended format.
+    ext_scan: bool,
+    encrypted: bool,
+    random_address: [u8; 6],
 }
 
 impl Default for Controller {
@@ -119,6 +126,11 @@ impl Controller {
             local_name: [0; 248],
             default_link_policy: 0,
             resolving: Vec::new(),
+            ext_adv: false,
+            ext_adv_data: Vec::new(),
+            ext_scan: false,
+            encrypted: false,
+            random_address: [0; 6],
         }
     }
     pub fn pop_packet(&mut self) -> Option<Vec<u8>> {
@@ -152,6 +164,7 @@ impl Controller {
     fn connect(&mut self, guest_central: bool, addr: [u8; 6]) {
         self.connected = true;
         self.advertising = false;
+        self.ext_adv = false;
         let mut e = vec![1, 0, HANDLE as u8, 0, if guest_central { 0 } else { 1 }, 0];
         e.extend_from_slice(&addr);
         e.extend_from_slice(&[24, 0, 0, 0, 0xf4, 1, 0]);
@@ -163,6 +176,39 @@ impl Controller {
             self.adv.clone(),
             self.scan_response.clone(),
         ));
+    }
+    fn ext_advertisement(&mut self) {
+        self.emit(LinkEvent::Advertising(
+            self.ext_adv_data.clone(),
+            self.scan_response.clone(),
+        ));
+    }
+    /// LE Extended Advertising Report (Bluetooth Core 5.4 Vol 4 Part E 7.7.65.13). Event type bit
+    /// 4 tells the host the report came from an extended advertiser; no periodic advertising or
+    /// directed advertising is modelled, so those fields stay 0.
+    fn extended_report(
+        &mut self,
+        addr: [u8; 6],
+        addr_type: u8,
+        data: &[u8],
+        scan_response: &[u8],
+        rssi: i8,
+        active: bool,
+    ) {
+        for (kind, payload) in [(0x02u16, data), (0x04, scan_response)] {
+            if kind == 4 && !active {
+                continue;
+            }
+            let mut e = vec![0x0d, 1];
+            e.extend_from_slice(&(kind | 0x10).to_le_bytes());
+            e.push(addr_type);
+            e.extend_from_slice(&addr);
+            e.extend_from_slice(&[1, 0, 0xff, 0x7f, rssi as u8, 0, 0, 0]);
+            e.extend_from_slice(&[0; 6]);
+            e.push(payload.len() as u8);
+            e.extend_from_slice(payload);
+            self.event(0x3e, &e);
+        }
     }
     pub fn send(&mut self, packet: &[u8]) {
         match packet.first() {
@@ -180,6 +226,20 @@ impl Controller {
     }
     fn hci(&mut self, op: u16, p: &[u8]) {
         let expected = match op {
+            LE_SET_EXTENDED_ADVERTISING_DATA | LE_SET_EXTENDED_SCAN_RESPONSE_DATA => {
+                p.get(3).map(|n| 4 + *n as usize)
+            }
+            LE_SET_EXTENDED_ADVERTISING_ENABLE => p.get(1).map(|n| 2 + 4 * *n as usize),
+            LE_SET_EXTENDED_SCAN_PARAMETERS => p.get(2).map(|n| 3 + 5 * *n as usize),
+            LE_EXTENDED_CREATE_CONNECTION => p.get(9).map(|n| 10 + 16 * *n as usize),
+            WRITE_AUTHENTICATION_ENABLE => Some(1),
+            LE_START_ENCRYPTION => Some(28),
+            LE_LTK_REPLY => Some(18),
+            LE_LTK_NEG_REPLY => Some(2),
+            LE_SET_EXTENDED_ADVERTISING_PARAMETERS => Some(24),
+            LE_SET_EXTENDED_SCAN_ENABLE => Some(6),
+            LE_READ_MAXIMUM_ADVERTISING_DATA_LENGTH
+            | LE_READ_NUMBER_OF_SUPPORTED_ADVERTISING_SETS => Some(0),
             RESET
             | READ_LOCAL_NAME
             | READ_LOCAL_VERSION
@@ -258,6 +318,10 @@ impl Controller {
                 self.adv.clear();
                 self.scan_response.clear();
                 self.active_scan = false;
+                self.ext_adv = false;
+                self.ext_adv_data.clear();
+                self.ext_scan = false;
+                self.encrypted = false;
                 self.packets.clear();
                 self.resolving.clear();
                 self.complete(op, &[0]);
@@ -329,7 +393,8 @@ impl Controller {
             // LE feature bit 6, LL Privacy (Bluetooth Core 5.4 Vol 6 Part B 4.6): a host stack
             // sizes its resolving list only when the controller reports it, and IDF's Bluedroid
             // adds its default entry either way (#296).
-            LE_READ_LOCAL_FEATURES => self.complete(op, &[0, 0x40, 0, 0, 0, 0, 0, 0, 0]),
+            // LL Privacy (byte 0 bit 6) and LE Extended Advertising (byte 1 bit 4).
+            LE_READ_LOCAL_FEATURES => self.complete(op, &[0, 0x40, 0x10, 0, 0, 0, 0, 0, 0]),
             LE_READ_ADVERTISING_TX_POWER => self.complete(op, &[0, 0]),
             LE_READ_FILTER_ACCEPT_LIST_SIZE => self.complete(op, &[0, 8]),
             LE_READ_SUPPORTED_STATES => self.complete(op, &[0, 0xff, 0x07, 0, 0, 0, 0, 0, 0]),
@@ -496,6 +561,111 @@ impl Controller {
                 self.complete(op, &[status]);
             }
             READ_RSSI => self.complete(op, &[0, p[0], p[1], (-35i8) as u8]),
+            LE_SET_RANDOM_ADDRESS => {
+                self.random_address.copy_from_slice(p);
+                self.complete(op, &[0]);
+            }
+            WRITE_AUTHENTICATION_ENABLE => self.complete(op, &[0]),
+            LE_START_ENCRYPTION => {
+                if !self.connected || word(p) != HANDLE {
+                    self.complete(op, &[0x0c]);
+                    return;
+                }
+                self.encrypted = true;
+                self.complete(op, &[0]);
+                // Encryption Change: status, handle, encryption enabled (Bluetooth Core 5.4
+                // Vol 4 Part E 7.7.8). The supplied LTK is accepted as the peer's.
+                self.event(0x08, &[0, HANDLE as u8, 0, 1]);
+            }
+            LE_LTK_REPLY => {
+                if !self.connected || word(p) != HANDLE {
+                    self.complete(op, &[0x0c]);
+                    return;
+                }
+                self.encrypted = true;
+                self.complete(op, &[0]);
+                self.event(0x08, &[0, HANDLE as u8, 0, 1]);
+            }
+            LE_LTK_NEG_REPLY => {
+                if !self.connected || word(p) != HANDLE {
+                    self.complete(op, &[0x0c]);
+                    return;
+                }
+                self.encrypted = false;
+                self.complete(op, &[0]);
+                self.event(0x08, &[0x05, HANDLE as u8, 0, 0]);
+            }
+            LE_READ_MAXIMUM_ADVERTISING_DATA_LENGTH => self.complete(op, &[0, 0x72, 0x06]),
+            LE_READ_NUMBER_OF_SUPPORTED_ADVERTISING_SETS => self.complete(op, &[0, 1]),
+            LE_SET_EXTENDED_ADVERTISING_PARAMETERS => {
+                if p[0] != 0 {
+                    self.complete(op, &[0x12]);
+                    return;
+                }
+                self.complete(op, &[0]);
+            }
+            LE_SET_EXTENDED_ADVERTISING_DATA | LE_SET_EXTENDED_SCAN_RESPONSE_DATA => {
+                if p[0] != 0 || p[1] > 3 {
+                    self.complete(op, &[0x12]);
+                    return;
+                }
+                let (len, data) = (p[3] as usize, p[4..].to_vec());
+                if data.len() < len {
+                    self.complete(op, &[0x12]);
+                    return;
+                }
+                let data = &data[..len];
+                match p[1] {
+                    0 => self.ext_adv_data.extend_from_slice(data), // intermediate fragment
+                    1 | 3 => {
+                        self.ext_adv_data = data.to_vec();
+                    }
+                    _ => {} // 2: the controller keeps what it has
+                }
+                self.complete(op, &[0]);
+                if self.ext_adv {
+                    self.ext_advertisement();
+                }
+            }
+            LE_SET_EXTENDED_ADVERTISING_ENABLE => {
+                if p[0] > 1 || (p[1] != 0 && (p[1] != 1 || p.get(2) != Some(&0))) {
+                    self.complete(op, &[0x12]);
+                    return;
+                }
+                self.ext_adv = p[0] == 1;
+                self.complete(op, &[0]);
+                if self.ext_adv {
+                    self.ext_advertisement();
+                } else {
+                    self.emit(LinkEvent::AdvertisingStopped);
+                }
+            }
+            LE_SET_EXTENDED_SCAN_PARAMETERS => self.complete(op, &[0]),
+            LE_SET_EXTENDED_SCAN_ENABLE => {
+                if p[0] > 1 || p[1] > 1 {
+                    self.complete(op, &[0x12]);
+                    return;
+                }
+                self.ext_scan = p[0] == 1;
+                self.complete(op, &[0]);
+                if p[0] == 1 {
+                    self.emit(LinkEvent::Scan(self.active_scan));
+                } else {
+                    self.emit(LinkEvent::ScanStopped);
+                }
+            }
+            LE_EXTENDED_CREATE_CONNECTION => {
+                if p[2] > 1 {
+                    self.status(op, 0x12);
+                    return;
+                }
+                let mut addr = [0u8; 6];
+                addr.copy_from_slice(&p[3..9]);
+                self.status(op, if self.connected { 0x0c } else { 0 });
+                if !self.connected {
+                    self.connect(true, addr);
+                }
+            }
             HOST_COMPLETED_PACKETS => {} // Host Number Of Completed Packets has no completion event.
             SET_EVENT_MASK
             | WRITE_CONNECTION_ACCEPT_TIMEOUT
@@ -512,7 +682,6 @@ impl Controller {
             | WRITE_LE_HOST_SUPPORT
             | WRITE_SECURE_CONNECTIONS_HOST_SUPPORT
             | LE_SET_EVENT_MASK
-            | LE_SET_RANDOM_ADDRESS
             | LE_SET_ADVERTISING_PARAMETERS
             | LE_CREATE_CONNECTION_CANCEL
             | LE_CLEAR_FILTER_ACCEPT_LIST
@@ -587,6 +756,10 @@ impl HciController for Controller {
                     self.connect(false, PEER)
                 }
                 LinkAction::Advertisement(data, active) => {
+                    if self.ext_scan {
+                        self.extended_report(PEER, 0, &data, &[], -35, active);
+                        continue;
+                    }
                     let mut e = vec![2, 1, 0, 0];
                     e.extend_from_slice(&PEER);
                     e.push(data.len() as u8);
@@ -607,6 +780,10 @@ impl HciController for Controller {
                     rssi,
                     active,
                 } => {
+                    if self.ext_scan {
+                        self.extended_report(addr, addr_type, &data, &scan_response, rssi, active);
+                        continue;
+                    }
                     // LE Advertising Report (Bluetooth Core 5.4, Vol 4 Part E 7.7.65.2): ADV_SCAN_IND
                     // (0x02, scannable, not connectable: Vol 6 Part B 2.3.1.4), and for an active scan
                     // SCAN_RSP (0x04), an empty one too, as a scannable advertiser answers every scan

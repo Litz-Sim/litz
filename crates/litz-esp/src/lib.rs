@@ -144,13 +144,17 @@ pub mod backend {
     /// PSRAM size, the P4 a wafer revision, the S31 nothing — so the factory is
     /// the one per-chip detail, and everything above it is generic. The cell
     /// carries the GP-SPI clock the guest programmed, from an MMIO observer to
-    /// the board model that reconstructs the wires.
+    /// the board model that reconstructs the wires. `model` is the board
+    /// manifest's vendor model (`waveshare-p4-lcd35`, `mosaico`), which only a
+    /// chip crate that carries that board's devices can put underneath the
+    /// wires.
     pub type BusFactory<S> = fn(
         [u8; 6],
         usize,
         Option<Rc<RefCell<LitzBoard>>>,
         u16,
         Rc<Cell<[u32; 2]>>,
+        Option<&str>,
     ) -> <S as Soc>::Bus;
 
     /// An esp32sim machine attached to a Litz board.
@@ -171,6 +175,9 @@ pub mod backend {
         /// The PWM duty last handed to the board per pad, so a run that did
         /// not touch a timer does not re-stamp the analog view.
         pwm: BTreeMap<u8, f64>,
+        /// The DAC voltage last handed to the board per pad, so a run that did
+        /// not touch the DAC does not re-stamp the analog view.
+        dac: BTreeMap<u8, f64>,
         /// The firmware's ELF, when the project supplies one. esp32sim's HCI
         /// Bluetooth controller is started by patching the guest's controller
         /// task, so it needs the symbol table; the same symbols name addresses
@@ -214,6 +221,10 @@ pub mod backend {
         /// The latest programmed rate per GP-SPI host (2 and 3), written by an
         /// MMIO observer and read when a transfer reaches the board.
         spi_rates: Rc<Cell<[u32; 2]>>,
+        /// The board manifest's vendor board model, when it names one. The
+        /// chip crate that carries the board supplies the panel, touch and
+        /// audio behind the diagram's wires.
+        model: Option<String>,
     }
 
     /// Starts a GDB session over one chip.
@@ -244,7 +255,7 @@ pub mod backend {
         /// callers use the per-chip `new`.
         fn bare(mac: [u8; 6], flash: usize, bus_for: BusFactory<S>) -> Self {
             let spi_rates = Rc::new(Cell::new([0; 2]));
-            let machine = Self::build(mac, flash, bus_for, None, 0, Rc::clone(&spi_rates));
+            let machine = Self::build(mac, flash, bus_for, None, 0, Rc::clone(&spi_rates), None);
             Self {
                 machine,
                 board: None,
@@ -254,6 +265,7 @@ pub mod backend {
                 bootloader_loaded: false,
                 analog: Vec::new(),
                 pwm: BTreeMap::new(),
+                dac: BTreeMap::new(),
                 elf: None,
                 gdb: None,
                 guest_call: None,
@@ -266,6 +278,7 @@ pub mod backend {
                 ble_peers: Vec::new(),
                 spi_clock: None,
                 spi_rates,
+                model: None,
             }
         }
 
@@ -276,8 +289,10 @@ pub mod backend {
             board: Option<Rc<RefCell<LitzBoard>>>,
             index: u16,
             spi_rates: Rc<Cell<[u32; 2]>>,
+            model: Option<&str>,
         ) -> Machine<S> {
-            let mut machine = Machine::new(mac, bus_for(mac, flash, board, index, spi_rates));
+            let mut machine =
+                Machine::new(mac, bus_for(mac, flash, board, index, spi_rates, model));
             // The scheduling batching knobs default from `ESP32SIM_VQ` /
             // `ESP32SIM_BB` at construction; pin them to the plain one-quantum
             // schedule, which is the bit-exact reference the batching is
@@ -306,7 +321,21 @@ pub mod backend {
         /// per development-board instance; the board is the same object, and
         /// the index keeps two boards' GPIO 4 apart. The machine is rebuilt
         /// here, which is why images are loaded after this call.
-        pub fn with_shared_board(mut self, board: Rc<RefCell<LitzBoard>>, index: u16) -> Self {
+        pub fn with_shared_board(self, board: Rc<RefCell<LitzBoard>>, index: u16) -> Self {
+            self.with_shared_board_model(board, index, None)
+        }
+
+        /// Attach a board and select the vendor board model its manifest
+        /// names, such as `waveshare-p4-lcd35`. A chip crate that does not
+        /// carry that model reports it at boot rather than silently wiring
+        /// only the diagram.
+        pub fn with_shared_board_model(
+            mut self,
+            board: Rc<RefCell<LitzBoard>>,
+            index: u16,
+            model: Option<&str>,
+        ) -> Self {
+            self.model = model.map(str::to_string);
             self.machine = Self::build(
                 self.mac,
                 self.flash,
@@ -314,6 +343,7 @@ pub mod backend {
                 Some(Rc::clone(&board)),
                 index,
                 Rc::clone(&self.spi_rates),
+                model,
             );
             self.board = Some(board);
             self.board_index = index;
@@ -485,6 +515,32 @@ pub mod backend {
                 }
             }
             self.analog = now;
+        }
+
+        /// Hand the board each pad's DAC voltage, so the analog view sources a
+        /// DAC pin at the programmed level instead of at a digital drive.
+        fn publish_dac(&mut self) {
+            let Some(board) = self.board.clone() else {
+                return;
+            };
+            let mut next = BTreeMap::new();
+            for (pin, millivolts) in self.machine.bus.dac_outputs() {
+                next.insert(pin, f64::from(millivolts) / 1000.0);
+            }
+            if next == self.dac {
+                return;
+            }
+            let now = (self.seconds() * 1e9) as u64;
+            let mut board = board.borrow_mut();
+            for &pin in self.dac.keys() {
+                if !next.contains_key(&pin) {
+                    board.set_chip_analog_on(self.board_index, pin, None, now);
+                }
+            }
+            for (&pin, &volts) in &next {
+                board.set_chip_analog_on(self.board_index, pin, Some(volts), now);
+            }
+            self.dac = next;
         }
 
         /// Hand the board each pad's LEDC duty, so the analog view can read a
@@ -1054,11 +1110,13 @@ pub mod backend {
                     .iter()
                     .map(|service| esp_soc::ble::peer::GattService {
                         uuid: service.uuid,
+                        uuid128: None,
                         characteristics: service
                             .characteristics
                             .iter()
                             .map(|characteristic| esp_soc::ble::peer::GattCharacteristic {
                                 uuid: characteristic.uuid,
+                                uuid128: None,
                                 flags: characteristic.flags,
                                 value: characteristic.value.clone(),
                             })
@@ -1100,11 +1158,20 @@ pub mod backend {
         board: Option<Rc<RefCell<LitzBoard>>>,
         index: u16,
         spi_rates: Rc<Cell<[u32; 2]>>,
+        model: Option<&str>,
     ) -> esp32c3::bus::SocBus {
         const CPU_HZ: u64 = esp32c3::periph::CPU_HZ;
         let mut bus = esp32c3::bus::SocBus::new(flash, mac);
         if let Some(board) = board {
-            bus.board = Box::new(LitzModel::new(board, CPU_HZ, index, spi_rates));
+            bus.board = Box::new(LitzModel::new(
+                board,
+                CPU_HZ,
+                index,
+                spi_rates,
+                BoardClock::Cycles,
+                model,
+                None,
+            ));
             // The bus caches which callbacks the board wants and reconnects the
             // board's current input levels; both happen here.
             bus.attach_board_devices();
@@ -1133,11 +1200,20 @@ pub mod backend {
         board: Option<Rc<RefCell<LitzBoard>>>,
         index: u16,
         spi_rates: Rc<Cell<[u32; 2]>>,
+        model: Option<&str>,
     ) -> esp32c6::bus::SocBus {
         const CPU_HZ: u64 = esp32c6::periph::CPU_HZ;
         let mut bus = esp32c6::bus::SocBus::new(flash, mac);
         if let Some(board) = board {
-            bus.board = Box::new(LitzModel::new(board, CPU_HZ, index, spi_rates));
+            bus.board = Box::new(LitzModel::new(
+                board,
+                CPU_HZ,
+                index,
+                spi_rates,
+                BoardClock::Cycles,
+                model,
+                None,
+            ));
             bus.attach_board_devices();
         }
         bus
@@ -1164,11 +1240,20 @@ pub mod backend {
         board: Option<Rc<RefCell<LitzBoard>>>,
         index: u16,
         spi_rates: Rc<Cell<[u32; 2]>>,
+        model: Option<&str>,
     ) -> esp32::bus::SocBus {
         const CPU_HZ: u64 = esp32::periph::CPU_HZ;
         let mut bus = esp32::bus::SocBus::new(flash, mac);
         if let Some(board) = board {
-            bus.board = Box::new(LitzModel::new(board, CPU_HZ, index, spi_rates));
+            bus.board = Box::new(LitzModel::new(
+                board,
+                CPU_HZ,
+                index,
+                spi_rates,
+                BoardClock::Cycles,
+                model,
+                None,
+            ));
             bus.attach_board_devices();
         }
         bus
@@ -1200,18 +1285,27 @@ pub mod backend {
         board: Option<Rc<RefCell<LitzBoard>>>,
         index: u16,
         spi_rates: Rc<Cell<[u32; 2]>>,
+        model: Option<&str>,
     ) -> esp32s3::bus::SocBus {
         const CPU_HZ: u64 = esp32s3::periph::CPU_HZ;
         let mut bus = esp32s3::bus::SocBus::new(flash, S3_PSRAM, mac);
         if let Some(board) = board {
-            bus.board = Box::new(LitzModel::new(board, CPU_HZ, index, spi_rates));
+            bus.board = Box::new(LitzModel::new(
+                board,
+                CPU_HZ,
+                index,
+                spi_rates,
+                BoardClock::Cycles,
+                model,
+                None,
+            ));
             bus.attach_board_devices();
         }
         bus
     }
 
     /// The ESP32-P4 in its pre-rev-3 wafer, which is what `esp32p4::machine`
-    /// builds. A rev-3 board can add a sibling alias over `P4Rev3`.
+    /// builds. A board mounted with a rev-3 chip uses [`P4Rev3`].
     #[cfg(feature = "esp32p4")]
     pub type P4 = EspChip<esp32p4::P4>;
 
@@ -1232,12 +1326,59 @@ pub mod backend {
         board: Option<Rc<RefCell<LitzBoard>>>,
         index: u16,
         spi_rates: Rc<Cell<[u32; 2]>>,
+        model: Option<&str>,
+    ) -> esp32p4::bus::SocBus {
+        p4_bus_on::<esp32p4::RevLt3>(mac, flash, board, index, spi_rates, model)
+    }
+
+    /// The ESP32-P4 in its rev-3 (ECO5 and later) wafer.
+    #[cfg(feature = "esp32p4")]
+    pub type P4Rev3 = EspChip<esp32p4::P4Rev3>;
+
+    #[cfg(feature = "esp32p4")]
+    impl EspChip<esp32p4::P4Rev3> {
+        pub fn new(mac: [u8; 6], flash_size: usize) -> Self {
+            let mut chip = Self::bare(mac, flash_size, p4_rev3_bus);
+            chip.gdb = Some(serve_gdb::<esp32p4::P4Rev3>);
+            chip.guest_call = Some(crate::debug::rv32_call_guest::<esp32p4::P4Rev3>);
+            chip
+        }
+    }
+
+    #[cfg(feature = "esp32p4")]
+    fn p4_rev3_bus(
+        mac: [u8; 6],
+        flash: usize,
+        board: Option<Rc<RefCell<LitzBoard>>>,
+        index: u16,
+        spi_rates: Rc<Cell<[u32; 2]>>,
+        model: Option<&str>,
+    ) -> esp32p4::bus::SocBus {
+        p4_bus_on::<esp32p4::RevGe3>(mac, flash, board, index, spi_rates, model)
+    }
+
+    #[cfg(feature = "esp32p4")]
+    fn p4_bus_on<R: esp32p4::Revision>(
+        mac: [u8; 6],
+        flash: usize,
+        board: Option<Rc<RefCell<LitzBoard>>>,
+        index: u16,
+        spi_rates: Rc<Cell<[u32; 2]>>,
+        model: Option<&str>,
     ) -> esp32p4::bus::SocBus {
         const CPU_HZ: u64 = esp32p4::periph::CPU_HZ;
-        let wafer = <esp32p4::RevLt3 as esp32p4::Revision>::WAFER;
-        let mut bus = esp32p4::bus::SocBus::new(flash, mac, wafer);
+        let mut bus = esp32p4::bus::SocBus::new(flash, mac, R::WAFER);
         if let Some(board) = board {
-            bus.board = Box::new(LitzModel::new(board, CPU_HZ, index, spi_rates));
+            let vendor = model.and_then(esp32p4::board::make_board);
+            bus.board = Box::new(LitzModel::new(
+                board,
+                CPU_HZ,
+                index,
+                spi_rates,
+                BoardClock::Cycles,
+                model,
+                vendor,
+            ));
             bus.attach_board_devices();
         }
         bus
@@ -1264,11 +1405,21 @@ pub mod backend {
         board: Option<Rc<RefCell<LitzBoard>>>,
         index: u16,
         spi_rates: Rc<Cell<[u32; 2]>>,
+        model: Option<&str>,
     ) -> esp32s31::SocBus {
         const CPU_HZ: u64 = esp32s31::periph::CPU_HZ;
         let mut bus = esp32s31::SocBus::new(flash, mac);
         if let Some(board) = board {
-            bus.board = Box::new(LitzModel::new(board, CPU_HZ, index, spi_rates));
+            let vendor = model.and_then(esp32s31::board::make_board);
+            bus.board = Box::new(LitzModel::new(
+                board,
+                CPU_HZ,
+                index,
+                spi_rates,
+                BoardClock::Nanos,
+                model,
+                vendor,
+            ));
             bus.attach_board_devices();
         }
         bus
@@ -1495,6 +1646,17 @@ pub mod backend {
     /// The bus reports the GPIO output latch and its enable mask; only enabled
     /// bits are strong drivers, everything else is high-impedance. Edges the
     /// board resolves back onto a chip pin leave through `take_edges`.
+    /// What a chip's board callbacks count time in: bus cycles (the Xtensa
+    /// parts and the P4) or nanoseconds (the S31).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BoardClock {
+        Cycles,
+        /// Only the S31 dates its board callbacks in nanoseconds, so a build
+        /// without that feature still needs the variant to compile.
+        #[cfg_attr(not(feature = "esp32s31"), allow(dead_code))]
+        Nanos,
+    }
+
     struct LitzModel {
         board: Rc<RefCell<LitzBoard>>,
         /// The board instance whose pads this bus drives.
@@ -1506,6 +1668,16 @@ pub mod backend {
         /// The chip's clock, to turn esp32sim's bus cycles into the nanoseconds
         /// the board's parts and the waveform measure time in.
         cpu_hz: u64,
+        /// What the chip's callbacks count time in.
+        clock: BoardClock,
+        /// The chip crate's model of the development board itself: a panel,
+        /// its touch controller, a codec. It sits beside the diagram's wires,
+        /// not instead of them.
+        vendor: Option<esp_soc::Board>,
+        /// The board model the manifest named, whether or not this chip crate
+        /// carries it. An unknown name is reported at the end of a run rather
+        /// than silently leaving only the diagram's wiring.
+        model: Option<String>,
         /// Each UART port's receive pin and baud, learned from the route on
         /// the chip's last transmitted byte. A board peer answers on the pin
         /// the chip listens to, and that is what an input has to name.
@@ -1521,6 +1693,9 @@ pub mod backend {
             cpu_hz: u64,
             index: u16,
             spi_rates: Rc<Cell<[u32; 2]>>,
+            clock: BoardClock,
+            model: Option<&str>,
+            vendor: Option<esp_soc::Board>,
         ) -> Self {
             Self {
                 board,
@@ -1530,8 +1705,27 @@ pub mod backend {
                 cycle: 0,
                 releases: Vec::new(),
                 cpu_hz,
+                clock,
+                vendor,
+                model: model.map(str::to_string),
                 uart_routes: BTreeMap::new(),
                 spi_rates,
+            }
+        }
+
+        /// Nanoseconds for a callback time, whichever unit the chip counts in.
+        fn elapsed_ns(&self, t: u64) -> u64 {
+            match self.clock {
+                BoardClock::Cycles => self.ns(t),
+                BoardClock::Nanos => t,
+            }
+        }
+
+        /// The callback's own unit for a time known in nanoseconds.
+        fn bus_time(&self, ns: u64) -> u64 {
+            match self.clock {
+                BoardClock::Cycles => self.cycles_for(ns),
+                BoardClock::Nanos => ns,
             }
         }
 
@@ -1614,7 +1808,10 @@ pub mod backend {
             // `advance_to` carries the absolute bus cycle. Take whichever is later
             // so a toggle is never dated before the run reached it.
             self.cycle = self.cycle.max(cycle);
-            let now = self.ns(self.cycle);
+            let now = self.elapsed_ns(self.cycle);
+            if let Some(vendor) = &mut self.vendor {
+                vendor.gpio_output_at(cycle, changes, enabled, output);
+            }
             if std::env::var("LITZ_TRACE_DEBUG").is_ok() {
                 eprintln!("DBG cycle={} now={}", self.cycle, now);
             }
@@ -1644,6 +1841,22 @@ pub mod backend {
             self.output = output;
         }
 
+        /// A chip that reports level changes without the drive masks (the S31
+        /// pads manager) still has to reach the diagram's wires. A changed pin
+        /// is an output at that level; a release is not reported, so a tri-
+        /// stated pin keeps its last level until the digital view resolves it.
+        fn gpio_changes(&mut self, changes: &[(u8, bool)]) {
+            if let Some(vendor) = &mut self.vendor {
+                vendor.gpio_changes(changes);
+            }
+            let now = self.elapsed_ns(self.cycle);
+            let mut board = self.board.borrow_mut();
+            for &(pin, level) in changes {
+                let level = if level { Level::High } else { Level::Low };
+                board.set_chip_output_on(self.index, pin, Drive::strong(level), now);
+            }
+        }
+
         /// The first display on this board's buses, as RGB565. A colour TFT
         /// hands over its own buffer; a monochrome OLED is expanded one bit
         /// per pixel. The change counter comes from the panel, so a host can
@@ -1667,25 +1880,33 @@ pub mod backend {
                     }
                 }
             }
-            for (&(owner, _), spi) in &buses.spi {
-                if owner != self.index {
-                    continue;
-                }
-                for select in spi.chip_selects() {
-                    if let Some(tft) = spi.device_as::<litz_board::Ili9341>(select) {
-                        let (pixels, width, height) = tft.framebuffer();
-                        return Some((width, height, pixels.to_vec(), tft.frame_version()));
-                    }
-                }
+            drop(board);
+            if let Some(vendor) = &self.vendor {
+                return vendor.display();
             }
             None
         }
 
         /// Host touch from the browser or a scenario reaches the board's
         /// controller part; a board without one ignores it, exactly as a
-        /// finger on a panel that is not there would.
+        /// finger on a panel that is not there would. A vendor board's
+        /// controller hears the finger too.
         fn touch(&mut self, x: u16, y: u16, down: bool) {
             let _ = self.board.borrow_mut().touch_panel(x, y, down);
+            if let Some(vendor) = &mut self.vendor {
+                vendor.touch(x, y, down);
+            }
+        }
+
+        fn touch_at(&mut self, cycle: u64, x: u16, y: u16, down: bool) {
+            let _ = self.board.borrow_mut().touch_panel(x, y, down);
+            if let Some(vendor) = &mut self.vendor {
+                vendor.touch_at(cycle, x, y, down);
+            }
+        }
+
+        fn touch_irq(&self) -> Option<(u8, bool)> {
+            self.vendor.as_ref().and_then(|vendor| vendor.touch_irq())
         }
 
         fn display_version(&self) -> u64 {
@@ -1711,7 +1932,131 @@ pub mod backend {
                     }
                 }
             }
-            0
+            drop(board);
+            self.vendor
+                .as_ref()
+                .map_or(0, |vendor| vendor.display_version())
+        }
+
+        fn display_frames(&self) -> u64 {
+            self.vendor
+                .as_ref()
+                .map_or(0, |vendor| vendor.display_frames())
+        }
+
+        fn display_quiet_push(&self) -> bool {
+            self.vendor
+                .as_ref()
+                .is_some_and(|vendor| vendor.display_quiet_push())
+        }
+
+        fn display_push_hz(&self) -> u64 {
+            self.vendor
+                .as_ref()
+                .map_or(50, |vendor| vendor.display_push_hz())
+        }
+
+        fn gram(&self) -> Option<(Vec<u16>, usize, usize)> {
+            self.vendor.as_ref().and_then(|vendor| vendor.gram())
+        }
+
+        fn leds(&self) -> Option<(&[[u8; 3]], u64)> {
+            self.vendor.as_ref().and_then(|vendor| vendor.leds())
+        }
+
+        fn led_grids(&self) -> Vec<(&'static str, &[[u8; 3]], u64)> {
+            self.vendor
+                .as_ref()
+                .map_or_else(Vec::new, |vendor| vendor.led_grids())
+        }
+
+        fn encoder(&self) -> Option<(u8, u8)> {
+            self.vendor.as_ref().and_then(|vendor| vendor.encoder())
+        }
+
+        fn set_smooth_display(&mut self, on: bool) -> bool {
+            self.vendor
+                .as_mut()
+                .is_some_and(|vendor| vendor.set_smooth_display(on))
+        }
+
+        fn set_imu_motion(&mut self, mode: u32) -> bool {
+            self.vendor
+                .as_mut()
+                .is_some_and(|vendor| vendor.set_imu_motion(mode))
+        }
+
+        fn imu_motion(&self) -> u32 {
+            self.vendor.as_ref().map_or(0, |vendor| vendor.imu_motion())
+        }
+
+        fn gpio_events(&self) -> u64 {
+            self.vendor
+                .as_ref()
+                .map_or(0, |vendor| vendor.gpio_events())
+        }
+
+        fn gpio_waveform_at(&mut self, cycle: u64, routes: esp_soc::pins::PinRoutes<'_>) {
+            if let Some(vendor) = &mut self.vendor {
+                vendor.gpio_waveform_at(cycle, routes);
+            }
+        }
+
+        fn uses_gpio_waveform(&self) -> bool {
+            self.vendor
+                .as_ref()
+                .is_some_and(|vendor| vendor.uses_gpio_waveform())
+        }
+
+        fn rmt_frame(&mut self, pin: u8, bits: &[bool]) {
+            if let Some(vendor) = &mut self.vendor {
+                vendor.rmt_frame(pin, bits);
+            }
+        }
+
+        fn lcd_frame(&mut self, width: u32, height: u32, rgb565: &[u8]) {
+            if let Some(vendor) = &mut self.vendor {
+                vendor.lcd_frame(width, height, rgb565);
+            }
+        }
+
+        fn set_camera_picture(
+            &mut self,
+            picture: esp_soc::picture::Picture,
+        ) -> Result<(), &'static str> {
+            match &mut self.vendor {
+                Some(vendor) => vendor.set_camera_picture(picture),
+                None => Err("no camera on this board"),
+            }
+        }
+
+        fn camera_frame(&mut self) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)> {
+            self.vendor
+                .as_mut()
+                .and_then(|vendor| vendor.camera_frame())
+        }
+
+        fn camera_preview(&self, width: u32, height: u32) -> Option<Vec<u8>> {
+            self.vendor
+                .as_ref()
+                .and_then(|vendor| vendor.camera_preview(width, height))
+        }
+
+        /// The end-of-run lines. A board model this crate does not carry is
+        /// named here rather than silently leaving only the diagram's wires.
+        fn report(&self) -> String {
+            let mut lines = String::new();
+            if let Some(model) = &self.model
+                && self.vendor.is_none()
+            {
+                lines.push_str(&format!(
+                    "litz: board model '{model}' is not carried by this chip\n"
+                ));
+            }
+            if let Some(vendor) = &self.vendor {
+                lines.push_str(&vendor.report());
+            }
+            lines
         }
 
         fn advance_to(&mut self, cycle: u64) {
@@ -1720,17 +2065,32 @@ pub mod backend {
             // sensor's frame) has to be moved on the chip's clock, not the
             // board's wall clock. The board settles after every event, so the
             // edges this produces are already waiting in `take_edges`.
-            let now = self.ns(cycle);
+            let now = self.elapsed_ns(cycle);
             self.board.borrow_mut().advance_to(now);
+            // The vendor board counts in its own chip's unit, so it takes the
+            // callback time unchanged.
+            if let Some(vendor) = &mut self.vendor {
+                vendor.advance_to(cycle);
+            }
         }
 
         fn next_deadline(&self) -> Option<u64> {
             // Pending inputs must reach the chip now, not at its next poll. A
-            // part's next event is nanoseconds; the bus counts cycles.
+            // part's next event is nanoseconds; the callback's clock may count
+            // cycles. The vendor board's deadline is already in callback time.
             let board = self.board.borrow();
             let now = board.has_pending_inputs_on(self.index).then_some(0);
-            let event = board.next_event().map(|at| self.cycles_for(at));
-            match (now, event) {
+            let event = board.next_event().map(|at| self.bus_time(at));
+            drop(board);
+            let vendor = self
+                .vendor
+                .as_ref()
+                .and_then(|vendor| vendor.next_deadline());
+            let litz = match (now, event) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            match (litz, vendor) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             }
@@ -1764,15 +2124,26 @@ pub mod backend {
                     Level::HighZ => self.releases.push(pin),
                 }
             }
+            // The vendor board's own scheduled edges (a touch interrupt, a TE
+            // pulse) arrive after the diagram's, so a pin both drive is left at
+            // the vendor's level.
+            if let Some(vendor) = &mut self.vendor {
+                edges.extend(vendor.take_edges());
+            }
             edges
         }
 
         fn released_inputs(&mut self) -> Vec<u8> {
-            core::mem::take(&mut self.releases)
+            let mut releases = core::mem::take(&mut self.releases);
+            if let Some(vendor) = &mut self.vendor {
+                releases.extend(vendor.released_inputs());
+            }
+            releases
         }
 
         fn input_levels(&self) -> Vec<(u8, bool)> {
-            self.board
+            let mut levels: Vec<(u8, bool)> = self
+                .board
                 .borrow()
                 .input_levels_on(self.index)
                 .into_iter()
@@ -1781,13 +2152,28 @@ pub mod backend {
                     Level::Low => Some((pin, false)),
                     Level::HighZ => None,
                 })
-                .collect()
+                .collect();
+            if let Some(vendor) = &self.vendor {
+                levels.extend(vendor.input_levels());
+            }
+            levels
         }
 
         fn named_pin(&self, name: &str) -> Option<u8> {
             let board = self.board.borrow();
-            let (index, pin) = board.named_pin_on(name)?;
-            (index == self.index).then_some(pin)
+            if let Some((index, pin)) = board.named_pin_on(name)
+                && index == self.index
+            {
+                return Some(pin);
+            }
+            drop(board);
+            self.vendor
+                .as_ref()
+                .and_then(|vendor| vendor.named_pin(name))
+        }
+
+        fn pull_downs(&self) -> u64 {
+            self.vendor.as_ref().map_or(0, |vendor| vendor.pull_downs())
         }
 
         /// Every I2C target the board holds, as `(controller, address, device)`.
@@ -1796,17 +2182,17 @@ pub mod backend {
         /// it, so `Board` remains the owner and stays usable after attach.
         fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn EspI2cDevice>)> {
             let board = self.board.borrow();
-            let mut devices: Vec<(u8, u8)> = Vec::new();
+            let mut addresses: Vec<(u8, u8)> = Vec::new();
             for (&(owner, controller), bus) in &board.buses().i2c {
                 if owner != self.index {
                     continue;
                 }
                 for address in bus.addresses() {
-                    devices.push((controller, address));
+                    addresses.push((controller, address));
                 }
             }
             drop(board);
-            devices
+            let mut devices: Vec<(u8, u8, Box<dyn EspI2cDevice>)> = addresses
                 .into_iter()
                 .map(|(controller, address)| {
                     let device: Box<dyn EspI2cDevice> = Box::new(BoardI2cDevice {
@@ -1823,16 +2209,29 @@ pub mod backend {
                     });
                     (controller, address, device)
                 })
-                .collect()
+                .collect();
+            // The vendor board's own targets (a codec, an IMU, a touch
+            // controller) sit on the same controller numbers beside them.
+            if let Some(vendor) = &mut self.vendor {
+                devices.extend(vendor.i2c_devices());
+            }
+            devices
         }
 
         fn uses_spi_pins(&self) -> bool {
-            self.board
+            if self
+                .board
                 .borrow()
                 .buses()
                 .spi
                 .keys()
                 .any(|&(owner, _)| owner == self.index)
+            {
+                return true;
+            }
+            self.vendor
+                .as_ref()
+                .is_some_and(|vendor| vendor.uses_spi_pins())
         }
 
         /// A transaction with no pin route: use the only device on the chip's
@@ -1846,17 +2245,21 @@ pub mod backend {
                 .buses()
                 .spi_sole(self.index, host)
                 .or_else(|| board.buses().spi_only_device(self.index));
-            match selected {
-                Some((controller, chip_select)) => {
-                    // The waveform is reconstructed here, so the rate has to
-                    // reach the board before the transaction does.
-                    if let Some(hz) = rate {
-                        board.set_spi_hz(self.index, controller, hz);
-                    }
-                    board.spi_transfer(self.index, controller, chip_select, tx, rx_len)
-                }
-                None => vec![0xff; rx_len],
+            let Some((controller, chip_select)) = selected else {
+                // No wire on the diagram reaches this host: the vendor board
+                // may still hold the device (a panel, a card).
+                drop(board);
+                return self.vendor.as_mut().map_or_else(
+                    || vec![0xff; rx_len],
+                    |vendor| vendor.spi_transfer(host, tx, rx_len),
+                );
+            };
+            // The waveform is reconstructed here, so the rate has to
+            // reach the board before the transaction does.
+            if let Some(hz) = rate {
+                board.set_spi_hz(self.index, controller, hz);
             }
+            board.spi_transfer(self.index, controller, chip_select, tx, rx_len)
         }
 
         /// A routed transaction: the asserted chip-select lines select the
@@ -1870,15 +2273,18 @@ pub mod backend {
         ) -> Vec<u8> {
             let rate = self.spi_rate(host);
             let mut board = self.board.borrow_mut();
-            match board.buses().spi_selected(self.index, pins.cs) {
-                Some((controller, chip_select)) => {
-                    if let Some(hz) = rate {
-                        board.set_spi_hz(self.index, controller, hz);
-                    }
-                    board.spi_transfer(self.index, controller, chip_select, tx, rx_len)
-                }
-                None => vec![0xff; rx_len],
+            let Some((controller, chip_select)) = board.buses().spi_selected(self.index, pins.cs)
+            else {
+                drop(board);
+                return self.vendor.as_mut().map_or_else(
+                    || vec![0xff; rx_len],
+                    |vendor| vendor.spi_transfer_pins(host, pins, tx, rx_len),
+                );
+            };
+            if let Some(hz) = rate {
+                board.set_spi_hz(self.index, controller, hz);
             }
+            board.spi_transfer(self.index, controller, chip_select, tx, rx_len)
         }
 
         fn uses_uart_pins(&self) -> bool {
@@ -1910,6 +2316,9 @@ pub mod backend {
             board.set_uart_pins(self.index, port, route.tx_pins, route.rx_pin);
             board.uart_receive(self.index, port, now, &[byte]);
             drop(board);
+            if let Some(vendor) = &mut self.vendor {
+                vendor.uart_tx(cycle, route, byte);
+            }
             if let Some(pin) = route.rx_pin {
                 self.uart_routes
                     .insert(port, (pin, route.baud.unwrap_or(115_200)));
@@ -1953,6 +2362,10 @@ pub mod backend {
                 if !data.is_empty() {
                     inputs.push(UartInput::new(pin, baud, data));
                 }
+            }
+            drop(board);
+            if let Some(vendor) = &mut self.vendor {
+                inputs.extend(vendor.uart_rx(cycle));
             }
             inputs
         }
@@ -2031,8 +2444,30 @@ pub mod backend {
             EspChip::set_psram_size(self, bytes)
         }
 
+        fn attach_sd_card(&mut self, image: Vec<u8>) -> Result<String, String> {
+            use esp_periph::sdmmc::{MemStore, SdCardConfig};
+            self.machine
+                .bus
+                .attach_sd_card(Box::new(MemStore(image)), SdCardConfig::default())
+        }
+
+        fn run_usb_host(&mut self, text: &str) -> Result<(), String> {
+            let commands = esp_soc::usb_host::script::parse(text)?;
+            self.machine
+                .bus
+                .attach_usb_host(esp_periph::usb_otg::UsbTiming::default())?;
+            let mut runner = esp_soc::usb_host::script::Runner::new(&mut self.machine);
+            runner
+                .run(&commands)
+                .map_err(|(line, error)| format!("usb-host line {line}: {error}"))
+        }
+
         fn flash_image(&self) -> Option<Vec<u8>> {
             EspChip::flash_image(self).map(<[u8]>::to_vec)
+        }
+
+        fn audio(&self) -> (&[i16], u32) {
+            self.machine.bus.audio()
         }
 
         fn boot(&mut self) -> Result<u32, String> {
@@ -2120,6 +2555,7 @@ pub mod backend {
                 _ => litz_board::Stop::Idle,
             };
             self.publish_pwm();
+            self.publish_dac();
             litz_board::RunResult {
                 cycles: budget_cycles,
                 stop,
@@ -2410,6 +2846,50 @@ pub mod backend {
             let line = chip.ble_log().expect("the controller logged a report");
             assert!(line.contains("scan report"), "{line}");
             assert!(line.contains("c4:aa:01:02:03:04"), "{line}");
+        }
+    }
+
+    /// The board callbacks count time in the chip's unit, and the family is
+    /// not uniform: the S31 passes nanoseconds, everything else bus cycles.
+    /// The conversion is the one place that difference lives.
+    #[cfg(all(test, feature = "esp32s31"))]
+    mod board_clock {
+        use super::*;
+
+        fn model(clock: BoardClock, cpu_hz: u64) -> LitzModel {
+            let circuit = litz_diagram::Circuit::from_json(
+                r#"{"version": 1, "parts": [{"id": "esp", "type": "board-esp32-s31-coreboard", "attrs": {}}], "connections": []}"#,
+            )
+            .unwrap();
+            let registry = litz_catalog::Registry::builtin();
+            let flat = litz_board::FlatBoard::build(&circuit, &registry).unwrap();
+            let board = Rc::new(RefCell::new(LitzBoard::new(flat).unwrap()));
+            LitzModel::new(
+                board,
+                cpu_hz,
+                0,
+                Rc::new(Cell::new([0; 2])),
+                clock,
+                None,
+                None,
+            )
+        }
+
+        #[test]
+        fn the_s31_counts_board_time_in_nanoseconds() {
+            let s31 = model(BoardClock::Nanos, 40_000_000);
+            assert_eq!(s31.elapsed_ns(2_000), 2_000);
+            assert_eq!(s31.bus_time(5_000), 5_000);
+        }
+
+        #[test]
+        fn a_cycle_clock_converts_at_the_chip_rate() {
+            let p4 = model(BoardClock::Cycles, 40_000_000);
+            // 40 000 cycles at 40 MHz is one millisecond.
+            assert_eq!(p4.elapsed_ns(40_000), 1_000_000);
+            assert_eq!(p4.bus_time(1_000_000), 40_000);
+            // A deadline is never rounded down into the past.
+            assert_eq!(p4.bus_time(1), 1);
         }
     }
 }

@@ -148,6 +148,53 @@ pub(crate) fn bjt(vbe_new: f64, vbc_new: f64, vbe_old: f64, vbc_old: f64, model:
     }
 }
 
+/// Evaluates the PNP mirror of [`bjt`] at `(veb, vcb)`.
+///
+/// A PNP is not an NPN with two nodes swapped: the base current leaves the
+/// base instead of entering it, so the terminal currents are their own set of
+/// equations. `veb = V(emitter) - V(base)` and `vcb = V(collector) - V(base)`
+/// are positive and negative respectively in the active region, mirroring the
+/// NPN's `vbe`/`vbc`. The returned current fields keep the NPN sign convention
+/// (positive into the collector, positive into the base, negative out of the
+/// emitter), which is what the MNA stamps expect.
+pub(crate) fn pnp(veb_new: f64, vcb_new: f64, veb_old: f64, vcb_old: f64, model: &BjtModel) -> Bjt {
+    let vt = THERMAL_VOLTAGE;
+    let is = model.saturation_current();
+    let beta_f = model.beta;
+    let beta_r = 1.0;
+
+    let veb = limit_junction(veb_new, veb_old, vt, is);
+    let vcb = limit_junction(vcb_new, vcb_old, vt, is);
+    let ebe = (veb / vt).clamp(-MAX_EXP_ARG, MAX_EXP_ARG).exp();
+    let ebc = (vcb / vt).clamp(-MAX_EXP_ARG, MAX_EXP_ARG).exp();
+
+    let ibe = is / beta_f * (ebe - 1.0);
+    let ibc = is / beta_r * (ebc - 1.0);
+    let ict = is * (ebe - ebc);
+    let early = 1.0 + (veb - vcb) / model.early_voltage;
+
+    let ic = -ict * early + ibc;
+    let ib = -(ibe + ibc);
+    let ie = -(ic + ib);
+
+    let d_ic_dveb = -is / vt * ebe * early - ict / model.early_voltage;
+    let d_ic_dvcb = is / vt * ebc * early + ict / model.early_voltage + is / beta_r / vt * ebc;
+    let d_ib_dveb = -is / beta_f / vt * ebe;
+    let d_ib_dvcb = -is / beta_r / vt * ebc;
+
+    Bjt {
+        vbe: veb,
+        vbc: vcb,
+        ic,
+        ib,
+        ie,
+        d_ic_dvbe: d_ic_dveb,
+        d_ic_dvbc: d_ic_dvcb,
+        d_ib_dvbe: d_ib_dveb,
+        d_ib_dvbc: d_ib_dvcb,
+    }
+}
+
 /// The evaluated state of an NMOS transistor.
 pub(crate) struct Mosfet {
     pub id: f64,

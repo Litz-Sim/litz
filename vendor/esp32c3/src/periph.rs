@@ -10,7 +10,7 @@ use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, WriteEffec
 use esp_periph::{i2c::I2c, rmt_compact::RmtCompact, GpSpi};
 use esp_periph::{
     Aes, Efuse, Gpio, Ledc, LedcLayout, RegRam, Rsa, RtcCntl, Sha, SpiMem, SystemRegs, Systimer,
-    TimerGroup, Uart, UartLayout, UsbSerialJtag,
+    TimerGroup, Twai, Uart, UartLayout, UsbSerialJtag,
 };
 
 pub const CPU_HZ: u64 = 160_000_000;
@@ -30,6 +30,7 @@ pub mod src {
     pub const UART0: usize = 21;
     pub const UART1: usize = 22;
     pub const LEDC: usize = 23;
+    pub const TWAI: usize = 25;
     pub const EFUSE: usize = 24;
     pub const USB_SERIAL_JTAG: usize = 26;
     pub const RTC_CORE: usize = 27;
@@ -225,6 +226,7 @@ pub struct Peripherals {
     pub sha: Sha,
     pub aes: Aes,
     pub rsa: Rsa,
+    pub twai: Twai,
     pub rng: Rng,
     /// register RAM behind unmodelled blocks, first-touch logging, pc attribution
     pub misc: Misc,
@@ -280,6 +282,7 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0x3a "AES" (aes) => [src::AES];
     0x3b "SHA" (sha) => [];
     0x3c "RSA" (rsa) => [src::RSA];
+    0x2b "TWAI" (twai) => [src::TWAI];
     // three channels; out and in interrupts of a channel share one source
     0x3f "GDMA" (gdma) => [src::DMA_CH0, src::DMA_CH1, src::DMA_CH2, NO_SOURCE, NO_SOURCE, src::DMA_CH0, src::DMA_CH1, src::DMA_CH2, NO_SOURCE, NO_SOURCE];
     0x2d "I2S" optional (i2s0) => [src::I2S];
@@ -404,6 +407,7 @@ impl Peripherals {
             sha: Sha::new(),
             aes: Aes::new(),
             rsa: Rsa::new(),
+            twai: Twai::new(),
             rng: Rng::new(),
             misc: {
                 let mut m = Misc::new();

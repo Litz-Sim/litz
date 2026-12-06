@@ -75,18 +75,12 @@ impl SignalGenerator {
         // never drives it; reject a manifest that forgot it at build time.
         pin_index(part, "GND")?;
 
-        let wave = match part.attrs.get("wave").map(String::as_str) {
-            Some(text) if text.eq_ignore_ascii_case("sine") => Wave::Sine,
-            Some(text) if text.eq_ignore_ascii_case("triangle") => Wave::Triangle,
-            Some(text) if text.eq_ignore_ascii_case("sawtooth") => Wave::Sawtooth,
-            _ => Wave::Square,
-        };
+        let wave = parse_wave(part.attrs.get("wave").map(String::as_str));
         let hz = part
             .attrs
             .get("frequency")
             .and_then(|text| parse_hz(text))
             .unwrap_or(1_000.0);
-        let period = period_for(hz);
         let duty = part
             .attrs
             .get("duty")
@@ -115,6 +109,23 @@ impl SignalGenerator {
             / 360.0;
         let phase = phase.rem_euclid(1.0);
 
+        Ok(Box::new(Self::from_parts(
+            out, wave, hz, duty, amplitude, offset, phase,
+        )))
+    }
+
+    /// Build from values already parsed, so the microphone can share the
+    /// oscillator without going through the generator's attributes.
+    fn from_parts(
+        out: u16,
+        wave: Wave,
+        hz: f64,
+        duty: u16,
+        amplitude: f32,
+        offset: f32,
+        phase: f64,
+    ) -> Self {
+        let period = period_for(hz);
         let mut generator = Self {
             out,
             wave,
@@ -129,7 +140,15 @@ impl SignalGenerator {
             step_ticks: (period / Tick::from(STEPS_PER_PERIOD)).max(1),
         };
         generator.start();
-        Ok(Box::new(generator))
+        generator
+    }
+
+    /// Change the waveform's rate and put it back on its tick grid.
+    fn retune(&mut self, hz: f64) {
+        self.period = period_for(hz);
+        self.offset_ticks = (self.phase * self.period as f64).round() as Tick % self.period.max(1);
+        self.step_ticks = (self.period / Tick::from(STEPS_PER_PERIOD)).max(1);
+        self.start();
     }
 
     /// Put the instance on its starting phase and schedule the first event.
@@ -249,6 +268,125 @@ impl Part for SignalGenerator {
     }
 }
 
+/// An electret microphone module: OUT carries the sound it hears as a small
+/// analog voltage around a bias. Nothing is driving the pad digitally, so a
+/// firmware reaches it through an ADC; a probe sees the waveform through the
+/// analog solve or through [`Part::analog`](litz_core::Part::analog).
+pub fn microphone(part: &FlatPart) -> Result<Box<dyn Part>, BuildError> {
+    let out = pin_index(part, "OUT")?;
+    pin_index(part, "GND")?;
+    pin_index(part, "VCC")?;
+    let wave = parse_wave(part.attrs.get("wave").map(String::as_str));
+    let hz = part
+        .attrs
+        .get("frequency")
+        .and_then(|text| parse_hz(text))
+        .unwrap_or(440.0);
+    // Peak-to-peak volts. An electret module at conversational level puts out
+    // tens of millivolts, which is what 0.1 Vpp approximates.
+    let amplitude = part
+        .attrs
+        .get("amplitude")
+        .and_then(|text| text.trim().parse::<f32>().ok())
+        .unwrap_or(0.1)
+        .max(0.0);
+    // The module's bias, which the ADC's reference usually sits on.
+    let offset = part
+        .attrs
+        .get("offset")
+        .and_then(|text| text.trim().parse::<f32>().ok())
+        .unwrap_or(1.65);
+    Ok(Box::new(Microphone {
+        out,
+        inner: SignalGenerator::from_parts(out, wave, hz, 500, amplitude, offset, 0.0),
+        muted: false,
+    }))
+}
+
+pub struct Microphone {
+    out: u16,
+    /// The oscillator that is the sound it picks up. Its own `drive` is
+    /// strong, but a microphone is a source behind an output impedance, so
+    /// this part leaves the pad high-impedance and only the analog view
+    /// carries the voltage.
+    inner: SignalGenerator,
+    muted: bool,
+}
+
+impl Part for Microphone {
+    fn drive(&self, _pin: PinId) -> Drive {
+        Drive::HIGH_Z
+    }
+
+    fn set_pin(&mut self, _pin: PinId, _level: Level, _now: Tick) {}
+
+    fn next_event(&self) -> Option<Tick> {
+        self.inner.next_event()
+    }
+
+    fn advance(&mut self, now: Tick) {
+        self.inner.advance(now);
+    }
+
+    fn analog(&self, pin: PinId) -> Option<f32> {
+        if pin.0 != self.out {
+            return None;
+        }
+        if self.muted {
+            return Some(self.inner.offset);
+        }
+        self.inner.analog(pin)
+    }
+
+    fn audio_active(&self) -> bool {
+        true
+    }
+
+    /// A host can change what the microphone hears: `frequency` (a rate such
+    /// as `440` or `1k`), `amplitude` (peak-to-peak volts), `offset` (the
+    /// bias) and `mute` (`1`/`true`/`on`).
+    fn set_named_control(&mut self, name: &str, value: &str) -> bool {
+        match name {
+            "frequency" => match parse_hz(value) {
+                Some(hz) => {
+                    self.inner.retune(hz);
+                    true
+                }
+                None => false,
+            },
+            "amplitude" => match value.trim().parse::<f32>() {
+                Ok(volts) if volts >= 0.0 => {
+                    self.inner.amplitude = volts;
+                    true
+                }
+                _ => false,
+            },
+            "offset" => match value.trim().parse::<f32>() {
+                Ok(volts) => {
+                    self.inner.offset = volts;
+                    true
+                }
+                _ => false,
+            },
+            "mute" => {
+                self.muted = matches!(value.trim(), "1" | "true" | "on" | "yes");
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A waveform name, defaulting to a square like the generator's.
+fn parse_wave(text: Option<&str>) -> Wave {
+    match text {
+        Some(text) if text.eq_ignore_ascii_case("sine") => Wave::Sine,
+        Some(text) if text.eq_ignore_ascii_case("triangle") => Wave::Triangle,
+        Some(text) if text.eq_ignore_ascii_case("sawtooth") => Wave::Sawtooth,
+        _ => Wave::Square,
+    }
+}
+
 /// Find a pin's index by name, as the engine's `PinId` addresses it.
 fn pin_index(part: &FlatPart, name: &str) -> Result<u16, BuildError> {
     part.pins
@@ -261,7 +399,7 @@ fn pin_index(part: &FlatPart, name: &str) -> Result<u16, BuildError> {
 /// Parse a frequency as a diagram writes it: a decimal with an optional
 /// `k`/`K`/`m`/`M` multiplier and an optional `hz` suffix. As in the clock
 /// generator, `m` means megahertz.
-fn parse_hz(text: &str) -> Option<f64> {
+pub(crate) fn parse_hz(text: &str) -> Option<f64> {
     let cleaned = text.trim().replace([' ', '_'], "").to_ascii_lowercase();
     let text = cleaned.strip_suffix("hz").unwrap_or(&cleaned);
     let (number, scale) = match text.chars().last() {
@@ -415,5 +553,29 @@ mod tests {
         square.advance(500_000);
         assert_eq!(square.drive(PinId(0)), Drive::strong(Level::Low));
         assert_eq!(square.drive(PinId(1)), Drive::HIGH_Z);
+    }
+
+    #[test]
+    fn a_microphone_sources_its_wave_without_driving_the_pad() {
+        let mut mic = Microphone {
+            out: 0,
+            inner: generator(Wave::Sine, 440.0, 500, 0.1, 1.65),
+            muted: false,
+        };
+        assert_eq!(mic.drive(PinId(0)), Drive::HIGH_Z);
+        assert_eq!(mic.analog(PinId(1)), None);
+        // A sine starts at the top of its swing: bias plus half the amplitude.
+        let top = mic.analog(PinId(0)).unwrap();
+        assert!((top - 1.7).abs() < 1e-4, "microphone starts at {top}");
+
+        assert!(mic.set_named_control("mute", "on"));
+        assert_eq!(mic.analog(PinId(0)), Some(1.65));
+        assert!(mic.set_named_control("mute", "off"));
+        assert!(mic.set_named_control("frequency", "880"));
+        assert!(mic.set_named_control("amplitude", "0.2"));
+        assert!(mic.set_named_control("offset", "1.5"));
+        assert!(!mic.set_named_control("frequency", "nonsense"));
+        assert!(!mic.set_named_control("volume", "11"));
+        assert_eq!(mic.analog(PinId(0)), Some(1.6));
     }
 }

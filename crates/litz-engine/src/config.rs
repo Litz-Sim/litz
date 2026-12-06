@@ -512,6 +512,15 @@ pub fn parse_duration(text: &str) -> Result<u64, String> {
     Ok((value * scale as f64) as u64)
 }
 
+/// The PSRAM a board manifest declares: its `psram_size`, or the adapter's
+/// default when the manifest only says that PSRAM is present.
+pub fn parse_psram(text: Option<&str>) -> Result<usize, String> {
+    match text {
+        Some(text) => parse_size(text),
+        None => Ok(4 * 1024 * 1024),
+    }
+}
+
 /// `4MB`, `2M`, `4096KB`, or a bare byte count.
 pub fn parse_size(text: &str) -> Result<usize, String> {
     let text = text.trim();
@@ -550,6 +559,8 @@ mod tests {
     fn parses_sizes() {
         assert_eq!(parse_size("4MB").unwrap(), 4 * 1024 * 1024);
         assert_eq!(parse_size("512k").unwrap(), 512 * 1024);
+        assert_eq!(parse_psram(Some("16MB")).unwrap(), 16 * 1024 * 1024);
+        assert_eq!(parse_psram(None).unwrap(), 4 * 1024 * 1024);
     }
 
     #[test]

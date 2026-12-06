@@ -449,7 +449,8 @@ impl esp_soc::SocBus for SocBus {
         ))
     }
     fn audio(&self) -> (&[i16], u32) {
-        (&[], 44100)
+        let i2s = &self.periph.i2s0;
+        (&i2s.pcm, i2s.sample_rate)
     }
     fn irq_sources_of(&self, _core: usize, line: u32) -> Vec<usize> {
         (0..src::COUNT)

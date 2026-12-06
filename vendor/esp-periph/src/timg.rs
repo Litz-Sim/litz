@@ -5,11 +5,22 @@ use crate::{RTC_SLOW_HZ, XTAL_HZ};
 use emu_core::ClockDomain;
 
 // ------------------------------------------------------------------ Timer group (T0/T1 + WDT + RTC calibration)
+/// What the main system watchdog asks the chip to do when a stage expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WdtReset {
+    Cpu,
+    Sys,
+}
+
 pub struct TimerGroup {
     ram: RegRam,
     pub t: [Timer; 2],
     pub int_raw: u32,
     pub int_ena: u32,
+    wdt_count: u64,
+    wdt_stage: u8,
+    /// APB ticks not yet divided down to watchdog clock cycles.
+    wdt_acc: u64,
 }
 #[derive(Default, Clone, Copy)]
 pub struct Timer {
@@ -168,12 +179,95 @@ impl TimerGroup {
             config: 0x6000_2000,
             ..Timer::default()
         };
+        let mut ram = RegRam::new();
+        // IDF v5.5.4 components/soc/esp32/register/soc/timer_group_reg.h:236-346 reset values.
+        // WKEY at its reset value means the configuration registers are writable.
+        ram.write(0x48, 1 << 14); // FLASHBOOT_MOD_EN
+        ram.write(0x4c, 1 << 16); // CLK_PRESCALE 1
+        ram.write(0x50, 26_000_000);
+        ram.write(0x54, 0x07ff_ffff);
+        ram.write(0x58, 0x000f_ffff);
+        ram.write(0x5c, 0x000f_ffff);
+        ram.write(0x64, 0x50d8_3aa1);
         TimerGroup {
-            ram: RegRam::new(),
+            ram,
             t: [t; 2],
             int_raw: 0,
             int_ena: 0,
+            wdt_count: 0,
+            wdt_stage: 0,
+            wdt_acc: 0,
         }
+    }
+
+    /// Advance the main system watchdog by APB ticks. A stage action of 2 (CPU reset) or 3
+    /// (system reset) stops the countdown and is reported once.
+    pub fn wdt_tick(&mut self, apb_ticks: u64) -> Option<WdtReset> {
+        let conf0 = self.ram.read(0x48);
+        if conf0 & (1 << 31) == 0 {
+            return None;
+        }
+        let prescale = u64::from((self.ram.read(0x4c) >> 16) & 0xffff).max(1);
+        self.wdt_acc += apb_ticks;
+        self.wdt_count += self.wdt_acc / prescale;
+        self.wdt_acc %= prescale;
+        while self.wdt_stage < 4 {
+            let action = (conf0 >> (29 - 2 * u32::from(self.wdt_stage))) & 3;
+            if action == 0 {
+                // A disabled stage does not consume time.
+                self.wdt_stage += 1;
+                self.wdt_count = 0;
+                continue;
+            }
+            let hold = u64::from(self.ram.read(0x50 + 4 * u32::from(self.wdt_stage)));
+            if self.wdt_count < hold {
+                break;
+            }
+            self.wdt_count -= hold;
+            self.wdt_stage += 1;
+            match action {
+                1 => self.int_raw |= 1 << 2,
+                2 => return Some(WdtReset::Cpu),
+                3 => return Some(WdtReset::Sys),
+                _ => {}
+            }
+        }
+        if self.wdt_stage >= 4 {
+            self.wdt_stage = 0;
+        }
+        None
+    }
+
+    /// The watchdog's interrupt line: INT_RAW.WDT gated by its level interrupt enable.
+    pub fn wdt_irq(&self) -> bool {
+        self.int_raw & (1 << 2) != 0 && self.ram.read(0x48) & (1 << 21) != 0
+    }
+
+    /// APB ticks until the watchdog's next enabled stage expires.
+    pub fn wdt_deadline(&self) -> Option<u64> {
+        let conf0 = self.ram.read(0x48);
+        if conf0 & (1 << 31) == 0 {
+            return None;
+        }
+        let prescale = u64::from((self.ram.read(0x4c) >> 16) & 0xffff).max(1);
+        let mut count = self.wdt_count;
+        for stage in self.wdt_stage..4 {
+            let action = (conf0 >> (29 - 2 * u32::from(stage))) & 3;
+            if action == 0 {
+                count = 0;
+                continue;
+            }
+            let hold = u64::from(self.ram.read(0x50 + 4 * u32::from(stage)));
+            if count < hold {
+                return Some(
+                    (hold - count)
+                        .saturating_mul(prescale)
+                        .saturating_sub(self.wdt_acc),
+                );
+            }
+            count -= hold;
+        }
+        None
     }
     pub fn tick(&mut self, apb_ticks: u64) {
         for i in 0..2 {
@@ -217,6 +311,24 @@ impl TimerGroup {
             return;
         }
         match off {
+            // The configuration registers accept writes only while WDTWPROTECT holds the
+            // unlock key, which is also its reset value.
+            0x48..=0x5c if self.ram.read(0x64) == 0x50d8_3aa1 => {
+                let old = self.ram.read(off);
+                self.ram.write(off, v);
+                if off == 0x48 && old & (1 << 31) != 0 && v & (1 << 31) == 0 {
+                    self.wdt_count = 0;
+                    self.wdt_stage = 0;
+                    self.wdt_acc = 0;
+                }
+            }
+            0x48..=0x5c => {}
+            // Feeding reloads stage 0; the feed value itself is write-only.
+            0x60 => {
+                self.wdt_count = 0;
+                self.wdt_stage = 0;
+                self.wdt_acc = 0;
+            }
             0x70 => self.int_ena = v,
             0x7c => self.int_raw &= !v,
             _ => self.ram.write(off, v),

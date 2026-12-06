@@ -106,6 +106,7 @@ A missing `litz.lock` is written automatically. Without `--update-lock`, an exis
 | Option | Meaning |
 |---|---|
 | `--vcd FILE` | Writes every net transition to `FILE` as a VCD. |
+| `--wav FILE` | Writes the speaker or amplifier output as 16-bit mono audio at 48 kHz, falling back to the chip's own I2S PCM when the circuit has no audio part. |
 | `--pcap FILE` | Writes the simulated network's traffic as a pcap. |
 | `--pcap-air FILE` | Writes every 802.11 frame as a link-type-105 pcap. |
 | `--pcap-eth FILE` | Writes the station's Ethernet frames as a link-type-1 pcap. |
@@ -136,8 +137,10 @@ A probe point is `<board>:<pin>` (`esp:GPIO8`, `esp:GP0`, `esp:3V3`, `esp:VSYS`,
 | `--wifi-sta SPEC` | Puts a virtual station on the air for a guest running in AP mode. |
 | `--net` | Puts host sockets behind the Wi-Fi gateway. |
 | `--hostfwd SPEC` | Forwards a host port into the guest; implies `--net`. |
+| `--sd IMAGE` | Puts an image in the chip's SD socket before boot. |
+| `--usb-host FILE` | Runs a USB-host command file against the chip's device port after boot. |
 
-`--analog` turns on MNA co-simulation for one invocation, without editing `[sim] analog`. `--coverage` is a report, not an assertion: it does not change the exit code, and a backend without coverage ignores it. `--wifi` uses `ssid=NAME[,psk=PASS][,channel=N][,bssid=AA:BB:CC:DD:EE:FF][,epoch=SECONDS]`; `pass`, `password`, `chan` and `ch` are accepted as aliases, and the flag overrides `[sim.wifi]`. A radio only exists on the ESP32-family chips, so an `atmega328p` board refuses the option. `--wifi-sta` takes `ssid=NAME[,psk=PASS][,mac=AA:BB:CC:DD:EE:FF]`, puts a virtual station on the air instead of an access point, and overrides `[sim] wifi_sta`; it cannot be combined with `--wifi`, `[sim] wifi` or a `litz-wifi-router` part because AP+STA is not modelled. `--hostfwd` takes `tcp:[host:]port-[guest:]port`. `--net` is non-deterministic by nature and is intended for interactive work, not CI.
+`--analog` turns on MNA co-simulation for one invocation, without editing `[sim] analog`. `--coverage` is a report, not an assertion: it does not change the exit code, and a backend without coverage ignores it. `--wifi` uses `ssid=NAME[,psk=PASS][,channel=N][,bssid=AA:BB:CC:DD:EE:FF][,epoch=SECONDS]`; `pass`, `password`, `chan` and `ch` are accepted as aliases, and the flag overrides `[sim.wifi]`. A radio only exists on the ESP32-family chips, so an `atmega328p` board refuses the option. `--wifi-sta` takes `ssid=NAME[,psk=PASS][,mac=AA:BB:CC:DD:EE:FF]`, puts a virtual station on the air instead of an access point, and overrides `[sim] wifi_sta`; it cannot be combined with `--wifi`, `[sim] wifi` or a `litz-wifi-router` part because AP+STA is not modelled. `--hostfwd` takes `tcp:[host:]port-[guest:]port`. `--net` is non-deterministic by nature and is intended for interactive work, not CI. `--sd` puts the image in the socket before the firmware boots, so a driver that mounts a card finds one; the P4 has an SD host and the other chips do not. `--usb-host` runs the command file after boot and advances emulated time as it runs, so the firmware answers the host on its own; the P4 and S31 have a USB-OTG device port. A backend without either socket refuses the option instead of ignoring it.
 
 ### Interaction and debugging
 

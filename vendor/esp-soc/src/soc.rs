@@ -336,6 +336,11 @@ pub trait SocBus: Bus {
     fn pwm_output(&self, _pin: u8) -> Option<(f64, u32)> {
         None
     }
+    /// Analog pads the chip is driving itself, as `(GPIO, millivolts)`. Empty on chips with
+    /// no DAC model; the classic ESP32 reports a powered DAC channel here.
+    fn dac_outputs(&self) -> Vec<(u8, u32)> {
+        Vec::new()
+    }
     /// Start/stop recording GPIO edges (outputs as they reach the board, inputs as they are set).
     fn observe_gpio(&mut self, on: bool);
     /// (cycle, pin, level) edges recorded since the last call.

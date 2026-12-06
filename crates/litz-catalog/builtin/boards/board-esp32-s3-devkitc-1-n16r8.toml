@@ -6,6 +6,7 @@ description = "Espressif ESP32-S3-DevKitC-1-N16R8 (Xtensa LX7, 16 MiB flash, 8 M
 chip = "esp32s3"
 flash_size = "16MB"
 psram = true
+psram_size = "8MB"
 schematic = "onboard-devkit.json"
 
 [[pins]]

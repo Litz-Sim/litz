@@ -6,6 +6,7 @@ description = "Espressif ESP32-P4-Function-EV (dual RV32IMAFC, no radio)"
 chip = "esp32p4"
 flash_size = "16MB"
 psram = true
+psram_size = "16MB"
 schematic = "onboard-devkit.json"
 
 [[pins]]

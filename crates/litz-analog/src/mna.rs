@@ -284,6 +284,25 @@ pub(crate) fn assemble(
                     &mut junction[index],
                 );
             }
+            Element::Pnp {
+                collector,
+                base,
+                emitter,
+                model,
+            } => {
+                stamp_pnp(
+                    &mut a,
+                    &mut b,
+                    n,
+                    system,
+                    collector,
+                    base,
+                    emitter,
+                    &model,
+                    x,
+                    &mut junction[index],
+                );
+            }
             Element::Mosfet {
                 drain,
                 gate,
@@ -371,6 +390,51 @@ fn stamp_bjt(
     stamp_three_terminal(a, b, n, ib, ib, ic, ie, b_be, b_bc, cst_b);
     // Emitter current.
     let cst_e = evaluated.ie - e_be * evaluated.vbe - e_bc * evaluated.vbc;
+    stamp_three_terminal(a, b, n, ie, ib, ic, ie, e_be, e_bc, cst_e);
+}
+
+/// Stamps a PNP transistor.
+///
+/// [`device::pnp`] reports currents against the model voltages `Veb` and
+/// `Vcb`, while [`stamp_three_terminal`] is written in terms of `Vb - Ve` and
+/// `Vb - Vc`. The derivatives are therefore negated before stamping, and the
+/// constant term absorbs the difference so the linearisation is exact at the
+/// evaluated point.
+#[allow(clippy::too_many_arguments)]
+fn stamp_pnp(
+    a: &mut [f64],
+    b: &mut [f64],
+    n: usize,
+    system: &System,
+    collector: Node,
+    base: Node,
+    emitter: Node,
+    model: &BjtModel,
+    x: &[f64],
+    junction: &mut [f64; 2],
+) {
+    let veb = node_voltage(x, emitter) - node_voltage(x, base);
+    let vcb = node_voltage(x, collector) - node_voltage(x, base);
+    let evaluated = device::pnp(veb, vcb, junction[0], junction[1], model);
+    junction[0] = evaluated.vbe;
+    junction[1] = evaluated.vbc;
+
+    let ib = node_index(base, system.node_unknowns);
+    let ic = node_index(collector, system.node_unknowns);
+    let ie = node_index(emitter, system.node_unknowns);
+
+    let a_be = -evaluated.d_ic_dvbe;
+    let a_bc = -evaluated.d_ic_dvbc;
+    let b_be = -evaluated.d_ib_dvbe;
+    let b_bc = -evaluated.d_ib_dvbc;
+    let e_be = -(a_be + b_be);
+    let e_bc = -(a_bc + b_bc);
+
+    let cst_c = evaluated.ic + a_be * evaluated.vbe + a_bc * evaluated.vbc;
+    stamp_three_terminal(a, b, n, ic, ib, ic, ie, a_be, a_bc, cst_c);
+    let cst_b = evaluated.ib + b_be * evaluated.vbe + b_bc * evaluated.vbc;
+    stamp_three_terminal(a, b, n, ib, ib, ic, ie, b_be, b_bc, cst_b);
+    let cst_e = evaluated.ie + e_be * evaluated.vbe + e_bc * evaluated.vbc;
     stamp_three_terminal(a, b, n, ie, ib, ic, ie, e_be, e_bc, cst_e);
 }
 
@@ -465,7 +529,12 @@ fn stamp_opamp(
     let vp = node_voltage(x, plus);
     let vn = node_voltage(x, minus);
     let vout = node_voltage(x, out);
-    let target = model.gain * (vp - vn);
+    // A real op-amp's output stage rests between its rails at zero input
+    // difference: mid-supply on a single rail, ground on symmetric ones.
+    // Without that reference the model would demand 0 V from a single-supply
+    // part whose output stage needs a mid-supply bias.
+    let midpoint = (model.rail_low + model.rail_high) * 0.5;
+    let target = midpoint + model.gain * (vp - vn);
 
     // Region selection. The target decides first; if it is inside the rails
     // but the output node itself is already outside them, the device is
@@ -505,6 +574,7 @@ fn stamp_opamp(
             node_index(minus, system.node_unknowns),
             model.gain,
         );
+        b[row] += midpoint;
     }
     // The output branch current leaves the output node. The constraint row
     // already holds its output-node coefficient above; only the symmetric
@@ -512,6 +582,37 @@ fn stamp_opamp(
     if let Some(out) = node_index(out, system.node_unknowns) {
         a[out * n + row] += 1.0;
     }
+}
+
+/// The largest KCL residual of `solution` under this netlist.
+///
+/// The system is assembled at the reported voltages and branch currents, and
+/// `A·x - b` is evaluated row by row. At a converged DC point every residual is
+/// at the Newton tolerance.
+pub(crate) fn residual(netlist: &Netlist, solution: &Solution) -> f64 {
+    let system = System::new(netlist, false);
+    let mut x = vec![0.0; system.unknowns];
+    for node in 1..netlist.node_count() {
+        x[node - 1] = solution.node_volts.get(node).copied().unwrap_or(0.0);
+    }
+    for (index, _) in netlist.elements().iter().enumerate() {
+        if let Some(branch) = system.branch_of[index] {
+            let row = system.branch_row(branch);
+            x[row] = solution.element_currents.get(index).copied().unwrap_or(0.0);
+        }
+    }
+    let mut junction = vec![[0.0; 2]; netlist.len()];
+    let (a, b) = assemble(netlist, &system, &Mode::Dc, &x, &mut junction);
+    let n = system.unknowns;
+    let mut worst = 0.0f64;
+    for row in 0..n {
+        let mut sum = -b[row];
+        for col in 0..n {
+            sum += a[row * n + col] * x[col];
+        }
+        worst = worst.max(sum.abs());
+    }
+    worst
 }
 
 /// Extracts the solution vectors from a solved `x`.
@@ -594,6 +695,16 @@ fn element_current(
             let vbe = v(base) - v(emitter);
             let vbc = v(base) - v(collector);
             device::bjt(vbe, vbc, vbe, vbc, &model).ic
+        }
+        Element::Pnp {
+            collector,
+            base,
+            emitter,
+            model,
+        } => {
+            let veb = v(emitter) - v(base);
+            let vcb = v(collector) - v(base);
+            device::pnp(veb, vcb, veb, vcb, &model).ic
         }
         Element::Mosfet {
             drain,

@@ -637,6 +637,10 @@ pub(crate) fn state_code(state: PartState) -> i32 {
         PartState::Segments { .. } => 10,
         PartState::Knob { .. } => 11,
         PartState::Radio { .. } => 12,
+        PartState::Speaker {
+            sounding: false, ..
+        } => 13,
+        PartState::Speaker { sounding: true, .. } => 14,
     }
 }
 
@@ -647,6 +651,7 @@ pub(crate) fn state_value(state: PartState) -> f64 {
         PartState::Segments { mask } => f64::from(mask),
         PartState::Knob { permille } => f64::from(permille),
         PartState::Tone { hz, .. } => f64::from(hz),
+        PartState::Speaker { milliwatts, .. } => f64::from(milliwatts),
         _ => 0.0,
     }
 }

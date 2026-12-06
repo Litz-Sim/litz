@@ -4,20 +4,26 @@
 //! alarm enable bit 10 (433-438). Timing and reset completion are inferred.
 use emu_core::ClockDomain;
 use esp_periph::timg::Timer;
+use esp_periph::timg::WdtReset;
 use esp_periph::{Device, TimerGroup, WriteEffect};
 
 pub struct ClassicTimer {
     pub timer: TimerGroup,
     lact: Timer,
     lact_rtc: u32,
+    /// The watchdog's reset request, as an RTC reset cause, for the chip to latch.
+    pub reset_request: Option<u32>,
+    group: usize,
 }
 
 impl ClassicTimer {
-    pub fn new(_group: usize) -> Self {
+    pub fn new(group: usize) -> Self {
         Self {
             timer: TimerGroup::new(),
             lact: Timer::default(),
             lact_rtc: 0,
+            reset_request: None,
+            group,
         }
     }
 
@@ -46,6 +52,9 @@ impl ClassicTimer {
             if self.lact.config & (1 << 12) != 0 {
                 bits |= 1 << 7;
             }
+        }
+        if self.timer.wdt_irq() {
+            bits |= 1 << 2;
         }
         bits
     }
@@ -92,6 +101,16 @@ impl Device for ClassicTimer {
             timer.step(ticks, u64::MAX, || *int_raw |= 1 << i);
         }
         self.lact.step(ticks, u64::MAX, || *int_raw |= 1 << 3);
+        if let Some(reset) = self.timer.wdt_tick(ticks) {
+            // IDF v5.5.4 soc/esp32/rtc_cntl_reg.h reset causes: TG0WDT_SYS 7, TG1WDT_SYS 8,
+            // TG0WDT_CPU 11, TG1WDT_CPU 17.
+            self.reset_request = Some(match (self.group, reset) {
+                (0, WdtReset::Sys) => 7,
+                (0, WdtReset::Cpu) => 11,
+                (_, WdtReset::Sys) => 8,
+                (_, WdtReset::Cpu) => 17,
+            });
+        }
     }
 
     fn has_deadline(&self) -> bool {
@@ -105,6 +124,7 @@ impl Device for ClassicTimer {
             .iter()
             .chain([&self.lact])
             .filter_map(Timer::deadline)
+            .chain(self.timer.wdt_deadline())
             .min()
     }
 }

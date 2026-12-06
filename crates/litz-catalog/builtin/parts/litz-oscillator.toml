@@ -1,0 +1,51 @@
+[part]
+id = "litz-oscillator"
+name = "Oscillator"
+version = "1.0.0"
+description = "Powered crystal oscillator with an enable pin"
+license = "MIT"
+
+[pins.VCC]
+kind = "power"
+number = 1
+label = "supply"
+
+[pins.GND]
+kind = "ground"
+number = 2
+label = "ground"
+
+[pins.OUT]
+kind = "digital-out"
+number = 3
+label = "clock output"
+
+[pins.EN]
+kind = "digital-in"
+number = 4
+label = "enable"
+
+[attrs.frequency]
+type = "string"
+default = "16m"
+# Hertz with an optional k/m suffix. Clamped to 1 Hz..100 MHz.
+
+[attrs.duty]
+type = "string"
+default = "50"
+# High time as a percentage of the period, 1..99.
+
+[attrs.startup]
+type = "string"
+default = "1ms"
+# Delay from power or enable to the first edge. ns/us/ms/s suffixes.
+
+[attrs.enable]
+type = "string"
+default = "high"
+# "high" or "low": the level on EN that enables the output. A floating EN
+# keeps the part enabled.
+
+[simulation]
+backend = "builtin"
+engine = "oscillator"

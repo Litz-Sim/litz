@@ -13,6 +13,7 @@
 //! part works behind any chip backend.
 
 use crate::BuildError;
+use crate::amps::AudioControls;
 use crate::bus::{Buses, I2cDevice, SpiDevice, UartPeer};
 use crate::flatten::{Device, Engine, FlatBoard, FlatPart, WasmModule};
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,6 +26,15 @@ use litz_core::Tick;
 /// chip select. An engine that is not a bus device is a manifest mistake: a
 /// part cannot be on an I2C bus and be an LED at the same time.
 pub fn build(flat: &FlatBoard) -> Result<Buses, BuildError> {
+    build_with_controls(flat, &AudioControls::default())
+}
+
+/// The board's build path, which shares the TPA2016 register file with the
+/// pin-level audio part.
+pub(crate) fn build_with_controls(
+    flat: &FlatBoard,
+    controls: &AudioControls,
+) -> Result<Buses, BuildError> {
     let mut buses = Buses::new();
     for part in &flat.parts {
         let Some(device) = part.device else { continue };
@@ -77,6 +87,14 @@ pub fn build(flat: &FlatBoard) -> Result<Buses, BuildError> {
                         "sh1106" => Box::new(crate::bus_parts::Sh1106::new()),
                         "mcp23017" => Box::new(crate::bus_parts::Mcp23017::new()),
                         "tca9548a" => Box::new(crate::bus_parts::Tca9548a::new()),
+                        "tpa2016" => {
+                            let control = controls.tpa(&part.id).unwrap_or_else(|| {
+                                std::sync::Arc::new(std::sync::Mutex::new(
+                                    crate::tpa::Tpa2016::default(),
+                                ))
+                            });
+                            Box::new(crate::tpa::Tpa2016Device::new(control))
+                        }
                         other => {
                             return Err(BuildError::Message(format!(
                                 "part {:?} is on i2c{controller} but engine {other:?} is not an I2C device",

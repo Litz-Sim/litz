@@ -5,6 +5,7 @@
 //! pull-down to a rail.
 
 use crate::BuildError;
+use crate::amps::AudioControls;
 use crate::flatten::{Engine, FlatPart, WasmModule};
 use litz_core::{Drive, Level, Part, PartState, PinId, Tick};
 use litz_radio::RadioHubHandle;
@@ -15,10 +16,22 @@ use litz_radio::RadioHubHandle;
 /// it; the two radio models clone the handle so they keep talking after the
 /// board has finished building.
 pub fn build(part: &FlatPart, radios: &RadioHubHandle) -> Result<Box<dyn Part>, BuildError> {
+    build_with_controls(part, radios, &AudioControls::default())
+}
+
+/// The board's build path, which also hands the TPA2016 the register file
+/// its I2C target writes.
+pub(crate) fn build_with_controls(
+    part: &FlatPart,
+    radios: &RadioHubHandle,
+    controls: &AudioControls,
+) -> Result<Box<dyn Part>, BuildError> {
     // A bus device is built by `devices::build`. Its pin-level side is a
     // passive shell so its power and ground pins remain endpoints on their
-    // nets without a second driver ever touching a rail.
-    if part.device.is_some() {
+    // nets without a second driver ever touching a rail. The TPA2016 is the
+    // exception: its audio output is a pin-level part as well as a bus target.
+    let audio_bus_part = matches!(&part.engine, Engine::Builtin(engine) if engine == "tpa2016");
+    if part.device.is_some() && !audio_bus_part {
         return Ok(Box::new(BusShell));
     }
     let index = |name: &str| part.pins.iter().position(|p| p == name).map(|i| i as u16);
@@ -82,6 +95,19 @@ pub fn build(part: &FlatPart, radios: &RadioHubHandle) -> Result<Box<dyn Part>, 
             })?;
             Ok(Box::new(crate::timing::Buzzer::new(positive)))
         }
+        "speaker" => crate::timing::speaker(part),
+        "microphone" => crate::signal_gen::microphone(part),
+        "sn76489" => crate::sn76489::build(part),
+        "ym3812" => crate::ym3812::build(part),
+        "lm386" => crate::amps::lm386(part),
+        "tda2822m" => crate::amps::tda2822m(part),
+        "lm4871" => crate::amps::lm4871(part),
+        "pam8403" => crate::amps::pam8403(part),
+        "pam8302" => crate::amps::pam8302(part),
+        "tpa2016" => crate::amps::tpa2016_with_control(part, controls.tpa(&part.id)),
+        "lm1875" => crate::amps::lm1875(part),
+        "max98357a" => crate::amps::max98357a(part),
+        "i2s-dac" => crate::amps::i2s_dac(part),
         "servo" => {
             let pwm = index("PWM").ok_or_else(|| {
                 BuildError::Message(format!("part {:?} has no \"PWM\" pin", part.id))
@@ -134,6 +160,7 @@ pub fn build(part: &FlatPart, radios: &RadioHubHandle) -> Result<Box<dyn Part>, 
         // Passive/active shells whose electrical behaviour lives in the
         // optional analog view (`crate::analog`).
         "capacitor" => crate::pin_parts::Capacitor::build(part),
+        "crystal" => crate::pin_parts::AnalogShell::build(part),
         "inductor" => crate::pin_parts::Inductor::build(part),
         "bjt" => crate::pin_parts::Bjt::build(part),
         "mosfet" => crate::pin_parts::Mosfet::build(part),
@@ -157,6 +184,7 @@ pub fn build(part: &FlatPart, radios: &RadioHubHandle) -> Result<Box<dyn Part>, 
         "vibration-motor" => crate::module_parts::VibrationMotor::build(part),
         "traffic-light" => crate::module_parts::TrafficLight::build(part),
         "clock-generator" => crate::module_parts::ClockGenerator::build(part),
+        "oscillator" => crate::module_parts::Oscillator::build(part),
         "signal-generator" => crate::signal_gen::build(part),
         "a4988" => crate::module_parts::A4988::build(part),
         "dpdt-relay" => crate::module_parts::DpdtRelay::build(part),

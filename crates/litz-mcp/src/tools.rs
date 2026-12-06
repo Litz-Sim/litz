@@ -332,6 +332,19 @@ fn state_json(state: PartState) -> Value {
         PartState::Switch { on } => json!({"kind": "switch", "on": on}),
         PartState::Segments { mask } => json!({"kind": "segments", "mask": mask}),
         PartState::Tone { sounding, hz } => json!({"kind": "tone", "sounding": sounding, "hz": hz}),
+        PartState::Speaker {
+            sounding,
+            hz,
+            milliwatts,
+            rated_milliwatts,
+        } => json!({
+            "kind": "speaker",
+            "sounding": sounding,
+            "hz": hz,
+            "milliwatts": milliwatts,
+            "rated_milliwatts": rated_milliwatts,
+            "overload": milliwatts > rated_milliwatts,
+        }),
         PartState::Servo { degrees } => json!({"kind": "servo", "degrees": degrees}),
         PartState::Knob { permille } => json!({"kind": "knob", "permille": permille}),
         PartState::Radio {

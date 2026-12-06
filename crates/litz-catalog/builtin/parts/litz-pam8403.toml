@@ -1,0 +1,50 @@
+[part]
+id = "litz-pam8403"
+name = "PAM8403"
+version = "1.0.0"
+description = "Stereo 3 W class-D audio amplifier module"
+license = "MIT"
+
+[pins."OUTL+"]
+kind = "analog-out"
+label = "left bridge output, positive"
+
+[pins."OUTL-"]
+kind = "analog-out"
+label = "left bridge output, negative"
+
+[pins."OUTR+"]
+kind = "analog-out"
+label = "right bridge output, positive"
+
+[pins."OUTR-"]
+kind = "analog-out"
+label = "right bridge output, negative"
+
+[pins.VDD]
+kind = "power"
+
+[pins.GND]
+kind = "ground"
+
+[pins.INL]
+kind = "analog-in"
+
+[pins.INR]
+kind = "analog-in"
+
+[pins.SHDN]
+kind = "digital-in"
+label = "enable, high to run"
+
+[attrs.gain]
+type = "string"
+default = "16"
+
+[attrs.supply]
+type = "string"
+default = "5"
+
+[simulation]
+backend = "builtin"
+engine = "pam8403"

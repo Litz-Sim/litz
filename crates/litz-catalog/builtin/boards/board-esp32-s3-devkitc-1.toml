@@ -6,6 +6,7 @@ description = "Espressif ESP32-S3-DevKitC-1 (Xtensa LX7, 2 MiB PSRAM)"
 chip = "esp32s3"
 flash_size = "8MB"
 psram = true
+psram_size = "2MB"
 schematic = "onboard-devkit.json"
 
 [[pins]]

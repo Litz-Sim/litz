@@ -31,6 +31,8 @@ pub const MMU_ENTRIES: usize = 128;
 /// bit 8 marks an entry invalid; bits 7:0 are the 64 KiB flash page
 pub const MMU_INVALID: u32 = 1 << 8;
 pub const PAGE: u32 = 0x1_0000;
+/// TWAI (CAN) block 0x2b, DR_REG_TWAI_BASE 0x6002b000 (IDF v5.5 reg_base.h).
+const TWAI_BLOCK: u32 = PERIPH_BASE + 0x2b000;
 
 pub struct SocBus {
     pub ble: esp_soc::ble::vhci::Ble,
@@ -148,6 +150,11 @@ impl SocBus {
             return self.mmu[((addr - MMU_TABLE) >> 2) as usize];
         }
         let a = addr & !3;
+        // A TWAI register read is the driver's polling point: let a queued board frame become
+        // a real receive event before the registers are sampled.
+        if a & !0xfff == TWAI_BLOCK {
+            self.twai_poll_rx();
+        }
         // RXFIFO_FULL follows the FIFO level (as on the classic ESP32): the mask ROM's shared UART0/UART1 handler reads
         // one FIFO and never clears the interrupt, so a stale level would re-enter it with nothing to read.
         let uart = match a {
@@ -229,6 +236,9 @@ impl SocBus {
         }
         if a == crate::sleep::RTC_BASE + crate::sleep::STATE0 && self.sleep_enabled() {
             self.enter_deep_sleep();
+        }
+        if a & !0xfff == TWAI_BLOCK {
+            self.twai_service_tx();
         }
         if matches!(a & !0xfff, 0x6000_4000 | 0x6000_9000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(
@@ -851,6 +861,40 @@ impl SocBus {
         }
         1
     }
+
+    /// The TWAI controller's receive buffer is empty: ask the board for the next frame
+    /// addressed to this controller and present it as a hardware receive event.
+    fn twai_poll_rx(&mut self) {
+        if !self.periph.twai.can_receive() || self.periph.twai.has_rx_frame() {
+            return;
+        }
+        let Some(bytes) = self.board.can_take(0) else {
+            return;
+        };
+        match esp_periph::twai::TwaiFrame::decode_wire(&bytes) {
+            Some(frame) => self.periph.twai.receive_frame(&frame),
+            // A truncated or impossible frame is a bus error, not silence.
+            None => self.periph.twai.receive_malformed(),
+        }
+        self.irq_dirty = true;
+    }
+
+    /// Execute a transmission latched by a TWAI register write against the board fabric.
+    fn twai_service_tx(&mut self) {
+        let Some((frame, self_rx)) = self.periph.twai.take_tx_request() else {
+            return;
+        };
+        let wire = frame.encode_wire();
+        if !self.periph.twai.bus_off() {
+            self.board.can_tx(0, &wire);
+        }
+        if self_rx {
+            self.periph.twai.receive_frame(&frame);
+        }
+        self.periph.twai.record_success();
+        self.periph.twai.complete_tx();
+        self.irq_dirty = true;
+    }
 }
 
 macro_rules! rd {
@@ -1276,5 +1320,97 @@ mod tests {
             0,
             "descriptor 0 was not filled a second time"
         );
+    }
+}
+
+#[cfg(test)]
+mod twai_tests {
+    use super::*;
+    use esp_periph::twai::{TWAI_INT_TI, TWAI_STATUS_RBS, TWAI_STATUS_TBS};
+    use esp_soc::board::{BoardModel, CanFrame};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    const TWAI: u32 = 0x6002_b000;
+
+    struct CanProbe {
+        tx: Rc<RefCell<Vec<Vec<u8>>>>,
+        rx: Rc<RefCell<VecDeque<Vec<u8>>>>,
+    }
+
+    impl BoardModel for CanProbe {
+        fn name(&self) -> &'static str {
+            "twai-probe"
+        }
+        fn can_tx(&mut self, _host: u8, frame: &[u8]) {
+            self.tx.borrow_mut().push(frame.to_vec());
+        }
+        fn can_take(&mut self, _host: u8) -> Option<Vec<u8>> {
+            self.rx.borrow_mut().pop_front()
+        }
+    }
+
+    fn bus_with_probe() -> (
+        SocBus,
+        Rc<RefCell<Vec<Vec<u8>>>>,
+        Rc<RefCell<VecDeque<Vec<u8>>>>,
+    ) {
+        let mut bus = SocBus::new(0, [0; 6]);
+        let tx = Rc::new(RefCell::new(Vec::new()));
+        let rx = Rc::new(RefCell::new(VecDeque::new()));
+        bus.board = Box::new(CanProbe {
+            tx: Rc::clone(&tx),
+            rx: Rc::clone(&rx),
+        });
+        (bus, tx, rx)
+    }
+
+    fn wr(bus: &mut SocBus, off: u32, v: u32) {
+        bus.write32(TWAI + off, v).unwrap();
+    }
+
+    fn rd(bus: &mut SocBus, off: u32) -> u32 {
+        bus.read32(TWAI + off).unwrap()
+    }
+
+    #[test]
+    fn twai_transmits_and_receives_through_the_board_wire() {
+        let (mut bus, tx, rx) = bus_with_probe();
+        wr(&mut bus, 0x00, 1); // reset mode
+        wr(&mut bus, 0x10, 0x03);
+        wr(&mut bus, 0x00, 0);
+
+        for (i, b) in [2u8, 0x24, 0x60, 0x5a, 0xa5].iter().enumerate() {
+            wr(&mut bus, 0x40 + 4 * i as u32, u32::from(*b));
+        }
+        assert_ne!(rd(&mut bus, 0x08) & TWAI_STATUS_TBS, 0);
+        wr(&mut bus, 0x04, 1);
+        assert_eq!(tx.borrow().len(), 1);
+        let decoded = CanFrame::decode(&tx.borrow()[0]).unwrap();
+        assert_eq!((decoded.id, decoded.len), (0x123, 2));
+        assert_eq!(&decoded.data[..2], &[0x5a, 0xa5]);
+
+        assert_ne!(
+            bus.periph.source_status()[0] & (1 << 25),
+            0,
+            "TWAI source 25 is asserted"
+        );
+        assert_ne!(rd(&mut bus, 0x0c) & TWAI_INT_TI, 0);
+
+        rx.borrow_mut().push_back(
+            CanFrame {
+                id: 0x456,
+                extended: false,
+                rtr: false,
+                len: 1,
+                data: [0x77, 0, 0, 0, 0, 0, 0, 0],
+            }
+            .encode()
+            .to_vec(),
+        );
+        assert_eq!(rd(&mut bus, 0x74), 1);
+        assert_ne!(rd(&mut bus, 0x08) & TWAI_STATUS_RBS, 0);
+        assert_eq!(rd(&mut bus, 0x40) & 0xff, 0x01, "DLC in the shared buffer");
     }
 }

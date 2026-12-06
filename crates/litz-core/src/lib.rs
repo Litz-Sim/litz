@@ -190,10 +190,43 @@ pub trait Part {
         None
     }
 
+    /// The voltage in volts this pin sources into the board's audio graph at
+    /// the audio sample clock. The default reads [`Part::analog`], so a part
+    /// that already reports a waveform on its output pin needs no extra code.
+    /// An amplifier overrides this on its output pins, where the voltage comes
+    /// from the input sample rather than from the DC solve.
+    fn audio_source(&self, pin: PinId) -> Option<f32> {
+        self.analog(pin)
+    }
+
+    /// One audio sample resolved on a pin this part is wired to. The board
+    /// calls it after it has resolved every net at the current sample, so a
+    /// part sees the same voltage its neighbours saw.
+    fn audio_sample(&mut self, _pin: PinId, _volts: f32) {}
+
+    /// Advance this part's audio filters by one sample period. A part with no
+    /// state between samples, such as a pure source, leaves the default.
+    fn audio_advance(&mut self, _period_ns: u32) {}
+
+    /// Whether this part takes part in the audio graph. Sources, sinks and
+    /// amplifiers return true; a part that ignores audio leaves the default
+    /// so a board with no audio parts never runs the sample clock.
+    fn audio_active(&self) -> bool {
+        false
+    }
+
     /// The output current at which a regulated source stops holding its set
     /// voltage and delivers this much instead, in amperes. `None` for a part
     /// that does not limit: a battery, a rail, a plain source.
     fn current_limit(&self) -> Option<f32> {
+        None
+    }
+
+    /// A speaker's voice-coil resistance in ohms and its rated power in
+    /// watts. The board reads this from the solved current to report the
+    /// power the circuit actually delivers into the coil. `None` for every
+    /// part that is not a speaker.
+    fn speaker_rating(&self) -> Option<(f32, f32)> {
         None
     }
 }
@@ -221,6 +254,18 @@ pub enum PartState {
     Tone {
         sounding: bool,
         hz: u32,
+    },
+    /// A speaker: the tone it carries, the instantaneous power the circuit
+    /// delivers into its voice coil, and the power it is rated for. The power
+    /// is zero when the analog view is off, because only the solved circuit
+    /// knows the current through the coil. A clock that only toggles a pin
+    /// still reports [`PartState::Tone`], so a speaker on a digital-only board
+    /// behaves like a buzzer.
+    Speaker {
+        sounding: bool,
+        hz: u32,
+        milliwatts: u32,
+        rated_milliwatts: u32,
     },
     /// A servo: the angle the incoming pulse train asks for.
     Servo {

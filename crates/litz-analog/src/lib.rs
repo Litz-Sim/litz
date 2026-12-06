@@ -84,7 +84,9 @@
 //!   capacitance). BJT: NPN Ebers-Moll transport model with forward/reverse
 //!   beta and an optional Early voltage. MOSFET: NMOS level-1 square law.
 //! * Op-amp: finite gain with hard output rails, zero input current, zero
-//!   output impedance; not a small-signal AC model.
+//!   output impedance; the output rests at the midpoint of its rails at zero
+//!   differential, as a real single-supply part's output stage does. Not a
+//!   small-signal AC model.
 //! * Transient: backward Euler only (first order), fixed or caller-chosen
 //!   step, no automatic step control.
 //! * AC: small-signal about the DC point only. Device models carry no
@@ -161,6 +163,11 @@ pub enum Error {
     /// A caller asked for an element that is not in the netlist.
     #[error("element {0:?} is not in this netlist")]
     UnknownElement(ElementId),
+
+    /// A caller tried to set a voltage on an element that is not an ideal
+    /// voltage source.
+    #[error("element {0:?} is not an ideal voltage source")]
+    NotAVoltageSource(ElementId),
 
     /// The MNA matrix is singular: a floating node, a voltage-source loop, or a
     /// current source with nowhere to push its current.
@@ -474,6 +481,16 @@ pub enum Element {
         emitter: Node,
         model: BjtModel,
     },
+    /// A PNP bipolar transistor. It is the mirror of [`Element::Bjt`]: the
+    /// emitter sits above the base, and the same Ebers-Moll equations run with
+    /// the junction voltages negated. Reporting stays in the NPN convention, so
+    /// the element current is the current into the collector.
+    Pnp {
+        collector: Node,
+        base: Node,
+        emitter: Node,
+        model: BjtModel,
+    },
     /// An enhancement-mode NMOS transistor, body tied to source.
     Mosfet {
         drain: Node,
@@ -481,7 +498,10 @@ pub enum Element {
         source: Node,
         model: MosfetModel,
     },
-    /// A voltage-mode op-amp with `out = clamp(gain·(plus - minus), rails)`.
+    /// A voltage-mode op-amp with `out = clamp(mid + gain·(plus - minus), rails)`,
+    /// where `mid` is the midpoint of the two rails. A follower still tracks its
+    /// input; the midpoint only sets where an unforced output rests, which is
+    /// mid-supply for a single-rail part and ground for a symmetric one.
     OpAmp {
         plus: Node,
         minus: Node,
@@ -501,6 +521,12 @@ impl Element {
             | Self::CurrentSource { p, n, .. } => ([p, n, 0], 2),
             Self::Diode { anode, cathode, .. } => ([anode, cathode, 0], 2),
             Self::Bjt {
+                collector,
+                base,
+                emitter,
+                ..
+            }
+            | Self::Pnp {
                 collector,
                 base,
                 emitter,
@@ -568,7 +594,7 @@ impl Element {
                 }
             }
             Self::Diode { model, .. } => model.validate().map_err(bad)?,
-            Self::Bjt { model, .. } => model.validate().map_err(bad)?,
+            Self::Bjt { model, .. } | Self::Pnp { model, .. } => model.validate().map_err(bad)?,
             Self::Mosfet { model, .. } => model.validate().map_err(bad)?,
             Self::OpAmp { model, .. } => model.validate().map_err(bad)?,
         }
@@ -664,6 +690,30 @@ impl Netlist {
         element.validate(self.elements.len(), self.node_count)
     }
 
+    /// Replaces the value of an ideal voltage source.
+    ///
+    /// A transient run keeps one netlist for its lifetime, so a caller that
+    /// drives a circuit from a source (an audio sample, a step input) updates
+    /// the element in place instead of rebuilding the netlist and losing the
+    /// capacitor and inductor state. The next [`Transient::step`] picks the new
+    /// value up. Returns [`Error::NotAVoltageSource`] for any other element.
+    pub fn set_voltage(&mut self, id: ElementId, volts: f64) -> Result<(), Error> {
+        if !volts.is_finite() {
+            return Err(Error::InvalidParameter {
+                element: id.0,
+                reason: "source voltage must be finite",
+            });
+        }
+        match self.elements.get_mut(id.0) {
+            Some(Element::VoltageSource { volts: value, .. }) => {
+                *value = volts;
+                Ok(())
+            }
+            Some(_) => Err(Error::NotAVoltageSource(id)),
+            None => Err(Error::UnknownElement(id)),
+        }
+    }
+
     /// Validates the whole netlist (node count and every element).
     fn validate(&self) -> Result<(), Error> {
         if self.node_count == 0 {
@@ -678,6 +728,16 @@ impl Netlist {
             element.validate(index, self.node_count)?;
         }
         Ok(())
+    }
+
+    /// The largest Kirchhoff current-law residual at a solved point, in
+    /// amperes.
+    ///
+    /// A converged operating point returns a value at the Newton tolerance.
+    /// This is a diagnostic for a test that wants to prove a solution really
+    /// satisfies the circuit, not just that the solver returned.
+    pub fn solution_residual(&self, solution: &Solution) -> f64 {
+        mna::residual(self, solution)
     }
 
     /// Solves the DC operating point.

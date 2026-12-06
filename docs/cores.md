@@ -170,7 +170,7 @@ What each one owes the runner:
 - `state`, `press`, `set_control` and `part_pin_level` forward to the board for the onboard parts a diagram can address (`led1`, a button, a display).
 - `conflicts` is the board's answer, unchanged: `self.board.as_ref().map(|board| board.borrow().conflicts().to_vec()).unwrap_or_default()`. A backend does not invent electrical faults.
 
-The optional methods give a host more to work with: `registers()` for a register dump, `enable_coverage` plus `report()` for the pc histogram, `flash_image()` so the host can keep what the firmware wrote, `vcd()` for a trace, `display()` and `save_display()`, `sample_heap()`, and `debug()` + the `debug_*` calls for the browser debugger. A GDB stub is a `ChipDebug`: the protocol lives in the CLI, the register and memory access stays on the backend that owns them.
+The optional methods give a host more to work with: `registers()` for a register dump, `enable_coverage` plus `report()` for the pc histogram, `flash_image()` so the host can keep what the firmware wrote, `audio()` for the PCM the chip's I2S transmitter sent, `vcd()` for a trace, `display()` and `save_display()`, `sample_heap()`, and `debug()` + the `debug_*` calls for the browser debugger. A GDB stub is a `ChipDebug`: the protocol lives in the CLI, the register and memory access stays on the backend that owns them.
 
 The adapter is also where the board attaches. A chip is built with `with_shared_board(board, index)` and every adapter follows the same rule: push the pad levels in at the top of a step, publish the drive out at the bottom, never call back into the board from a peripheral.
 

@@ -160,6 +160,13 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--wav" => match args.next() {
+                Some(path) => options.wav = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("litz: --wav needs a file to write");
+                    return ExitCode::from(2);
+                }
+            },
             "--pcap" => match args.next() {
                 Some(path) => options.pcap = Some(PathBuf::from(path)),
                 None => {
@@ -189,6 +196,20 @@ fn main() -> ExitCode {
                 }
                 None => {
                     eprintln!("litz: --hostfwd needs tcp:[host:]port-[guest:]port");
+                    return ExitCode::from(2);
+                }
+            },
+            "--sd" => match args.next() {
+                Some(path) => options.sd_image = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("litz: --sd needs a card image");
+                    return ExitCode::from(2);
+                }
+            },
+            "--usb-host" => match args.next() {
+                Some(path) => options.usb_host = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("litz: --usb-host needs a command file");
                     return ExitCode::from(2);
                 }
             },
@@ -1081,7 +1102,8 @@ fn usage() {
     eprintln!("  --update-lock  rewrite litz.lock instead of checking it");
     eprintln!(
         "  --vcd FILE     record every net transition as a VCD (PulseView, GTKWave)
-  --pcap FILE    write the simulated network's traffic as a pcap (Wireshark)"
+  --pcap FILE    write the simulated network's traffic as a pcap (Wireshark)
+  --wav FILE     write the speaker or I2S output as 16-bit mono audio"
     );
     eprintln!(
         "  --pcap-air FILE  record every 802.11 frame as a link-type-105 pcap (Wireshark)
@@ -1090,6 +1112,10 @@ fn usage() {
     eprintln!(
         "  --net           put host sockets behind the Wi-Fi gateway (not deterministic)
   --hostfwd SPEC  forward a host port into the guest (tcp:[host:]port-[guest:]port)"
+    );
+    eprintln!(
+        "  --sd IMAGE     put an SD card image in the chip's socket before boot
+  --usb-host FILE  run a USB-host command file against the chip's device port"
     );
     eprintln!("  --sd-export PATH  save the image of every microSD card the guest wrote");
     eprintln!("  --flash-export PATH  save the MCU's flash as the firmware left it");

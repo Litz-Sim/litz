@@ -437,6 +437,49 @@ fn opamp_follower_clamps_to_rail() {
     );
 }
 
+/// With no feedback and no input difference, an op-amp's output sits where its
+/// own output stage is biased: mid-supply on a single rail, zero on symmetric
+/// rails. A model that returned zero for a 5 V part would force a single-supply
+/// circuit's error amplifier against its negative rail.
+#[test]
+fn an_unforced_opamp_output_rests_at_its_midpoint() {
+    let mut single = Netlist::new(2); // 0 gnd, 1 output
+    single
+        .add(Element::OpAmp {
+            plus: 0,
+            minus: 0,
+            out: 1,
+            model: OpAmpModel::rail_to_rail_5v(),
+        })
+        .unwrap();
+    let dc = single.solve_dc().unwrap();
+    assert!(
+        (dc.node_volts[1] - 2.5).abs() < 1e-9,
+        "single-supply rest {:.6} V",
+        dc.node_volts[1]
+    );
+
+    let mut symmetric = Netlist::new(2);
+    symmetric
+        .add(Element::OpAmp {
+            plus: 0,
+            minus: 0,
+            out: 1,
+            model: OpAmpModel {
+                gain: 1e5,
+                rail_low: -5.0,
+                rail_high: 5.0,
+            },
+        })
+        .unwrap();
+    let dc = symmetric.solve_dc().unwrap();
+    assert!(
+        dc.node_volts[1].abs() < 1e-9,
+        "symmetric rest {:.6} V",
+        dc.node_volts[1]
+    );
+}
+
 /// A current source pushes 1 mA through a 1 kΩ resistor: 1 V, and the source
 /// current is reported with the sign it was given.
 #[test]
@@ -533,4 +576,110 @@ fn mosfet_bias_point() {
     let id = 1e-3 * (vds - 0.5 * vds * vds);
     assert!((vds - (5.0 - id * 10_000.0)).abs() < 1e-6);
     assert!((0.0..1.0).contains(&vds), "unexpected Vds {vds}");
+}
+
+/// A PNP with its emitter 0.7 V above its base conducts from emitter to
+/// collector. The collector current is negative in the element's
+/// into-the-collector convention, which is what a load sees as current leaving
+/// the transistor.
+#[test]
+fn pnp_conducts_from_emitter_to_collector() {
+    let mut net = Netlist::new(4); // 0 gnd, 1 emitter supply, 2 base, 3 collector
+    net.add(Element::VoltageSource {
+        p: 1,
+        n: 0,
+        volts: 5.0,
+    })
+    .unwrap();
+    net.add(Element::VoltageSource {
+        p: 2,
+        n: 0,
+        volts: 4.3,
+    })
+    .unwrap();
+    let q = net
+        .add(Element::Pnp {
+            collector: 3,
+            base: 2,
+            emitter: 1,
+            model: BjtModel::npn(),
+        })
+        .unwrap();
+    net.add(Element::Resistor {
+        a: 3,
+        b: 0,
+        ohms: 1_000.0,
+    })
+    .unwrap();
+
+    let dc = net.solve_dc().unwrap();
+    let vc = dc.node_volts[3];
+    let ic = dc.probe_current(q).unwrap();
+    assert!(
+        ic < 0.0,
+        "a PNP collector current leaves the collector: {ic:e} A"
+    );
+    assert!(
+        (0.0..5.0).contains(&vc),
+        "collector {vc:.3} V outside the supply"
+    );
+    // The collector resistor carries |Ic| to ground, so Vc = |Ic| · 1 kΩ.
+    assert!(
+        ((vc / 1_000.0) + ic).abs() < 1e-9,
+        "collector node disagrees with the resistor current"
+    );
+    let magnitude = -ic;
+    assert!(
+        (1e-4..2e-2).contains(&magnitude),
+        "collector current {magnitude:e} A outside a sane small-signal range"
+    );
+}
+
+/// A transient source can be moved between steps without rebuilding the
+/// netlist. The capacitor keeps its charge, so the first step after a 1 V to
+/// 2 V change moves by an RC increment rather than by the whole step.
+#[test]
+fn transient_source_updates_keep_reactive_state() {
+    let mut net = Netlist::new(3); // 0 gnd, 1 source, 2 capacitor
+    let source = net
+        .add(Element::VoltageSource {
+            p: 1,
+            n: 0,
+            volts: 1.0,
+        })
+        .unwrap();
+    net.add(Element::Resistor {
+        a: 1,
+        b: 2,
+        ohms: 1_000.0,
+    })
+    .unwrap();
+    net.add(Element::Capacitor {
+        a: 2,
+        b: 0,
+        farads: 1e-6,
+    })
+    .unwrap();
+
+    let mut run = net.transient().unwrap();
+    // The DC start already charges the capacitor to 1 V.
+    assert!((run.solution().unwrap().node_volts[2] - 1.0).abs() < 1e-9);
+    run.set_source_voltage(source, 2.0).unwrap();
+    let first = run.step(1e-4).unwrap();
+    let tau = 1e-3;
+    let expected = 2.0 - (2.0 - 1.0) * (-1e-4_f64 / tau).exp();
+    let backward_euler = 1.0 + (2.0 - 1.0) * (1e-4 / (tau + 1e-4));
+    assert!(
+        (first.node_volts[2] - expected).abs() < 0.02,
+        "capacitor moved to {:.4} V, analytic {expected:.4} V",
+        first.node_volts[2]
+    );
+    assert!(
+        (first.node_volts[2] - backward_euler).abs() < 1e-6,
+        "first step is not the backward-Euler update"
+    );
+    assert!(
+        first.node_volts[2] < 1.2,
+        "the capacitor jumped instead of charging"
+    );
 }

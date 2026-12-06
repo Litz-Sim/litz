@@ -1,0 +1,90 @@
+[board]
+id = "board-waveshare-p4-lcd35"
+name = "Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5"
+version = "1.0.0"
+description = "Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5: a rev-3 ESP32-P4 with a 3.5 inch 320x480 ST7796 panel, capacitive touch, an ES8311 codec and an SD slot"
+chip = "esp32p4rev3"
+flash_size = "16MB"
+psram = true
+psram_size = "32MB"
+model = "waveshare-p4-lcd35"
+schematic = "onboard-devkit.json"
+
+[[pins]]
+name = "3V3"
+fixed = "3v3"
+label = "3.3 V rail"
+
+[[pins]]
+name = "5V"
+fixed = "5v"
+label = "USB 5 V rail"
+
+[[pins]]
+name = "GND"
+fixed = "gnd"
+repeat = 3
+
+[[pins]]
+name = "GPIO7"
+gpio = 7
+
+[[pins]]
+name = "GPIO8"
+gpio = 8
+
+[[pins]]
+name = "GPIO9"
+gpio = 9
+
+[[pins]]
+name = "GPIO10"
+gpio = 10
+
+[[pins]]
+name = "GPIO11"
+gpio = 11
+
+[[pins]]
+name = "GPIO12"
+gpio = 12
+
+[[pins]]
+name = "GPIO13"
+gpio = 13
+
+[[pins]]
+name = "GPIO20"
+gpio = 20
+
+[[pins]]
+name = "GPIO21"
+gpio = 21
+
+[[pins]]
+name = "GPIO23"
+gpio = 23
+
+[[pins]]
+name = "GPIO26"
+gpio = 26
+
+[[pins]]
+name = "GPIO27"
+gpio = 27
+
+[[pins]]
+name = "GPIO28"
+gpio = 28
+
+[[pins]]
+name = "GPIO29"
+gpio = 29
+
+[[pins]]
+name = "GPIO50"
+gpio = 50
+
+[[pins]]
+name = "GPIO53"
+gpio = 53

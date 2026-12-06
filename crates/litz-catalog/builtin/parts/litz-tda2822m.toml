@@ -1,0 +1,52 @@
+[part]
+id = "litz-tda2822m"
+name = "TDA2822M"
+version = "1.0.0"
+description = "Dual low-voltage class-AB audio power amplifier"
+license = "MIT"
+
+[pins.OUT1]
+kind = "analog-out"
+number = 1
+label = "channel 1 output, AC-coupled"
+
+[pins.VCC]
+kind = "power"
+number = 2
+
+[pins.OUT2]
+kind = "analog-out"
+number = 3
+label = "channel 2 output, AC-coupled"
+
+[pins.GND]
+kind = "ground"
+number = 4
+
+[pins."IN2-"]
+kind = "analog-in"
+number = 5
+
+[pins."IN2+"]
+kind = "analog-in"
+number = 6
+
+[pins."IN1+"]
+kind = "analog-in"
+number = 7
+
+[pins."IN1-"]
+kind = "analog-in"
+number = 8
+
+[attrs.gain]
+type = "string"
+default = "90"
+
+[attrs.supply]
+type = "string"
+default = "9"
+
+[simulation]
+backend = "builtin"
+engine = "tda2822m"

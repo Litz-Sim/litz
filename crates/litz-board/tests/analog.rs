@@ -1191,6 +1191,41 @@ fn a_pwm_pad_supplies_its_average_voltage() {
     );
 }
 
+/// A chip's own DAC pin is a programmed voltage source, not a duty cycle: the
+/// analog view reads the code's voltage and follows it when it changes.
+#[test]
+fn a_chip_analog_pad_supplies_its_programmed_voltage() {
+    let mut board = board(
+        &[
+            BOARD,
+            r#"{"id":"r1","type":"litz-resistor","attrs":{"value":"1k"}}"#,
+            r#"{"id":"r2","type":"litz-resistor","attrs":{"value":"1k"}}"#,
+        ],
+        &[
+            r#"["esp:GPIO0","r1:1","",[]]"#,
+            r#"["r1:2","r2:1","",[]]"#,
+            r#"["r2:2","esp:GND.1","",[]]"#,
+        ],
+    );
+    board.set_analog(true);
+
+    board.set_chip_analog(0, Some(1.65), 0);
+    let node = board.node_voltage_gpio(0).expect("the pad is solved");
+    // 1.65 V behind the 50 ohm driver into 2 k.
+    let expected = 1.65 * 2_000.0 / 2_050.0;
+    assert!(
+        (node - expected).abs() < 0.01,
+        "1.65 V DAC gave {node} V, expected {expected}"
+    );
+
+    board.set_chip_analog(0, Some(3.3), 0);
+    let high = board.node_voltage_gpio(0).expect("the pad is solved");
+    assert!(high > node && high <= 3.3);
+
+    board.set_chip_analog(0, None, 0);
+    assert_eq!(board.node_voltage_gpio(0), Some(0.0));
+}
+
 /// An LM317 with its adjust pin on a divider regulates 1.25 V across the
 /// upper resistor, so the output follows the divider and not the dial.
 #[test]
@@ -1372,4 +1407,62 @@ fn a_dc_dc_module_folds_at_its_current_limit() {
         (current.abs() - 0.2).abs() < 1e-6,
         "the converter delivered {current} A"
     );
+}
+
+/// A speaker is the resistor its voice coil presents; the state reports the
+/// power that resistor dissipates against the rating the diagram wrote.
+#[test]
+fn a_speaker_loads_the_line_and_reports_its_power() {
+    let mut board = board(
+        &[
+            BOARD,
+            r#"{"id":"spk","type":"litz-speaker","attrs":{"power":"0.5","resistance":"8"}}"#,
+        ],
+        &[
+            r#"["esp:3V3","spk:1","",[]]"#,
+            r#"["spk:2","esp:GND.1","",[]]"#,
+        ],
+    );
+    board.set_analog(true);
+
+    let current = board.node_current("spk").expect("the coil carries current");
+    assert!(
+        (current.abs() - 3.3 / 8.0).abs() < 1e-6,
+        "coil current {current}"
+    );
+    assert_eq!(
+        board.state("spk"),
+        Some(PartState::Speaker {
+            // A DC level holds the pin high; there is no rate to measure.
+            sounding: true,
+            hz: 0,
+            milliwatts: 1_361,
+            rated_milliwatts: 500,
+        })
+    );
+}
+
+/// The microphone is a source behind its OUT pin: the ADC on the same net
+/// reads the wave around the bias, and the part never drives the pad.
+#[test]
+fn a_microphone_sources_the_adc() {
+    let mut board = board(
+        &[
+            BOARD,
+            r#"{"id":"mic","type":"litz-microphone","attrs":{"amplitude":"0.1","offset":"1.65"}}"#,
+        ],
+        &[
+            r#"["esp:3V3","mic:VCC","",[]]"#,
+            r#"["esp:GND.1","mic:GND","",[]]"#,
+            r#"["mic:OUT","esp:GPIO0","",[]]"#,
+        ],
+    );
+    board.set_analog(true);
+
+    let volts = adc(&board, 0).expect("the ADC pin is solved");
+    assert!(
+        (volts - 1.7).abs() < 1e-4,
+        "the microphone put {volts} V on the pin"
+    );
+    assert_eq!(board.state("mic"), Some(PartState::None));
 }

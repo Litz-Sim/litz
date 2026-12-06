@@ -56,6 +56,14 @@ fn the_p4_reports_itself() {
     reports(&litz_esp::backend::P4::new(MAC, FLASH), "esp32p4");
 }
 
+/// The rev-3 wafer keeps the chip name (so flash layout and ROM kind are the
+/// same) and is a separate type because its ISA and ROM differ.
+#[cfg(feature = "esp32p4")]
+#[test]
+fn the_rev3_p4_reports_itself() {
+    reports(&litz_esp::backend::P4Rev3::new(MAC, FLASH), "esp32p4");
+}
+
 #[cfg(feature = "esp32s31")]
 #[test]
 fn the_s31_reports_itself() {
@@ -151,4 +159,56 @@ fn a_heap_sample_without_symbols_says_why_on_the_s3() {
     let mut chip = litz_esp::backend::S3::new(MAC, FLASH);
     let error = chip.sample_heap().unwrap_err();
     assert!(error.contains("esp_get_free_heap_size"), "{error}");
+}
+
+/// The P4 has an SD host and a USB-OTG device port; putting a card in the
+/// socket and plugging a host into the port are the two attachments the
+/// engine's `--sd` and `--usb-host` reach.
+#[cfg(feature = "esp32p4")]
+#[test]
+fn the_p4_takes_an_sd_card_and_a_usb_host() {
+    let mut chip = litz_esp::backend::P4::new(MAC, FLASH);
+    let what = chip
+        .attach_sd_card(vec![0; 2048 * 512])
+        .expect("the P4 has an SD host");
+    assert!(what.contains("2048 blocks"), "{what}");
+    chip.run_usb_host("# nothing to do yet\n")
+        .expect("the P4 has a USB-OTG device port");
+}
+
+/// The runner holds every backend as `Box<dyn Chip>`, so the boxed forwarding
+/// is the path the engine's `--sd` and `--usb-host` actually take.
+#[cfg(feature = "esp32p4")]
+#[test]
+fn a_boxed_p4_still_takes_its_card_and_host() {
+    let mut chip: Box<dyn Chip> = Box::new(litz_esp::backend::P4::new(MAC, FLASH));
+    let what = chip
+        .attach_sd_card(vec![0; 2048 * 512])
+        .expect("the boxed P4 keeps its SD host");
+    assert!(what.contains("2048 blocks"), "{what}");
+    chip.run_usb_host("# nothing to do yet\n")
+        .expect("the boxed P4 keeps its USB-OTG device port");
+}
+
+/// The S31 has the USB-OTG device port but no SD host model.
+#[cfg(feature = "esp32s31")]
+#[test]
+fn the_s31_takes_a_usb_host_but_has_no_sd_host() {
+    let mut chip = litz_esp::backend::S31::new(MAC, FLASH);
+    chip.run_usb_host("# nothing to do yet\n")
+        .expect("the S31 has a USB-OTG device port");
+    let error = chip.attach_sd_card(vec![0; 2048 * 512]).unwrap_err();
+    assert!(error.contains("SD card host"), "{error}");
+}
+
+/// A chip with neither attachment answers both with what it lacks, rather
+/// than accepting the input and dropping it.
+#[cfg(feature = "esp32c3")]
+#[test]
+fn the_c3_reports_no_sd_host_or_usb_device_port() {
+    let mut chip = litz_esp::backend::C3::new(MAC, FLASH);
+    let error = chip.attach_sd_card(vec![0; 2048 * 512]).unwrap_err();
+    assert!(error.contains("SD card host"), "{error}");
+    let error = chip.run_usb_host("attach\n").unwrap_err();
+    assert!(error.contains("USB-OTG device port"), "{error}");
 }

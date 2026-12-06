@@ -1,0 +1,49 @@
+[part]
+id = "litz-max98357a"
+name = "MAX98357A"
+version = "1.0.0"
+description = "I2S DAC and 3.2 W class-D amplifier module"
+license = "MIT"
+
+[pins.BCLK]
+kind = "digital-in"
+label = "bit clock"
+
+[pins.LRC]
+kind = "digital-in"
+label = "left/right clock (word select)"
+
+[pins.DIN]
+kind = "digital-in"
+label = "serial data, MSB first"
+
+[pins.VIN]
+kind = "power"
+
+[pins.GND]
+kind = "ground"
+
+[pins."OUT+"]
+kind = "analog-out"
+label = "bridge output, positive"
+
+[pins."OUT-"]
+kind = "analog-out"
+label = "bridge output, negative"
+
+[pins.SD_MODE]
+kind = "digital-in"
+label = "shutdown and gain select, high to run"
+
+# The digital gain the SD_MODE resistor strap selects: 3 is 9 dB.
+[attrs.gain]
+type = "string"
+default = "3"
+
+[attrs.supply]
+type = "string"
+default = "5"
+
+[simulation]
+backend = "builtin"
+engine = "max98357a"

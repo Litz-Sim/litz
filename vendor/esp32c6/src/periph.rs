@@ -13,8 +13,8 @@ use esp_periph::{
     device_set, mmio, Device, DeviceSet, Dispatch, Misc, RegRam, WriteEffect, NO_SOURCE,
 };
 use esp_periph::{
-    Aes, Efuse, GpSpi, Gpio, Ledc, LedcLayout, Mcpwm, Rsa, Sha, SpiMem, Systimer, TimerGroup, Uart,
-    UartLayout, UsbSerialJtag,
+    Aes, Efuse, GpSpi, Gpio, Ledc, LedcLayout, Mcpwm, Pcnt, PcntLayout, Rsa, Sha, SpiMem, Systimer,
+    TimerGroup, Twai, Uart, UartLayout, UsbSerialJtag,
 };
 use esp_periph::{RST_POWERON, RST_SW_CPU, RST_SW_SYS};
 
@@ -53,10 +53,13 @@ pub mod src {
     pub const TG1_T0: usize = 54;
     pub const TG1_T1: usize = 55;
     pub const TG1_WDT: usize = 56;
+    pub const TWAI0: usize = 46;
+    pub const TWAI1: usize = 47;
     pub const SYSTIMER_T0: usize = 57;
     pub const SYSTIMER_T1: usize = 58;
     pub const SYSTIMER_T2: usize = 59;
     pub const MCPWM0: usize = 61;
+    pub const PCNT: usize = 62;
     // IDF v5.5.4 components/soc/esp32c6/include/soc/interrupts.h:83-85.
     pub const PARLIO: usize = 63;
     // IDF v5.5.3 components/soc/esp32c6/include/soc/interrupts.h:86, ETS_SLC0_INTR_SOURCE.
@@ -622,6 +625,8 @@ pub struct Peripherals {
     pub aes: Aes,
     pub rsa: Rsa,
     pub rmt: RmtC6,
+    pub pcnt: Pcnt,
+    pub twai: [Twai; 2],
     pub gdma: GdmaC6,
     pub spi2: GpSpi,
     pub radio: Ieee802154,
@@ -660,6 +665,9 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0x02 "SPI0" (spi0) => [];
     0x03 "SPI1" (spi1) => [];
     0x06 "RMT" (rmt) => [src::RMT];
+    0x0b "TWAI0" (twai[0]) => [src::TWAI0];
+    0x0d "TWAI1" (twai[1]) => [src::TWAI1];
+    0x12 "PCNT" (pcnt) => [src::PCNT];
     0x15 "PARL_IO" optional (optional.parlio) => [src::PARLIO];
     // The SDIO slave: HINF, SLC and SLCHOST (IDF v5.5.3 soc/esp32c6/register/soc/reg_base.h:35-37), one device.
     0x17 "SDIO_SLC" optional (optional.sdio) delta 0x1000 => [src::SLC0];
@@ -769,6 +777,8 @@ impl Peripherals {
             aes: Aes::new(),
             rsa: Rsa::new(),
             rmt: RmtC6::new(CPU_HZ),
+            pcnt: Pcnt::with_layout(PcntLayout::C6),
+            twai: [Twai::new(), Twai::new()],
             gdma: GdmaC6::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000),
             spi2: GpSpi::new(),
             radio: Ieee802154::new(),

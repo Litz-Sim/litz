@@ -838,3 +838,51 @@ steps:
         outcome.output
     );
 }
+
+const AUDIO: &str = r#"{
+  "version": 1,
+  "parts": [
+    {"id": "esp", "type": "board-esp32-c3-devkitm-1", "attrs": {}},
+    {"id": "gen", "type": "litz-signal-generator",
+     "attrs": {"wave": "sine", "frequency": "440", "amplitude": "1", "offset": "0.5"}},
+    {"id": "spk", "type": "litz-speaker", "attrs": {"resistance": "8", "power": "0.5"}}
+  ],
+  "connections": [
+    ["esp:GND.1", "gen:GND", "", []],
+    ["gen:OUT", "spk:1", "", []],
+    ["spk:2", "esp:GND.1", "", []]
+  ]
+}"#;
+
+#[test]
+fn a_wav_option_records_the_speaker_waveform() {
+    let dir = project(
+        "wav",
+        AUDIO,
+        r#"
+[sim]
+firmware = "app.bin"
+
+[[test]]
+name = "boots"
+timeout = "1s"
+expect = "litz: blinky"
+"#,
+        &litz_fixture::blinky(16_000_000),
+    );
+    let path = dir.join("speaker.wav");
+    let options = Options {
+        wav: Some(path.clone()),
+        ..Options::default()
+    };
+    let outcome = execute_with(&dir, Mode::Test, false, true, &options).unwrap();
+    assert_eq!(outcome.exit_code, 0, "{}", outcome.output);
+    let bytes = std::fs::read(&path).expect("the run wrote a WAV");
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert!(
+        bytes.len() > 44,
+        "the file has samples: {} bytes",
+        bytes.len()
+    );
+}

@@ -58,6 +58,32 @@ fn parse_frequency(text: &str) -> f32 {
     number.trim().parse::<f32>().unwrap_or(10_000.0) * scale
 }
 
+/// A percentage, with or without the `%` sign.
+fn parse_percent(text: &str) -> Option<f64> {
+    text.trim().trim_end_matches('%').trim().parse::<f64>().ok()
+}
+
+/// A duration as a manifest writes it: `10ns`, `250us`, `2ms`, `1s`.
+fn parse_duration_ns(text: &str) -> Option<Tick> {
+    let text = text.trim().to_ascii_lowercase().replace(['µ', 'μ'], "u");
+    let (number, scale) = if let Some(number) = text.strip_suffix("ns") {
+        (number, 1.0)
+    } else if let Some(number) = text.strip_suffix("us") {
+        (number, 1_000.0)
+    } else if let Some(number) = text.strip_suffix("ms") {
+        (number, 1_000_000.0)
+    } else if let Some(number) = text.strip_suffix('s') {
+        (number, 1_000_000_000.0)
+    } else {
+        (text.as_str(), 1.0)
+    };
+    number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|value| (value * scale).round().max(0.0) as Tick)
+}
+
 fn strong(level: Level) -> Drive {
     match level {
         Level::HighZ => Drive::HIGH_Z,
@@ -419,6 +445,163 @@ impl Part for ClockGenerator {
         self.hz = 1 + u32::from(value.min(1000)) * 99_999 / 1000;
         self.next_at = Some(self.half_period());
         true
+    }
+}
+
+// ------------------------------------------------------------------ active oscillator
+
+/// A powered oscillator can. Unlike the bench clock generator it has a supply
+/// and an enable pin, starts after a datasheet-like delay, and keeps a duty
+/// cycle other than 50 percent. A crystal or MEMS can is this part; the
+/// resonator itself is [`crate::pin_parts::AnalogShell`] plus the analog
+/// model, because a bare crystal does not oscillate without an amplifier.
+pub struct Oscillator {
+    out: u16,
+    vcc: Option<u16>,
+    enable: Option<u16>,
+    hz: u32,
+    /// High time as a percentage of the period, clamped to 1..99.
+    duty: f64,
+    /// Simulated nanoseconds between power/enable and the first edge.
+    startup: Tick,
+    /// True when a low level on `EN` enables the part.
+    active_low: bool,
+    powered: bool,
+    enabled: bool,
+    running: bool,
+    high: bool,
+    start_at: Option<Tick>,
+    next_at: Option<Tick>,
+}
+
+impl Oscillator {
+    pub fn build(part: &FlatPart) -> Result<Box<dyn Part>, BuildError> {
+        let hz = part
+            .attrs
+            .get("frequency")
+            .map(|text| parse_frequency(text))
+            .unwrap_or(16_000_000.0)
+            .round()
+            .clamp(1.0, 100_000_000.0) as u32;
+        let duty = part
+            .attrs
+            .get("duty")
+            .and_then(|text| parse_percent(text))
+            .unwrap_or(50.0)
+            .clamp(1.0, 99.0);
+        let startup = part
+            .attrs
+            .get("startup")
+            .and_then(|text| parse_duration_ns(text))
+            .unwrap_or(1_000_000);
+        let active_low = part
+            .attrs
+            .get("enable")
+            .is_some_and(|text| text.trim().eq_ignore_ascii_case("low"));
+        let vcc = opt_index(part, "VCC");
+        Ok(Box::new(Self {
+            out: index(part, "OUT")?,
+            vcc,
+            enable: opt_index(part, "EN"),
+            hz,
+            duty,
+            startup,
+            active_low,
+            // A part with no supply pin is a bare clock source and runs.
+            powered: vcc.is_none(),
+            enabled: true,
+            running: false,
+            high: false,
+            start_at: None,
+            next_at: None,
+        }))
+    }
+
+    pub fn frequency(&self) -> u32 {
+        self.hz
+    }
+
+    fn update(&mut self, now: Tick) {
+        let should_run = self.powered && self.enabled;
+        if should_run == self.running {
+            return;
+        }
+        if should_run {
+            self.running = true;
+            self.high = false;
+            let start = now.saturating_add(self.startup);
+            self.start_at = Some(start);
+            self.next_at = Some(start);
+        } else {
+            self.running = false;
+            self.high = false;
+            self.start_at = None;
+            self.next_at = None;
+        }
+    }
+}
+
+impl Part for Oscillator {
+    fn drive(&self, pin: PinId) -> Drive {
+        if pin.0 != self.out || !self.powered {
+            return Drive::HIGH_Z;
+        }
+        strong(if self.high { Level::High } else { Level::Low })
+    }
+
+    fn set_pin(&mut self, pin: PinId, level: Level, now: Tick) {
+        if Some(pin.0) == self.vcc {
+            self.powered = level == Level::High;
+            self.update(now);
+        } else if Some(pin.0) == self.enable && level != Level::HighZ {
+            self.enabled = if self.active_low {
+                level == Level::Low
+            } else {
+                level == Level::High
+            };
+            self.update(now);
+        }
+    }
+
+    fn next_event(&self) -> Option<Tick> {
+        self.next_at
+    }
+
+    fn advance(&mut self, now: Tick) {
+        let Some(start) = self.start_at else { return };
+        if now < start {
+            return;
+        }
+        // Work in fractional ticks so a 16 MHz period (62.5 ns) does not
+        // accumulate rounding error. Absolute times are rounded only when an
+        // edge is scheduled.
+        let period = TICKS_PER_SEC as f64 / f64::from(self.hz.max(1));
+        let high_time = period * self.duty / 100.0;
+        let elapsed = (now - start) as f64;
+        let cycle = (elapsed / period).floor();
+        let phase = elapsed - cycle * period;
+        let high = phase < high_time;
+        let next = if high {
+            let edge = start as f64 + cycle * period + high_time;
+            if edge > now as f64 {
+                edge
+            } else {
+                start as f64 + (cycle + 1.0) * period
+            }
+        } else {
+            start as f64 + (cycle + 1.0) * period
+        };
+        self.high = high;
+        // Round up, not to nearest: a 16 MHz high edge at 31.25 ns must fire
+        // at 32 ns, and it must not schedule a no-op edge at 31 on the way.
+        self.next_at = Some((next.ceil() as Tick).max(now.saturating_add(1)));
+    }
+
+    fn state(&self) -> PartState {
+        PartState::Tone {
+            sounding: self.running,
+            hz: self.hz,
+        }
     }
 }
 
@@ -1300,5 +1483,106 @@ mod tests {
         shifter.set_pin(pin(3), Level::Low, 0);
         assert_eq!(shifter.drive(pin(2)), Drive::weak(Level::Low));
         assert_eq!(shifter.drive(pin(9)), Drive::HIGH_Z);
+    }
+
+    fn oscillator() -> Oscillator {
+        Oscillator {
+            out: 3,
+            vcc: Some(0),
+            enable: Some(1),
+            hz: 1_000_000,
+            duty: 50.0,
+            startup: 0,
+            active_low: false,
+            powered: false,
+            enabled: true,
+            running: false,
+            high: false,
+            start_at: None,
+            next_at: None,
+        }
+    }
+
+    #[test]
+    fn an_active_oscillator_powers_up_with_its_frequency_and_duty() {
+        let mut osc = oscillator();
+        osc.set_pin(pin(0), Level::High, 0);
+        assert_eq!(osc.next_event(), Some(0));
+        osc.advance(0);
+        assert_eq!(osc.drive(pin(3)), Drive::strong(Level::High));
+        assert_eq!(osc.next_event(), Some(500));
+        osc.advance(500);
+        assert_eq!(osc.drive(pin(3)), Drive::strong(Level::Low));
+        assert_eq!(osc.next_event(), Some(1_000));
+        osc.advance(1_000);
+        assert_eq!(osc.drive(pin(3)), Drive::strong(Level::High));
+
+        osc.duty = 25.0;
+        osc.advance(1_250);
+        assert_eq!(osc.drive(pin(3)), Drive::strong(Level::Low));
+        assert_eq!(osc.next_event(), Some(2_000));
+    }
+
+    #[test]
+    fn an_active_oscillator_waits_for_its_startup_and_enable() {
+        let mut osc = oscillator();
+        osc.startup = 1_000_000;
+        osc.set_pin(pin(0), Level::High, 0);
+        assert_eq!(osc.next_event(), Some(1_000_000));
+        osc.advance(999_999);
+        assert_eq!(osc.drive(pin(3)), Drive::strong(Level::Low));
+        osc.advance(1_000_000);
+        assert_eq!(osc.drive(pin(3)), Drive::strong(Level::High));
+
+        osc.set_pin(pin(1), Level::Low, 1_000_100);
+        assert_eq!(osc.next_event(), None);
+        assert!(matches!(
+            osc.state(),
+            PartState::Tone {
+                sounding: false,
+                ..
+            }
+        ));
+        osc.set_pin(pin(1), Level::High, 2_000_000);
+        assert_eq!(osc.next_event(), Some(3_000_000));
+    }
+
+    #[test]
+    fn an_active_low_oscillator_is_enabled_by_a_low_pin() {
+        let mut osc = oscillator();
+        osc.active_low = true;
+        osc.set_pin(pin(0), Level::High, 0);
+        osc.set_pin(pin(1), Level::High, 0);
+        assert_eq!(osc.next_event(), None);
+        osc.set_pin(pin(1), Level::Low, 10);
+        assert_eq!(osc.next_event(), Some(10));
+    }
+
+    #[test]
+    fn an_active_oscillator_keeps_its_rate_over_a_millisecond() {
+        let mut osc = oscillator();
+        osc.hz = 16_000_000;
+        osc.set_pin(pin(0), Level::High, 0);
+        let end = 1_000_000;
+        let mut edges = 0u64;
+        while let Some(at) = osc.next_event() {
+            if at > end {
+                break;
+            }
+            osc.advance(at);
+            edges += 1;
+        }
+        // 16 MHz is 32,000 half periods in a millisecond; rounding an edge
+        // must not lose or gain one.
+        assert!(
+            (32_000..=32_001).contains(&edges),
+            "16 MHz produced {edges} edges in 1 ms"
+        );
+    }
+
+    #[test]
+    fn an_unpowered_oscillator_releases_its_output() {
+        let osc = oscillator();
+        assert_eq!(osc.drive(pin(3)), Drive::HIGH_Z);
     }
 }

@@ -1,0 +1,41 @@
+[part]
+id = "litz-microphone"
+name = "Microphone"
+version = "1.0.0"
+description = "Electret microphone module with an analog audio output"
+license = "MIT"
+
+[pins.VCC]
+kind = "power"
+
+[pins.GND]
+kind = "ground"
+
+[pins.OUT]
+kind = "analog-out"
+label = "audio around the bias voltage"
+
+[attrs.wave]
+type = "enum"
+values = ["square", "sine", "triangle", "sawtooth"]
+default = "sine"
+
+# The sound it picks up, as a rate the oscillator plays.
+[attrs.frequency]
+type = "string"
+default = "440"
+
+# Peak-to-peak volts around the bias. An electret module's output is tens of
+# millivolts; the default approximates a conversational level.
+[attrs.amplitude]
+type = "string"
+default = "0.1"
+
+# The module's bias voltage, which the ADC's reference usually sits on.
+[attrs.offset]
+type = "string"
+default = "1.65"
+
+[simulation]
+backend = "builtin"
+engine = "microphone"

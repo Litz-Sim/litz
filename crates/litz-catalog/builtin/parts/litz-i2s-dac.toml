@@ -1,0 +1,36 @@
+[part]
+id = "litz-i2s-dac"
+name = "I2S DAC"
+version = "1.0.0"
+description = "Stereo I2S DAC with line-level analog outputs"
+license = "MIT"
+
+[pins.VCC]
+kind = "power"
+
+[pins.GND]
+kind = "ground"
+
+[pins.BCLK]
+kind = "digital-in"
+label = "bit clock"
+
+[pins.LRC]
+kind = "digital-in"
+label = "left/right clock (word select)"
+
+[pins.DIN]
+kind = "digital-in"
+label = "serial data, MSB first"
+
+[pins.LOUT]
+kind = "analog-out"
+label = "left line output around 1.65 V"
+
+[pins.ROUT]
+kind = "analog-out"
+label = "right line output around 1.65 V"
+
+[simulation]
+backend = "builtin"
+engine = "i2s-dac"

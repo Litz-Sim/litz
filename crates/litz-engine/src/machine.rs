@@ -19,11 +19,11 @@ use std::rc::Rc;
 use litz_board::{Board, Chip, FlatBoard, ImageKind};
 use litz_catalog::Registry;
 use litz_diagram::Circuit;
-use litz_esp::backend::{C3, C6, P4, S31};
+use litz_esp::backend::{C3, C6, P4, P4Rev3, S31};
 #[cfg(not(target_family = "wasm"))]
 use litz_esp::backend::{Esp32, S3};
 
-use crate::config::{Runtime, parse_size};
+use crate::config::{Runtime, parse_psram, parse_size};
 use crate::image::{FirmwareLayout, detect as detect_layout};
 use crate::python::{PythonRuntime, detect_bytes};
 
@@ -128,6 +128,8 @@ pub(crate) struct Attachments<'a> {
     /// Bring the Bluetooth controller up even when the project asks for no
     /// beacons: a CircuitPython build initialises it on every boot.
     pub(crate) ble_controller: bool,
+    /// The board manifest's vendor board model, when it names one.
+    pub(crate) model: Option<&'a str>,
 }
 
 /// The builtin backend a board's `chip` name selects, with the board attached.
@@ -145,6 +147,7 @@ pub(crate) fn builtin_chip(
         bluetooth,
         elf,
         ble_controller,
+        model,
     } = attachments;
     // Only a chip with a modelled Wi-Fi MAC can hear the virtual station. The
     // P4 has the radio block left out of its model, so it is not in this list.
@@ -190,7 +193,11 @@ pub(crate) fn builtin_chip(
         "esp32" => {
             #[cfg(not(target_family = "wasm"))]
             {
-                esp!(Esp32::new(mac, flash).with_shared_board(Rc::clone(&board), index))
+                esp!(Esp32::new(mac, flash).with_shared_board_model(
+                    Rc::clone(&board),
+                    index,
+                    model
+                ))
             }
             #[cfg(target_family = "wasm")]
             {
@@ -198,12 +205,16 @@ pub(crate) fn builtin_chip(
                 return Err(xtensa_unavailable("esp32"));
             }
         }
-        "esp32c3" => esp!(C3::new(mac, flash).with_shared_board(Rc::clone(&board), index)),
-        "esp32c6" => esp!(C6::new(mac, flash).with_shared_board(Rc::clone(&board), index)),
+        "esp32c3" => {
+            esp!(C3::new(mac, flash).with_shared_board_model(Rc::clone(&board), index, model))
+        }
+        "esp32c6" => {
+            esp!(C6::new(mac, flash).with_shared_board_model(Rc::clone(&board), index, model))
+        }
         "esp32s3" => {
             #[cfg(not(target_family = "wasm"))]
             {
-                esp!(S3::new(mac, flash).with_shared_board(Rc::clone(&board), index))
+                esp!(S3::new(mac, flash).with_shared_board_model(Rc::clone(&board), index, model))
             }
             #[cfg(target_family = "wasm")]
             {
@@ -211,9 +222,14 @@ pub(crate) fn builtin_chip(
                 return Err(xtensa_unavailable("esp32s3"));
             }
         }
-        "esp32p4" => esp!(P4::new(mac, flash).with_shared_board(Rc::clone(&board), index)),
+        "esp32p4" => {
+            esp!(P4::new(mac, flash).with_shared_board_model(Rc::clone(&board), index, model))
+        }
+        "esp32p4rev3" => {
+            esp!(P4Rev3::new(mac, flash).with_shared_board_model(Rc::clone(&board), index, model))
+        }
         "esp32s31" => {
-            esp!(S31::new(mac, flash).with_shared_board(Rc::clone(&board), index))
+            esp!(S31::new(mac, flash).with_shared_board_model(Rc::clone(&board), index, model))
         }
         "atmega328p" | "atmega2560" | "atmega32u4" | "attiny85" => {
             if network.is_some() {
@@ -393,10 +409,11 @@ pub fn boot(diagram: &str, images: Images<'_>, options: &BootOptions) -> Result<
                 bluetooth: bluetooth.as_ref(),
                 elf: None,
                 ble_controller: python == PythonRuntime::CircuitPython,
+                model: info.model.as_deref(),
             },
         )?;
         if info.psram {
-            chip.set_psram_size(4 << 20)?;
+            chip.set_psram_size(parse_psram(info.psram_size.as_deref())?)?;
         }
         chip
     };
@@ -667,10 +684,11 @@ pub fn boot_fleet(
                     bluetooth: bluetooth.as_ref(),
                     elf: None,
                     ble_controller: python == PythonRuntime::CircuitPython,
+                    model: info.model.as_deref(),
                 },
             )?;
             if info.psram {
-                chip.set_psram_size(4 << 20)?;
+                chip.set_psram_size(parse_psram(info.psram_size.as_deref())?)?;
             }
             chip
         };

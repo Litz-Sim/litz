@@ -1,0 +1,31 @@
+[part]
+id = "litz-speaker"
+name = "Speaker"
+version = "1.0.0"
+description = "Moving-coil speaker with a rated power and voice-coil resistance"
+license = "MIT"
+
+[pins."1"]
+kind = "passive"
+number = 1
+label = "positive"
+
+[pins."2"]
+kind = "passive"
+number = 2
+label = "negative"
+
+# Rated power in watts, written like the resistor's value: "0.5", "0.5W" or
+# "500mW". The board compares the solved coil power against it.
+[attrs.power]
+type = "string"
+default = "0.5"
+
+# Voice-coil resistance in ohms: "8", "4", "8R" or "4.7k".
+[attrs.resistance]
+type = "string"
+default = "8"
+
+[simulation]
+backend = "builtin"
+engine = "speaker"

@@ -357,7 +357,7 @@ The state codes are fixed by the ABI: `0` none, `1` LED off, `2` LED on, `3` but
 
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | `string` | The backend: `esp32c3`, `esp32c6`, `esp32p4`, `esp32s31`, `atmega328p`, `atmega2560`, `atmega32u4`, `attiny85`, `rp2040`, `rp2350`, `stc89c52`, `ch32v003`, or the name a custom chip reports. |
+| `name` | `string` | The backend: `esp32c3`, `esp32c6`, `esp32p4`, `esp32p4rev3`, `esp32s31`, `atmega328p`, `atmega2560`, `atmega32u4`, `attiny85`, `rp2040`, `rp2350`, `stc89c52`, `ch32v003`, or the name a custom chip reports. |
 | `cpuHz` | `number` | The clock in hertz. |
 | `flash` | `ChipFlash` | Where the images sit in flash. |
 

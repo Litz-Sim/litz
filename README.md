@@ -118,7 +118,7 @@ The composite action in `action.yml` downloads the release binary for the tag it
 | `litz editor --vscode [dir] [--force] [--gdb-port N]` | writes VS Code launch/tasks files | 0 success, 1 failure |
 | `litz mcp` | serves the Model Context Protocol over stdio | runs until interrupted |
 
-`--strict` (also `--warnings-as-errors`) turns validation warnings into failures. Other run and test flags include `--json`, `--junit FILE`, `--build`, `--update-lock`, `--vcd FILE`, `--pcap FILE`, `--wifi SPEC`, `--wifi-sta SPEC`, `--probe [NAME=]POINT`, `--scope FILE`, `--decode SPEC`, `--analog`, `--coverage`, `--interactive`, `--heap`, `--gdb [BOARD@]PORT` and `--screenshot [BOARD@]FILE`. An unknown option exits 2. `check` needs only `diagram.json`; `run` and `test` also need the firmware named in `litz.toml`, and ESP-IDF images need a mask ROM.
+`--strict` (also `--warnings-as-errors`) turns validation warnings into failures. Other run and test flags include `--json`, `--junit FILE`, `--build`, `--update-lock`, `--vcd FILE`, `--wav FILE`, `--pcap FILE`, `--wifi SPEC`, `--wifi-sta SPEC`, `--probe [NAME=]POINT`, `--scope FILE`, `--decode SPEC`, `--analog`, `--coverage`, `--interactive`, `--heap`, `--gdb [BOARD@]PORT` and `--screenshot [BOARD@]FILE`. An unknown option exits 2. `check` needs only `diagram.json`; `run` and `test` also need the firmware named in `litz.toml`, and ESP-IDF images need a mask ROM.
 
 ## Chips
 

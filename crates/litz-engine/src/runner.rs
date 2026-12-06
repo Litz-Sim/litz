@@ -1,7 +1,8 @@
 //! Loading a project, booting it and deciding pass or fail.
 
 use crate::config::{
-    BoardSection, Config, DecodeSection, Runtime, TestSpec, WifiSpec, parse_duration, parse_size,
+    BoardSection, Config, DecodeSection, Runtime, TestSpec, WifiSpec, parse_duration, parse_psram,
+    parse_size,
 };
 use crate::image::{self, FirmwareLayout};
 use crate::lock::Lock;
@@ -58,6 +59,11 @@ pub enum Mode {
 pub struct Options {
     /// Write every net transition to this file as a VCD.
     pub vcd: Option<PathBuf>,
+    /// Write the board's audio output to this file as a 16-bit mono WAV. The
+    /// board's own sample clock records a speaker or amplifier output; a
+    /// board with no audio part falls back to the PCM its I2S transmitter
+    /// sent.
+    pub wav: Option<PathBuf>,
     /// Stop the first run at this program counter and report the registers.
     pub break_at: Option<u32>,
     /// Solve the circuit's analog network alongside the digital run. Off by
@@ -121,6 +127,12 @@ pub struct Options {
     pub heap_min_free: Option<u32>,
     /// Append every heap sample to this CSV as it is taken.
     pub heap_csv: Option<PathBuf>,
+    /// Put this image in the chip's SD socket before boot, so a firmware that
+    /// mounts a card on its SD host finds one (`--sd`).
+    pub sd_image: Option<PathBuf>,
+    /// Run this USB-host command file against the chip's USB-OTG device port
+    /// once it is booted (`--usb-host`).
+    pub usb_host: Option<PathBuf>,
     /// Save the image of every SPI microSD card the guest wrote, after the
     /// run. One card writes to the path; several treat it as a directory.
     pub sd_export: Option<PathBuf>,
@@ -1168,6 +1180,27 @@ fn finish_recording(
     if let Some(path) = &options.vcd {
         std::fs::write(path, mcu.vcd()).map_err(|e| format!("{}: {e}", path.display()))?;
     }
+    if let Some(path) = &options.wav {
+        let recorded = board
+            .borrow_mut()
+            .take_audio()
+            .filter(|samples| !samples.is_empty());
+        let (samples, rate) = match recorded {
+            Some(samples) => (samples, board.borrow().audio_rate()),
+            None => match mcu.audio() {
+                Some((pcm, rate)) if !pcm.is_empty() => (pcm.to_vec(), rate),
+                _ => {
+                    return Err(format!(
+                        "{}: the run produced no audio; wire a speaker or amplifier, or send \
+                         frames through an I2S transmitter",
+                        path.display()
+                    ));
+                }
+            },
+        };
+        litz_board::audio::write_wav(path, &samples, rate)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     if let Some(path) = &options.sd_export {
         board.borrow_mut().save_sd_images(path)?;
     }
@@ -1704,6 +1737,7 @@ pub(crate) fn is_builtin_chip(chip: &str) -> bool {
             | "esp32c6"
             | "esp32s3"
             | "esp32p4"
+            | "esp32p4rev3"
             | "esp32s31"
             | "atmega328p"
             | "atmega2560"
@@ -1723,6 +1757,7 @@ fn rom_name(chip: &str) -> Option<&'static str> {
         "esp32c6" => "esp32c6_rev0_rom.elf",
         "esp32s3" => "esp32s3_rev0_rom.elf",
         "esp32p4" => "esp32p4_rev0_rom.elf",
+        "esp32p4rev3" => "esp32p4_rev300_rom.elf",
         "esp32s31" => "esp32s31_rev0_rom.elf",
         _ => return None,
     })
@@ -1960,6 +1995,13 @@ fn boot(prepared: &Prepared, options: &Options) -> Result<Booted, String> {
         };
         board.add_probe(name, point)?;
     }
+    if options.wav.is_some() {
+        // A circuit with speakers or an amplifier records the waveform at
+        // that part. A circuit that only configures the chip's I2S
+        // transmitter has nothing on the board to listen to, and the chip's
+        // own PCM is the fallback when the file is written.
+        let _ = board.start_audio_capture(None);
+    }
     // A decoder reads channels, so every name it mentions must already be a
     // probe. Checking here keeps a typo from producing an empty report after
     // a full run.
@@ -2011,7 +2053,7 @@ fn boot(prepared: &Prepared, options: &Options) -> Result<Booted, String> {
     let bluetooth = board.bluetooth().cloned();
     let shared = std::rc::Rc::new(std::cell::RefCell::new(board));
 
-    let mut chips = Vec::with_capacity(prepared.boards.len());
+    let mut built = Vec::with_capacity(prepared.boards.len());
     for (index, plan) in prepared.boards.iter().enumerate() {
         let chip = build_chip(
             prepared,
@@ -2022,6 +2064,19 @@ fn boot(prepared: &Prepared, options: &Options) -> Result<Booted, String> {
             station.as_deref(),
             bluetooth.as_ref(),
         )?;
+        built.push((chip, plan));
+    }
+    // The card is in the socket at power-on, so it goes in before the boot.
+    if let Some(path) = &options.sd_image {
+        let image = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (chip, _) = built
+            .first_mut()
+            .ok_or_else(|| "--sd needs a board".to_string())?;
+        let what = chip.attach_sd_card(image)?;
+        eprintln!("litz: SD card: {what}");
+    }
+    let mut chips: Vec<Box<dyn Chip>> = Vec::with_capacity(built.len());
+    for (chip, plan) in built {
         chips.push(boot_chip(chip, plan)?);
     }
 
@@ -2042,6 +2097,15 @@ fn boot(prepared: &Prepared, options: &Options) -> Result<Booted, String> {
             .first_mut()
             .ok_or_else(|| "--net needs a board".to_string())?;
         chip.attach_host_gateway(&options.host_forwards)?;
+    }
+    // The host script advances emulated time itself, so it runs after the
+    // firmware is booted and before the scenario or test steps begin.
+    if let Some(path) = &options.usb_host {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let chip = chips
+            .first_mut()
+            .ok_or_else(|| "--usb-host needs a board".to_string())?;
+        chip.run_usb_host(&text)?;
     }
 
     // A debugger attaches to a booted chip, so flash and symbols are already
@@ -2169,12 +2233,13 @@ fn build_chip(
             bluetooth,
             elf: plan.elf.as_deref(),
             ble_controller: plan.python == crate::python::PythonRuntime::CircuitPython,
+            model: info.model.as_deref(),
         },
     )?;
-    // A board whose manifest declares PSRAM gets the amount the chip's own
-    // SocBus supports; the flag is the board's, the size is the chip's.
+    // A board whose manifest declares PSRAM gets the size it states; a
+    // manifest that only sets `psram = true` gets the adapter's default.
     if info.psram {
-        chip.set_psram_size(4 << 20)?;
+        chip.set_psram_size(parse_psram(info.psram_size.as_deref())?)?;
     }
     Ok(chip)
 }
@@ -2249,6 +2314,16 @@ impl Fleet {
             read: vec![0; count],
             stops: vec![Stop::Budget; count],
         }
+    }
+
+    /// The first chip that has sent I2S frames, with its rate. A board's own
+    /// audio graph is preferred when it has one; this is the fallback for a
+    /// project that only programs the transmitter.
+    fn audio(&self) -> Option<(&[i16], u32)> {
+        self.chips
+            .iter()
+            .map(|chip| chip.audio())
+            .find(|(samples, _)| !samples.is_empty())
     }
 
     /// Advance every chip by one scheduling batch. The returned stop is the
@@ -3085,12 +3160,17 @@ fn state_matches(actual: PartState, want: &str) -> bool {
             PartState::Led { lit: true }
                 | PartState::Switch { on: true }
                 | PartState::Tone { sounding: true, .. }
+                | PartState::Speaker { sounding: true, .. }
         ),
         "off" => matches!(
             actual,
             PartState::Led { lit: false }
                 | PartState::Switch { on: false }
                 | PartState::Tone {
+                    sounding: false,
+                    ..
+                }
+                | PartState::Speaker {
                     sounding: false,
                     ..
                 }

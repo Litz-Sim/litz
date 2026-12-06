@@ -14,7 +14,7 @@ use crate::pixels::Framebuffer;
 use crate::probe::{self, Channel, Probe};
 use crate::storage::MicroSd;
 use crate::waveform;
-use crate::{devices, parts};
+use crate::{amps, devices, parts};
 use litz_core::{Drive, Level, Part, PartState, PinId, Strength, TICKS_PER_SEC, Tick};
 use litz_diagram::PinKind;
 use litz_radio::{RadioHub, RadioHubHandle};
@@ -175,6 +175,9 @@ pub struct Board {
     /// high level. A pad absent from the map is not switching, so its drive
     /// is the level.
     chip_pwm: BTreeMap<(u16, u8), f64>,
+    /// A chip's own analog outputs (the ESP32 DAC), in volts, by board and GPIO. A driven
+    /// digital level and a PWM average both give way to this on the same pin.
+    chip_analog: BTreeMap<(u16, u8), f64>,
     /// The resolved level on each `(board, GPIO)` pad.
     chip_level: BTreeMap<(u16, u8), Level>,
     /// Levels waiting to be reported to a chip, as `(board, GPIO, level)`.
@@ -204,6 +207,9 @@ pub struct Board {
     probes: Vec<Probe>,
     /// The last tick the board settled at. A probe's record starts here.
     now: Tick,
+    /// The audio-band sample clock. Active only when a part declares audio;
+    /// a board with no sources, amplifiers or speakers never runs it.
+    audio: crate::audio::AudioGraph,
     /// Whether analog co-simulation is part of this run. Off by default: a
     /// digital-only board never builds a netlist and never touches the solver.
     analog: bool,
@@ -264,21 +270,25 @@ impl Board {
     /// the second when their networks, channels and addresses agree. The board
     /// keeps the handle alive for as long as its parts live.
     pub fn new_with_radios(flat: FlatBoard, radios: RadioHubHandle) -> Result<Self, BuildError> {
+        let controls = amps::AudioControls::new(&flat);
         let parts = flat
             .parts
             .iter()
-            .map(|part| build_part(part, &radios))
+            .map(|part| build_part(part, &radios, &controls))
             .collect::<Result<Vec<_>, _>>()?;
-        let buses = devices::build(&flat)?;
+        let buses = devices::build_with_controls(&flat, &controls)?;
         let network = crate::network_parts::board_network(&flat.parts)?;
         let bluetooth = crate::ble_parts::config(&flat.parts)?;
         let power_switch = flat.board_power.clone();
+        let mut audio = crate::audio::AudioGraph::build(&flat, &parts);
+        audio.start();
         let mut board = Self {
             net_level: vec![Level::HighZ; flat.nets.len()],
             powered: power_switch.clone(),
             power_switch,
             flat,
             parts,
+            audio,
             radios,
             buses,
             network,
@@ -294,6 +304,7 @@ impl Board {
             radio_clock: RefCell::new(0),
             chip_drive: BTreeMap::new(),
             chip_pwm: BTreeMap::new(),
+            chip_analog: BTreeMap::new(),
             chip_level: BTreeMap::new(),
             pending_inputs: Vec::new(),
             conflicts: Vec::new(),
@@ -884,6 +895,48 @@ impl Board {
         self.parts.iter().filter_map(|part| part.next_event()).min()
     }
 
+    /// The next tick the audio graph wants a sample. `None` for a board with
+    /// no audio parts. Deliberately kept out of [`Board::next_event`], which
+    /// is the chip's digital schedule: an adapter that only pushes pin changes
+    /// should not have to wake up 48 000 times a second, while `advance_to`
+    /// still interleaves the samples between the digital events it is given.
+    pub fn next_audio_event(&self) -> Option<Tick> {
+        self.audio.next_event()
+    }
+
+    /// Whether the board carries an audio path at all.
+    pub fn audio_enabled(&self) -> bool {
+        self.audio.is_active()
+    }
+
+    /// The rate of the board's audio sample clock, in hertz.
+    pub fn audio_rate(&self) -> u32 {
+        crate::audio::RATE_HZ
+    }
+
+    /// Record the voltage between a part's output pins for the rest of the
+    /// run. With no id, the first speaker is used, then the first part with
+    /// an `OUT` or `OUT+` pin. A circuit with no audio path is an error rather
+    /// than an empty file.
+    pub fn start_audio_capture(&mut self, part: Option<&str>) -> Result<(), String> {
+        if !self.audio.is_active() {
+            return Err("the circuit has no audio part to record".into());
+        }
+        self.audio.select_capture(&self.flat, part)
+    }
+
+    /// The samples recorded so far, as signed 16-bit mono at
+    /// [`Board::audio_rate`]. Takes them out of the recorder, so a caller
+    /// writes the file once.
+    pub fn take_audio(&mut self) -> Option<Vec<i16>> {
+        self.audio.take_capture()
+    }
+
+    /// How many samples the recorder holds, without taking them.
+    pub fn audio_samples(&self) -> usize {
+        self.audio.capture_len()
+    }
+
     /// Move every part's own clock forward to `now`.
     ///
     /// Advancing can change a part's drive, which changes a net, which can
@@ -894,9 +947,26 @@ impl Board {
     /// [`MAX_ADVANCE_ROUNDS`] and reported as a board conflict.
     pub fn advance_to(&mut self, now: Tick) {
         for _ in 0..MAX_ADVANCE_ROUNDS {
-            let Some(at) = self.next_event().filter(|at| *at <= now) else {
-                return;
+            let part_at = self.next_event().filter(|at| *at <= now);
+            let audio_at = self.audio.next_event().filter(|at| *at <= now);
+            let at = match (part_at, audio_at) {
+                (None, None) => return,
+                // With no digital event left in the window, the remaining
+                // samples are due in one uninterrupted run. Taking them one
+                // at a time would spend the round budget on the clock.
+                (None, Some(_)) => {
+                    self.advance_audio(now);
+                    return;
+                }
+                (Some(at), Some(audio)) if audio < at => {
+                    self.advance_audio(at);
+                    continue;
+                }
+                (Some(at), _) => at,
             };
+            if audio_at == Some(at) {
+                self.advance_audio(at);
+            }
             // Move only the parts that are due at the earliest tick, then
             // settle there. Doing them one tick at a time is what keeps two
             // events in the same call from collapsing into the later one in a
@@ -919,6 +989,15 @@ impl Board {
             net: u16::MAX,
             detail: "a part kept scheduling events in the past".into(),
         });
+    }
+
+    /// Run the audio sample clock up to `now`.
+    fn advance_audio(&mut self, now: Tick) {
+        let flat = &self.flat;
+        let chip_analog = &self.chip_analog;
+        let config = &self.analog_config;
+        self.audio
+            .advance_to(now, &mut self.parts, flat, chip_analog, config);
     }
 
     /// Whether this board participates in analog co-simulation.
@@ -1047,6 +1126,7 @@ impl Board {
             &self.flat,
             &self.chip_drive,
             &self.chip_pwm,
+            &self.chip_analog,
             &self.parts,
             &self.analog_config,
             true,
@@ -1170,6 +1250,7 @@ impl Board {
             &self.flat,
             &self.chip_drive,
             &self.chip_pwm,
+            &self.chip_analog,
             &self.parts,
             &self.analog_config,
             &self.powered,
@@ -1326,6 +1407,7 @@ impl Board {
             }
         }
         self.chip_pwm.retain(|(owner, _), _| *owner != board);
+        self.chip_analog.retain(|(owner, _), _| *owner != board);
         self.clear_analog();
         self.settle(now);
     }
@@ -2365,6 +2447,36 @@ impl Board {
         self.settle(now);
     }
 
+    /// A pad of board 0 holds an analog output voltage. This is
+    /// [`Board::set_chip_analog_on`] for the single-board backends.
+    pub fn set_chip_analog(&mut self, gpio: u8, volts: Option<f64>, now: Tick) {
+        self.set_chip_analog_on(0, gpio, volts, now);
+    }
+
+    /// A pad of board `board` holds an analog output voltage, or stops doing
+    /// so with `None`.
+    ///
+    /// The classic ESP32's DAC is such an output: the pin is not a switched
+    /// level but a programmed voltage between 0 and 3.3 V, so the analog view
+    /// sources it directly instead of reading a duty cycle.
+    pub fn set_chip_analog_on(&mut self, board: u16, gpio: u8, volts: Option<f64>, now: Tick) {
+        let volts = volts
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 3.3));
+        match (self.chip_analog.get(&(board, gpio)).copied(), volts) {
+            (None, None) => return,
+            (Some(old), Some(new)) if (old - new).abs() <= 1e-9 => return,
+            (_, Some(value)) => {
+                self.chip_analog.insert((board, gpio), value);
+            }
+            (_, None) => {
+                self.chip_analog.remove(&(board, gpio));
+            }
+        }
+        self.clear_analog();
+        self.settle(now);
+    }
+
     /// Levels board 0's chip should apply to its own input pads. `HighZ` means
     /// the pad is floating and the host drive should be released.
     pub fn take_chip_inputs(&mut self) -> Vec<(u8, Level)> {
@@ -2453,6 +2565,29 @@ impl Board {
             && let Some(lit) = solution.is_lit(id)
         {
             return Some(PartState::Led { lit });
+        }
+        // A speaker's power is the current through its coil, which only the
+        // solved circuit knows. The rating comes from the part.
+        if let PartState::Speaker {
+            sounding,
+            hz,
+            milliwatts: 0,
+            rated_milliwatts,
+            ..
+        } = state
+            && self.analog
+            && let Ok(solution) = self.analog_solution()
+            && let Some(amps) = solution.current(id)
+            && let Some((ohms, _)) = self.parts[index].speaker_rating()
+        {
+            let watts = amps * amps * f64::from(ohms);
+            let milliwatts = (watts * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+            return Some(PartState::Speaker {
+                sounding,
+                hz,
+                milliwatts,
+                rated_milliwatts,
+            });
         }
         Some(state)
     }
@@ -3142,8 +3277,9 @@ impl Board {
 fn build_part(
     part: &crate::flatten::FlatPart,
     radios: &RadioHubHandle,
+    controls: &amps::AudioControls,
 ) -> Result<Box<dyn Part>, BuildError> {
-    match parts::build(part, radios) {
+    match parts::build_with_controls(part, radios, controls) {
         Ok(built) => Ok(built),
         Err(error)
             if analog::is_analog_only_engine(part)

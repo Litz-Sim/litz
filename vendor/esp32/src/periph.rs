@@ -9,8 +9,8 @@ pub use crate::crypto::{ClassicAes, ClassicRsa, ClassicSha};
 use crate::{ledc::ClassicLedc, rmt::ClassicRmt, spi::ClassicGpSpi, timers::ClassicTimer};
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{
-    device_set, mmio, Device, DeviceSet, Dispatch, Gpio, Misc, RegRam, RtcCntl, SpiMem, Uart,
-    UartLayout, WriteEffect,
+    device_set, mmio, Device, DeviceSet, Dispatch, Gpio, Mcpwm, Misc, Pcnt, PcntLayout, RegRam,
+    RtcCntl, SpiMem, Twai, Uart, UartLayout, WriteEffect,
 };
 
 // Stable bus-time reference. The selected CPU clock is converted to this domain;
@@ -33,10 +33,14 @@ const SRC_TG1_LACT: usize = 21;
 const SRC_GPIO: usize = 22;
 const SRC_GPIO_NMI: usize = 23;
 const SRC_FROM_CPU0: usize = 24;
+const SRC_PWM0: usize = 39;
+const SRC_PWM1: usize = 40;
 const SRC_SPI2: usize = 30;
 const SRC_SPI3: usize = 31;
 const SRC_LEDC: usize = 43;
+const SRC_TWAI: usize = 45;
 const SRC_RMT: usize = 47;
+const SRC_PCNT: usize = 48;
 const SRC_I2C0: usize = 49;
 const SRC_I2C1: usize = 50;
 const SRC_RSA: usize = 51;
@@ -945,7 +949,10 @@ pub struct Peripherals {
     pub spi: [ClassicGpSpi; 2],
     pub gpio: ClassicGpio,
     pub ledc: ClassicLedc,
+    pub mcpwm: [Mcpwm; 2],
     pub rmt: ClassicRmt,
+    pub pcnt: Pcnt,
+    pub twai: Twai,
     pub rtc: ClassicRtc,
     pub efuse: ClassicEfuse,
     pub syscon: RegRam,
@@ -991,7 +998,11 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)]
     0x50 "UART1" (uart[1]) => [SRC_UART1];
     0x53 "I2C0" (i2c[0]) => [SRC_I2C0];
     0x56 "RMT" (rmt) => [SRC_RMT];
+    0x57 "PCNT" (pcnt) => [SRC_PCNT];
     0x59 "LEDC" (ledc) => [SRC_LEDC];
+    0x5e "MCPWM0" (mcpwm[0]) => [SRC_PWM0];
+    0x6c "MCPWM1" (mcpwm[1]) => [SRC_PWM1];
+    0x6b "TWAI" (twai) => [SRC_TWAI];
     0x58 "SLC" (slc) => [];
     0x5a "EFUSE" (efuse) => [];
     0x5f "TIMG0" (timg[0]) => [SRC_TG0_T0, SRC_TG0_T1, SRC_TG0_WDT, SRC_TG0_LACT, SRC_TG0_T0_EDGE, SRC_TG0_T0_EDGE + 1, SRC_TG0_T0_EDGE + 2, SRC_TG0_T0_EDGE + 3];
@@ -1040,7 +1051,16 @@ impl Peripherals {
             spi: [ClassicGpSpi::new(), ClassicGpSpi::new()],
             gpio,
             ledc: ClassicLedc::new(),
+            mcpwm: {
+                let mut units = [Mcpwm::new(32, 9), Mcpwm::new(108, 9)];
+                for unit in &mut units {
+                    unit.source_hz = esp_periph::APB_HZ;
+                }
+                units
+            },
             rmt: ClassicRmt::new(),
+            pcnt: Pcnt::with_layout(PcntLayout::CLASSIC),
+            twai: Twai::new(),
             rtc: ClassicRtc::new(),
             efuse: ClassicEfuse::new(mac),
             syscon: {
@@ -1201,6 +1221,13 @@ impl Peripherals {
         if addr == 0x3ff0_00c4 && v & (1 << 9) != 0 {
             self.rmt = ClassicRmt::new();
         }
+        for (unit, bit) in [17, 20].into_iter().enumerate() {
+            if addr == 0x3ff0_00c4 && v & (1 << bit) != 0 {
+                // IDF v5.5.4 dport_reg.h:948,952,983,987: PWM0/PWM1 reset bits.
+                self.mcpwm[unit] = Mcpwm::new(32 + 76 * unit as u32, 9);
+                self.mcpwm[unit].source_hz = esp_periph::APB_HZ;
+            }
+        }
         if mmio::write32(self, addr, v).contains(WriteEffect::SPI_EXEC) {
             self.spi_exec = true;
         }
@@ -1230,6 +1257,10 @@ impl Peripherals {
                 && self.dport.ram.read(0xc4) & (1 << 11) == 0;
             self.rmt.clock_enabled = self.dport.ram.read(0xc0) & (1 << 9) != 0
                 && self.dport.ram.read(0xc4) & (1 << 9) == 0;
+            for (unit, bit) in [17, 20].into_iter().enumerate() {
+                self.mcpwm[unit].clock_enabled = self.dport.ram.read(0xc0) & (1 << bit) != 0
+                    && self.dport.ram.read(0xc4) & (1 << bit) == 0;
+            }
         }
         if matches!(addr >> 12, 0x3ff00 | 0x3ff59) {
             self.sync_ledc_outputs();
@@ -1255,6 +1286,40 @@ impl Peripherals {
             let before = timer.irq_sources();
             timer.tick(ticks);
             irq_changed |= before != timer.irq_sources();
+            if let Some(cause) = timer.reset_request.take() {
+                self.rtc.0.sw_reset = true;
+                self.rtc.0.reset_cause = cause;
+            }
+        }
+        let pcnt_before = self.pcnt.irq();
+        self.pcnt.advance(ticks);
+        // Pulse-counter inputs are GPIO edges routed through the matrix after the clock they
+        // were timestamped against has advanced.
+        if !self.gpio.gpio.input_changes.is_empty() {
+            let gpio = &mut self.gpio.gpio;
+            let input = gpio.input;
+            let selections = &gpio.func_in_sel;
+            let sig = |idx: u32| -> Option<(u8, bool)> {
+                let sel = *selections.get(idx as usize)?;
+                if sel & 0x80 == 0 {
+                    return None; // not routed through the matrix
+                }
+                let pin = (sel & 0x3f) as u8;
+                if pin >= 40 {
+                    return None;
+                }
+                let level = (input >> pin) & 1 != 0;
+                Some((pin, level ^ (sel & 0x40 != 0)))
+            };
+            for (pin, level) in gpio.input_changes.drain(..) {
+                self.pcnt.gpio_edge(pin, level, &sig);
+            }
+        }
+        irq_changed |= pcnt_before != self.pcnt.irq();
+        for unit in &mut self.mcpwm {
+            let before = unit.irq_sources();
+            unit.tick(ticks);
+            irq_changed |= before != unit.irq_sources();
         }
         // Pace queued host bytes. Only when some UART has any (off the hot path); cpu_scale_half() is half reference
         // ticks per CPU clock (12/6/3/2 = 40/80/160/240 MHz), so this is the current CPU clock.
@@ -1271,6 +1336,14 @@ impl Peripherals {
         }
         if self.rmt.clock() == Some(ClockDomain::Apb) {
             self.rmt.tick(ticks);
+        }
+        // A receiver watches its bank of matrix inputs continuously; the RX engine still
+        // runs when no transmitter does, so this is outside the clock-domain branch above.
+        if self.rmt.rx_active() {
+            for n in 0..crate::rmt::CHANNEL_COUNT {
+                let level = self.gpio.signal_input(crate::rmt::RX_SIGNAL0 + n);
+                self.rmt.sample_input(n, level, ticks);
+            }
         }
         irq_changed |= ledc_before != self.ledc.irq_sources();
         irq_changed |= rmt_before != self.rmt.irq_sources();
@@ -1383,15 +1456,24 @@ impl Peripherals {
     }
     pub fn pwm_output(&self, pin: u32) -> Option<(f64, u32)> {
         let pin = pin as usize;
-        if pin >= 40 || !self.gpio.matrix_pad(pin) || self.gpio.driven(pin).is_none() {
+        if pin >= 40 || !self.gpio.matrix_pad(pin) {
             return None;
         }
         let matrix = self.gpio.gpio.func_out_sel[pin];
-        let mut pwm = self.ledc.pwm((matrix & 0x1ff) as usize)?;
-        if matrix & (1 << 9) != 0 {
-            pwm.1 = 65535 - pwm.1;
+        if let Some(mut pwm) = self.ledc.pwm((matrix & 0x1ff) as usize) {
+            if self.gpio.driven(pin).is_none() {
+                return None;
+            }
+            if matrix & (1 << 9) != 0 {
+                pwm.1 = 65535 - pwm.1;
+            }
+            return Some(pwm);
         }
-        Some(pwm)
+        // MCPWM's generators do not publish signal levels into the GPIO matrix model, so
+        // `driven` stays empty for them; the generator snapshot checks output enable itself.
+        self.mcpwm
+            .iter()
+            .find_map(|unit| unit.output(&self.gpio.gpio, pin as u8))
     }
 }
 
@@ -1636,6 +1718,29 @@ mod tests {
         assert_eq!(p.gpio.driven(25), Some(true));
         assert!(p.adc.dac_outputs().is_empty());
         assert_eq!((p.read32(0x3ff5_a010) >> 8) & 31, 0x10);
+    }
+
+    #[test]
+    fn rmt_receiver_resolves_its_matrix_input_each_tick() {
+        // IDF v5.5.4 gpio_sig_map.h: RMT_SIG_IN0 is signal 83, so GPIO_FUNC83_IN_SEL_CFG at
+        // 0x3ff4_4130 + 4 * 83 routes a pad to channel 0. CONF0 carries the one-block
+        // allocation, divider and 30-tick idle threshold; CONF1 bit 1 starts RX.
+        let mut p = Peripherals::new([0; 6]);
+        p.rmt.clock_enabled = true;
+        p.write32(0x3ff4_9048, (2 << 12) | (1 << 9)); // GPIO4: matrix pad, input enabled
+        p.write32(0x3ff4_4130 + 4 * 83, (1 << 7) | 4);
+        p.write32(0x3ff5_6020, (1 << 24) | (30 << 8) | 1);
+        p.write32(0x3ff5_6024, (1 << 17) | 2);
+        p.gpio.set_input(4, true);
+        p.tick(60); // ten APB ticks at the 40 MHz XTAL reference
+        p.gpio.set_input(4, false);
+        p.tick(180); // twenty more, then ten past the idle threshold
+        assert_eq!(
+            p.read32(0x3ff5_6800),
+            10 | (1 << 15),
+            "ten high ticks, then the idle terminator"
+        );
+        assert_eq!(p.read32(0x3ff5_60a0) & 2, 2, "CH0_RX_END");
     }
 
     #[test]
@@ -2073,5 +2178,71 @@ mod tests {
                 assert_eq!(p.cpu_lines(core), 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mcpwm_wdt_tests {
+    use super::*;
+
+    #[test]
+    fn mcpwm_generators_drive_routed_pins_and_raise_their_source() {
+        let mut p = Peripherals::new([0; 6]);
+        p.write32(0x3ff0_00c0, 1 << 17);
+        p.write32(0x3ff0_00c4, 0);
+        let mcpwm = 0x3ff5_e000;
+        p.write32(mcpwm, 15);
+        p.write32(mcpwm + 4, (19999 << 8) | 9);
+        p.write32(mcpwm + 8, 2 | (1 << 3));
+        p.write32(mcpwm + 0x110, 1 << 3);
+        p.write32(mcpwm + 0x3c, 1);
+        p.write32(mcpwm + 0x40, 1500);
+        p.write32(mcpwm + 0x50, 2 | (1 << 4));
+        // PWM0_OUT0A is matrix output signal 32; route it to GPIO4 through the matrix.
+        p.write32(0x3ff4_9048, (2 << 12) | (1 << 9)); // GPIO4 IO_MUX: matrix function
+        p.write32(0x3ff4_4540, 32);
+        p.gpio.gpio.enable |= 1 << 4;
+        assert_eq!(p.pwm_output(4), Some((25.0, 0)));
+        p.tick(3_200_000 * 6);
+        assert_eq!(p.pwm_output(4), Some((25.0, 4915)));
+        assert_ne!(p.mcpwm[0].irq_sources(), 0);
+        assert_ne!(
+            p.source_status(0)[SRC_PWM0 / 32] & (1 << (SRC_PWM0 % 32)),
+            0,
+            "MCPWM0 is interrupt source 39"
+        );
+    }
+
+    #[test]
+    fn main_watchdog_counts_down_raises_its_interrupt_and_resets() {
+        let mut p = Peripherals::new([0; 6]);
+        let timg = 0x3ff5_f000;
+        // Stage 0 interrupts, stage 1 is disabled: enable, level interrupt, one APB tick per
+        // watchdog clock, ten clocks to the first stage.
+        p.write32(timg + 0x48, (1 << 31) | (1 << 29) | (1 << 21));
+        p.write32(timg + 0x4c, 1 << 16);
+        p.write32(timg + 0x50, 10);
+        p.write32(timg + 0x54, 0);
+        p.write32(timg + 0x98, 1 << 2);
+        p.tick(9 * 6);
+        assert_eq!(p.read32(timg + 0x9c) & (1 << 2), 0);
+        p.tick(6);
+        assert_ne!(p.read32(timg + 0x9c) & (1 << 2), 0);
+        assert_ne!(
+            p.source_status(0)[SRC_TG0_WDT / 32] & (1 << (SRC_TG0_WDT % 32)),
+            0,
+            "TG0 watchdog is interrupt source 16"
+        );
+        p.write32(timg + 0xa4, 1 << 2);
+        assert_eq!(p.read32(timg + 0x9c) & (1 << 2), 0);
+
+        // Feeding restarts stage 0; changing it to CPU reset makes the chip reset.
+        p.write32(timg + 0x48, (1 << 31) | (2 << 29));
+        p.write32(timg + 0x60, 1);
+        p.tick(9 * 6);
+        assert!(!p.rtc.0.sw_reset);
+        p.tick(6);
+        assert!(p.rtc.0.sw_reset);
+        assert_eq!(p.rtc.0.reset_cause, 11, "TG0WDT_CPU_RESET");
     }
 }

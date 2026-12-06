@@ -1,0 +1,102 @@
+[board]
+id = "board-esp32-s31-mosaico"
+name = "Espressif ESP-Mosaico"
+version = "1.0.0"
+description = "Espressif ESP-Mosaico v1.2: a 480x480 CO5300 AMOLED on SPI with capacitive touch, an ES8311 codec, an IMU, magnetometers and a fuel gauge"
+chip = "esp32s31"
+flash_size = "16MB"
+psram = true
+psram_size = "16MB"
+model = "mosaico"
+schematic = "onboard-devkit.json"
+
+[[pins]]
+name = "3V3"
+fixed = "3v3"
+label = "3.3 V rail"
+
+[[pins]]
+name = "5V"
+fixed = "5v"
+label = "USB 5 V rail"
+
+[[pins]]
+name = "GND"
+fixed = "gnd"
+repeat = 3
+
+[[pins]]
+name = "GPIO3"
+gpio = 3
+
+[[pins]]
+name = "GPIO6"
+gpio = 6
+
+[[pins]]
+name = "GPIO7"
+gpio = 7
+
+[[pins]]
+name = "GPIO8"
+gpio = 8
+
+[[pins]]
+name = "GPIO9"
+gpio = 9
+
+[[pins]]
+name = "GPIO36"
+gpio = 36
+
+[[pins]]
+name = "GPIO40"
+gpio = 40
+
+[[pins]]
+name = "GPIO42"
+gpio = 42
+
+[[pins]]
+name = "GPIO43"
+gpio = 43
+
+[[pins]]
+name = "GPIO44"
+gpio = 44
+
+[[pins]]
+name = "GPIO45"
+gpio = 45
+
+[[pins]]
+name = "GPIO49"
+gpio = 49
+
+[[pins]]
+name = "GPIO50"
+gpio = 50
+
+[[pins]]
+name = "GPIO51"
+gpio = 51
+
+[[pins]]
+name = "GPIO52"
+gpio = 52
+
+[[pins]]
+name = "GPIO56"
+gpio = 56
+
+[[pins]]
+name = "GPIO57"
+gpio = 57
+
+[[pins]]
+name = "GPIO60"
+gpio = 60
+
+[[pins]]
+name = "GPIO61"
+gpio = 61

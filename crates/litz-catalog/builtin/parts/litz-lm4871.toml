@@ -1,0 +1,54 @@
+[part]
+id = "litz-lm4871"
+name = "LM4871"
+version = "1.0.0"
+description = "Bridge-tied class-AB audio power amplifier"
+license = "MIT"
+
+[pins.SHUTDOWN]
+kind = "digital-in"
+number = 1
+label = "enable, high to run"
+
+[pins.BYPASS]
+kind = "passive"
+number = 2
+
+[pins."IN+"]
+kind = "analog-in"
+number = 3
+
+[pins."IN-"]
+kind = "analog-in"
+number = 4
+
+[pins.VO1]
+kind = "analog-out"
+number = 5
+label = "bridge output, positive"
+
+[pins.VO2]
+kind = "analog-out"
+number = 6
+label = "bridge output, negative"
+
+[pins.VDD]
+kind = "power"
+number = 7
+
+[pins.GND]
+kind = "ground"
+number = 8
+
+# The gain the feedback network sets, 2 * Rf / Ri in the application circuit.
+[attrs.gain]
+type = "string"
+default = "10"
+
+[attrs.supply]
+type = "string"
+default = "5"
+
+[simulation]
+backend = "builtin"
+engine = "lm4871"

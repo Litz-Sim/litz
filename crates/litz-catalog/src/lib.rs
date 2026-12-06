@@ -35,6 +35,13 @@ pub struct BoardInfo {
     /// Flash size as written in the manifest, e.g. `4MB`. Parsed by the runner.
     pub flash_size: Option<String>,
     pub psram: bool,
+    /// PSRAM size as written in the manifest, e.g. `16MB`. Parsed by the
+    /// runner; a board with PSRAM but no size gets the adapter's default.
+    pub psram_size: Option<String>,
+    /// The chip crate's model of the development board itself, when the
+    /// manifest names one (`waveshare-p4-lcd35`). It supplies the panel, its
+    /// touch controller and the other devices the diagram's wires reach.
+    pub model: Option<String>,
     /// File name of the board's internal schematic, next to the manifest.
     pub schematic: Option<String>,
     pub header: Vec<BoardPin>,
@@ -575,8 +582,68 @@ impl Registry {
                 include_str!("../builtin/parts/litz-clock-generator.toml"),
             ),
             (
+                "litz-oscillator",
+                include_str!("../builtin/parts/litz-oscillator.toml"),
+            ),
+            (
+                "litz-crystal",
+                include_str!("../builtin/parts/litz-crystal.toml"),
+            ),
+            (
                 "litz-signal-generator",
                 include_str!("../builtin/parts/litz-signal-generator.toml"),
+            ),
+            (
+                "litz-speaker",
+                include_str!("../builtin/parts/litz-speaker.toml"),
+            ),
+            (
+                "litz-microphone",
+                include_str!("../builtin/parts/litz-microphone.toml"),
+            ),
+            (
+                "litz-sn76489",
+                include_str!("../builtin/parts/litz-sn76489.toml"),
+            ),
+            (
+                "litz-ym3812",
+                include_str!("../builtin/parts/litz-ym3812.toml"),
+            ),
+            (
+                "litz-lm386",
+                include_str!("../builtin/parts/litz-lm386.toml"),
+            ),
+            (
+                "litz-tda2822m",
+                include_str!("../builtin/parts/litz-tda2822m.toml"),
+            ),
+            (
+                "litz-lm4871",
+                include_str!("../builtin/parts/litz-lm4871.toml"),
+            ),
+            (
+                "litz-pam8403",
+                include_str!("../builtin/parts/litz-pam8403.toml"),
+            ),
+            (
+                "litz-pam8302",
+                include_str!("../builtin/parts/litz-pam8302.toml"),
+            ),
+            (
+                "litz-tpa2016",
+                include_str!("../builtin/parts/litz-tpa2016.toml"),
+            ),
+            (
+                "litz-lm1875",
+                include_str!("../builtin/parts/litz-lm1875.toml"),
+            ),
+            (
+                "litz-max98357a",
+                include_str!("../builtin/parts/litz-max98357a.toml"),
+            ),
+            (
+                "litz-i2s-dac",
+                include_str!("../builtin/parts/litz-i2s-dac.toml"),
             ),
             (
                 "litz-multimeter",
@@ -730,6 +797,14 @@ impl Registry {
             (
                 "board-esp32-s31-coreboard",
                 include_str!("../builtin/boards/board-esp32-s31-coreboard.toml"),
+            ),
+            (
+                "board-waveshare-p4-lcd35",
+                include_str!("../builtin/boards/board-waveshare-p4-lcd35.toml"),
+            ),
+            (
+                "board-esp32-s31-mosaico",
+                include_str!("../builtin/boards/board-esp32-s31-mosaico.toml"),
             ),
             (
                 "board-arduino-uno",
@@ -1014,7 +1089,9 @@ impl Registry {
             | "board-esp32-s3-devkitc-1"
             | "board-esp32-c6-devkitc-1"
             | "board-esp32-p4-function-ev"
-            | "board-esp32-s31-coreboard" => {
+            | "board-esp32-s31-coreboard"
+            | "board-waveshare-p4-lcd35"
+            | "board-esp32-s31-mosaico" => {
                 Some(include_str!("../builtin/boards/onboard-devkit.json"))
             }
             "board-arduino-nano" => Some(include_str!(
@@ -1193,6 +1270,11 @@ struct BoardMeta {
     flash_size: Option<String>,
     #[serde(default)]
     psram: bool,
+    #[serde(default)]
+    psram_size: Option<String>,
+    /// The chip crate's model of the board itself, when the manifest names one.
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     schematic: Option<String>,
 }
@@ -1412,6 +1494,8 @@ impl BoardFile {
                 simulator,
                 flash_size: self.board.flash_size,
                 psram: self.board.psram,
+                psram_size: self.board.psram_size,
+                model: self.board.model,
                 schematic: self.board.schematic,
                 header,
             }),

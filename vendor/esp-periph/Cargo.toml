@@ -1,6 +1,6 @@
 [package]
 name = "litz-esp-periph"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 description = "Litz fork of esp32sim: Register-level models of the peripheral IP Espressif chips share, and the Device/MMIO plumbing that mounts them"

@@ -1,0 +1,43 @@
+[part]
+id = "litz-lm1875"
+name = "LM1875"
+version = "1.0.0"
+description = "20 W class-AB audio power amplifier on split rails"
+license = "MIT"
+
+[pins."IN+"]
+kind = "analog-in"
+number = 1
+
+[pins."IN-"]
+kind = "analog-in"
+number = 2
+
+[pins."V-"]
+kind = "power"
+number = 3
+label = "negative rail"
+
+[pins.OUT]
+kind = "analog-out"
+number = 4
+label = "speaker output, directly coupled"
+
+[pins."V+"]
+kind = "power"
+number = 5
+label = "positive rail"
+
+# The non-inverting gain, 1 + Rf / Ri in the application circuit.
+[attrs.gain]
+type = "string"
+default = "20"
+
+[attrs.supply]
+type = "string"
+default = "25"
+# The positive rail. The negative rail is its mirror, so 25 means +/-25 V.
+
+[simulation]
+backend = "builtin"
+engine = "lm1875"

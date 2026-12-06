@@ -1,0 +1,41 @@
+[part]
+id = "litz-crystal"
+name = "Crystal"
+version = "1.0.0"
+description = "Two-terminal quartz crystal resonator"
+license = "MIT"
+
+[pins.1]
+kind = "passive"
+number = 1
+label = "terminal 1"
+
+[pins.2]
+kind = "passive"
+number = 2
+label = "terminal 2"
+
+[attrs.frequency]
+type = "string"
+default = "16m"
+# The nominal load-resonance frequency. Hertz with an optional k/m suffix.
+
+[attrs.load_capacitance]
+type = "string"
+default = "12p"
+# The load the nominal frequency is specified into. The analog model uses it
+# to place the series resonance slightly below the nominal frequency.
+
+[attrs.shunt_capacitance]
+type = "string"
+default = "5p"
+# C0, the package and electrode capacitance in parallel with the motional arm.
+
+[attrs.esr]
+type = "string"
+default = "50"
+# Series resistance at the series resonance, in ohms.
+
+[simulation]
+backend = "builtin"
+engine = "crystal"

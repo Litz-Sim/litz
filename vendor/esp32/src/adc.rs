@@ -61,6 +61,12 @@ pub struct ClassicAdc {
     pub now_cycles: u64,
     touched: [bool; 10],
     pub(crate) touch_timer: bool,
+    /// The SYSCON SARADC registers (0x10 to 0x38), mirrored from writes so the continuous
+    /// controller sees its pattern table without reaching across the peripheral map.
+    saradc: RegRam,
+    /// Fractional samples and the pattern-table pointer of the digital controller.
+    digi_acc: u64,
+    digi_index: u32,
 }
 
 impl Default for ClassicAdc {
@@ -80,6 +86,10 @@ impl ClassicAdc {
         for channel in 0..10 {
             rtc_io.write(0x94 + channel * 4, 4 << 23);
         }
+        let mut saradc = RegRam::new();
+        for off in [0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38] {
+            saradc.write(off, 0x0f0f_0f0f);
+        }
         Self {
             sens,
             rtc_io,
@@ -87,7 +97,80 @@ impl ClassicAdc {
             now_cycles: 0,
             touched: [false; 10],
             touch_timer: false,
+            saradc,
+            digi_acc: 0,
+            digi_index: 0,
         }
+    }
+
+    /// Observe a SYSCON write at `off` (register offset inside the block). Only the SARADC
+    /// window is kept; everything else is the SYSCON RAM's business.
+    pub fn syscon_write(&mut self, off: u32, value: u32) {
+        if (0x10..=0x38).contains(&off) {
+            self.saradc.write(off, value);
+            if off == 0x10 && value & (1 << 23) != 0 {
+                self.digi_index = 0;
+            }
+        }
+    }
+
+    /// Samples the ADC DMA controller pushes into I2S0 after `cycles`.
+    ///
+    /// ESP-IDF v5.5.4 hal/esp32/adc_ll.h:70-73 and adc_hal.c:131-136: the SAR clock is paced
+    /// by I2S BCK, IDF asks for 2·fs, and one 16-bit result takes two BCK. The shared I2S
+    /// model reads a 32-bit stereo frame at BCK / 32, so its rate is fs / 16.
+    ///
+    /// Each result is `(channel << 12) | data` in ADC1 single mode, little-endian
+    /// (adc_ll.h:161-179). The pattern table is 16 one-byte entries, index 0 in bits 31:24.
+    pub fn continuous_data(&mut self, cycles: u64, i2s_rate: Option<u32>) -> Vec<u8> {
+        let Some(rate) = i2s_rate.map(|rate| rate.saturating_mul(16)) else {
+            return Vec::new();
+        };
+        if rate == 0 {
+            return Vec::new();
+        }
+        self.digi_acc += cycles * u64::from(rate);
+        let count = (self.digi_acc / crate::periph::CPU_HZ) as usize;
+        self.digi_acc %= crate::periph::CPU_HZ;
+        let pattern_len = ((self.saradc.read(0x10) >> 15) & 0xf) as u32 + 1;
+        let count = count.min(4096);
+        let mut out = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            let item = self.digi_index % pattern_len;
+            self.digi_index = self.digi_index.wrapping_add(1);
+            let word = self.saradc.read(0x1c + (item / 4) * 4);
+            let entry = (word >> (24 - 8 * (item % 4))) & 0xff;
+            let channel = ((entry >> 4) & 0xf) as usize;
+            let attenuation = (entry & 3) as usize;
+            let width = ((entry >> 2) & 3) + 9;
+            let raw = self.channel_raw(0, channel, width, attenuation);
+            let sample = ((channel as u16 & 0xf) << 12) | raw;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    /// One conversion's calibrated value, already narrowed to `width` bits.
+    fn channel_raw(&mut self, unit: usize, channel: usize, width: u32, attenuation: usize) -> u16 {
+        let pins: &[u8] = if unit == 0 { &ADC1_PINS } else { &ADC2_PINS };
+        let powered = (self.sens.read(0x0c) >> 18) & 3 != 2;
+        if !(powered && channel < pins.len()) {
+            return 0;
+        }
+        let scales = [
+            [57431, 76236, 105481, 196602],
+            [57236, 76175, 105678, 197170],
+        ];
+        let offsets = [[75, 78, 107, 142], [63, 66, 89, 128]];
+        let slope = 1100 * scales[unit][attenuation] / 4096;
+        let raw = self
+            .analog
+            .convert(pins[channel], self.now_cycles, |volts| {
+                let mv = ((volts.clamp(0.0, 3.3) * 1000.0).round() as u32)
+                    .saturating_sub(offsets[unit][attenuation]);
+                ((mv * 65536 + slope / 2) / slope).min(4095)
+            });
+        (raw >> (12 - width)) as u16
     }
 
     pub fn set_touch_input(&mut self, pin: u8, touched: bool) -> bool {
@@ -187,21 +270,7 @@ impl ClassicAdc {
             let attenuation =
                 ((self.sens.read(0x34 + unit as u32 * 4) >> (channel * 2)) & 3) as usize;
             let width = ((self.sens.read(0x2c) >> (unit * 2)) & 3) + 9;
-            // IDF v5.5.4 components/esp_adc/esp32/adc_cali_line_fitting.c:84-87, nominal Vref.
-            let scales = [
-                [57431, 76236, 105481, 196602],
-                [57236, 76175, 105678, 197170],
-            ];
-            let offsets = [[75, 78, 107, 142], [63, 66, 89, 128]];
-            let slope = 1100 * scales[unit][attenuation] / 4096;
-            raw = self
-                .analog
-                .convert(pins[channel], self.now_cycles, |volts| {
-                    let mv = ((volts.clamp(0.0, 3.3) * 1000.0).round() as u32)
-                        .saturating_sub(offsets[unit][attenuation]);
-                    ((mv * 65536 + slope / 2) / slope).min(4095)
-                })
-                >> (12 - width);
+            raw = u32::from(self.channel_raw(unit, channel, width, attenuation));
             if control & (1 << (28 + unit)) == 0 {
                 raw ^= (1 << width) - 1;
             }

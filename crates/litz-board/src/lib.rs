@@ -38,7 +38,10 @@
 // needs it; everything else stays safe.
 #![deny(unsafe_code)]
 
+pub mod amp_circuit;
+pub mod amps;
 pub mod analog;
+pub mod audio;
 pub mod ble_parts;
 pub mod block;
 pub mod bus;
@@ -70,11 +73,14 @@ pub mod sensor_ics;
 pub mod sensors;
 pub mod signal_gen;
 pub mod sigrok;
+pub mod sn76489;
 pub mod storage;
 pub mod switch;
 pub mod timing;
 pub mod touch;
+pub mod tpa;
 pub mod waveform;
+pub mod ym3812;
 
 pub use analog::{AnalogConfig, AnalogSolution};
 pub use block::Image;

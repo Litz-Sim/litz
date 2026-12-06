@@ -333,6 +333,10 @@ impl esp_soc::SocBus for SocBus {
     fn gpio_input(&self) -> u64 {
         self.periph.gpio.gpio.input
     }
+    fn dac_outputs(&self) -> Vec<(u8, u32)> {
+        self.periph.adc.dac_outputs()
+    }
+
     fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool {
         crate::adc::valid_pin(pin) && self.periph.adc.analog.set_raw(pin, raw)
     }
@@ -383,7 +387,13 @@ impl esp_soc::SocBus for SocBus {
         self.periph.i2s.get_mut(port).map(|i| i.inner.rx_input())
     }
     fn audio(&self) -> (&[i16], u32) {
-        (&[], 44_100)
+        // Either port can carry the stream; report the one that sent more.
+        let port = if self.periph.i2s[1].inner.frames_out > self.periph.i2s[0].inner.frames_out {
+            &self.periph.i2s[1]
+        } else {
+            &self.periph.i2s[0]
+        };
+        (&port.inner.pcm, port.inner.sample_rate)
     }
     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> {
         (0..periph::NUM_SOURCES)

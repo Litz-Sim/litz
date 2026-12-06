@@ -106,6 +106,8 @@ rv32_registers!(esp32c3::C3);
 rv32_registers!(esp32c6::C6);
 #[cfg(feature = "esp32p4")]
 rv32_registers!(esp32p4::P4);
+#[cfg(feature = "esp32p4")]
+rv32_registers!(esp32p4::P4Rev3);
 #[cfg(feature = "esp32s31")]
 rv32_registers!(esp32s31::S31);
 

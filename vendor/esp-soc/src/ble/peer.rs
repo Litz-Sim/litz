@@ -55,13 +55,23 @@ pub struct Nearby {
     pub gatt: Vec<GattService>,
 }
 
-/// One service of a nearby device's GATT table, 16-bit UUIDs only (the
-/// simulated stack's MTU is the default 23 bytes, and Litz's beacon tables are
-/// 16-bit).
+/// One service of a nearby device's GATT table. A 128-bit UUID replaces the
+/// 16-bit one when `uuid128` is set; the bytes are the wire order (least
+/// significant byte first).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GattService {
     pub uuid: u16,
+    pub uuid128: Option<[u8; 16]>,
     pub characteristics: Vec<GattCharacteristic>,
+}
+
+impl GattService {
+    pub fn uuid_bytes(&self) -> Vec<u8> {
+        match self.uuid128 {
+            Some(uuid) => uuid.to_vec(),
+            None => self.uuid.to_le_bytes().to_vec(),
+        }
+    }
 }
 
 /// One characteristic: access bits are read 1, write 2, notify 4, as in the
@@ -69,8 +79,18 @@ pub struct GattService {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GattCharacteristic {
     pub uuid: u16,
+    pub uuid128: Option<[u8; 16]>,
     pub flags: u8,
     pub value: Vec<u8>,
+}
+
+impl GattCharacteristic {
+    pub fn uuid_bytes(&self) -> Vec<u8> {
+        match self.uuid128 {
+            Some(uuid) => uuid.to_vec(),
+            None => self.uuid.to_le_bytes().to_vec(),
+        }
+    }
 }
 
 /// The most devices around the peer reports.
@@ -411,7 +431,65 @@ pub struct Peer {
     /// `(handle, service index, characteristic index)`; a service declaration
     /// has `characteristic index == usize::MAX`.
     handles: Vec<(u16, usize, usize)>,
+    /// The address (and type) of the device at the other end of the link, as c1 hashes it.
+    connected_addr: ([u8; 6], u8),
+    smp: Option<Smp>,
+    smp_random: u64,
 }
+
+/// LE legacy pairing state, Just Works only: no OOB data, no MITM, no LE Secure Connections.
+struct Smp {
+    preq: [u8; 7],
+    pres: [u8; 7],
+    s_rand: [u8; 16],
+    m_confirm: Option<[u8; 16]>,
+}
+
+/// `e` from Bluetooth Core 5.4 Vol 3 Part H 2.2.1: AES-128 with the 128-bit values' least
+/// significant octet first, which is the byte order `aes128_encrypt_block` reverses away.
+fn aes_le(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
+    let mut key = *key;
+    let mut block = *block;
+    key.reverse();
+    block.reverse();
+    let mut out = esp_periph::crypto::aes128_encrypt_block(&key, &block);
+    out.reverse();
+    out
+}
+
+/// c1 from Vol 3 Part H 2.2.3: e(TK, e(TK, rand XOR p1) XOR p2), with `preq` and `pres` the
+/// seven-octet command payloads (opcode included) and the addresses least significant octet
+/// first, as HCI reports them.
+#[allow(clippy::too_many_arguments)]
+fn c1(
+    rand: &[u8; 16],
+    preq: &[u8; 7],
+    pres: &[u8; 7],
+    ia: &[u8; 6],
+    iat: u8,
+    ra: &[u8; 6],
+    rat: u8,
+) -> [u8; 16] {
+    let mut p1 = [0u8; 16];
+    p1[..7].copy_from_slice(pres);
+    p1[7..14].copy_from_slice(preq);
+    p1[14] = rat & 1;
+    p1[15] = iat & 1;
+    let mut p2 = [0u8; 16];
+    p2[4..10].copy_from_slice(ia);
+    p2[10..].copy_from_slice(ra);
+    let key = [0u8; 16]; // Just Works: TK is all zeros.
+    let mut block = [0u8; 16];
+    for i in 0..16 {
+        block[i] = rand[i] ^ p1[i];
+    }
+    let first = aes_le(&key, &block);
+    for i in 0..16 {
+        block[i] = first[i] ^ p2[i];
+    }
+    aes_le(&key, &block)
+}
+
 impl Peer {
     fn new(link: Link) -> Self {
         Self {
@@ -429,6 +507,78 @@ impl Peer {
             scanning: None,
             table: None,
             handles: Vec::new(),
+            connected_addr: ([0; 6], 0),
+            smp: None,
+            smp_random: 0x424c_4553_4d50_0001,
+        }
+    }
+    fn smp_random(&mut self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for chunk in out.chunks_mut(8) {
+            self.smp_random ^= self.smp_random << 13;
+            self.smp_random ^= self.smp_random >> 7;
+            self.smp_random ^= self.smp_random << 17;
+            chunk.copy_from_slice(&self.smp_random.to_le_bytes());
+        }
+        out
+    }
+    /// The responder half of LE legacy pairing, Just Works. The initiator is the guest, whose
+    /// identity address is the controller's own ADDRESS, matching what its stack reads from
+    /// Read BD_ADDR; the responder is the device at `connected_addr`.
+    fn receive_smp(&mut self, p: &[u8]) {
+        match p.first() {
+            Some(0x01) if p.len() == 7 => {
+                let preq: [u8; 7] = p.try_into().unwrap();
+                // NoInputNoOutput, no OOB, legacy Just Works, 16-byte keys, no key distribution.
+                let pres = [0x02, 0x03, 0x00, 0x00, 0x10, 0x00, 0x00];
+                let s_rand = self.smp_random();
+                let (peer, rat) = self.connected_addr;
+                let confirm = c1(&s_rand, &preq, &pres, &ADDRESS, 0, &peer, rat);
+                self.l2cap(6, &pres);
+                let mut packet = vec![0x03];
+                packet.extend_from_slice(&confirm);
+                self.l2cap(6, &packet);
+                self.smp = Some(Smp {
+                    preq,
+                    pres,
+                    s_rand,
+                    m_confirm: None,
+                });
+                self.log.push("smp pairing request just-works".into());
+            }
+            Some(0x03) if p.len() == 17 => {
+                if let Some(smp) = &mut self.smp {
+                    smp.m_confirm = Some(p[1..].try_into().unwrap());
+                }
+            }
+            Some(0x04) if p.len() == 17 => {
+                let Some(smp) = &self.smp else {
+                    self.l2cap(6, &[0x05, 0x03]);
+                    return;
+                };
+                let m_rand: [u8; 16] = p[1..].try_into().unwrap();
+                let (peer, rat) = self.connected_addr;
+                let expected = c1(&m_rand, &smp.preq, &smp.pres, &ADDRESS, 0, &peer, rat);
+                if smp.m_confirm.is_some_and(|confirm| confirm != expected) {
+                    self.l2cap(6, &[0x05, 0x04]);
+                    self.log.push("smp confirm mismatch".into());
+                    self.smp = None;
+                    return;
+                }
+                let mut packet = vec![0x04];
+                packet.extend_from_slice(&smp.s_rand);
+                self.l2cap(6, &packet);
+                self.log.push("smp paired just-works".into());
+            }
+            Some(0x05) => {
+                self.log.push(format!(
+                    "smp pairing failed reason=0x{:02x}",
+                    p.get(1).copied().unwrap_or(0)
+                ));
+                self.smp = None;
+            }
+            Some(_) => self.log.push(format!("unsupported SMP command {}", hex(p))),
+            None => {}
         }
     }
     /// The devices around, replacing the ones there were; a running scan hears the new list at once.
@@ -561,6 +711,14 @@ impl Peer {
                     self.connected = true;
                     self.advertising = false;
                     self.guest_central = central;
+                    let addr_type = self
+                        .nearby
+                        .iter()
+                        .find(|n| n.addr == addr)
+                        .map(|n| n.addr_type)
+                        .unwrap_or(0);
+                    self.connected_addr = (addr, addr_type);
+                    self.smp = None;
                     if central {
                         // The guest is the central, so the peripheral is one of
                         // the devices a scan reported. Install its table.
@@ -585,6 +743,7 @@ impl Peer {
                     self.connecting = false;
                     self.connected = false;
                     self.pending = None;
+                    self.smp = None;
                     self.log.push("disconnected".into());
                 }
                 LinkEvent::Reset => {
@@ -592,11 +751,12 @@ impl Peer {
                     self.connected = false;
                     self.advertising = false;
                     self.pending = None;
+                    self.smp = None;
                 }
                 LinkEvent::Data(cid, p) => match cid {
                     4 => self.receive_att(&p),
                     5 if p.len() >= 4 && p[0] == 0x12 => self.l2cap(5, &[0x13, p[1], 2, 0, 0, 0]),
-                    6 => self.l2cap(6, &[5, 5]),
+                    6 => self.receive_smp(&p),
                     _ => self.log.push(format!("unsupported L2CAP cid=0x{cid:04x}")),
                 },
                 LinkEvent::Invalid(reason) => self.log.push(
@@ -828,7 +988,10 @@ impl Peer {
         let end = if p.len() >= 5 { word(&p[3..]) } else { 0 };
         let handle = if p.len() >= 3 { word(&p[1..]) } else { 0 };
         let response = match p[0] {
-            0x10 if p.len() == 7 && word(&p[5..]) == 0x2800 => {
+            0x10 if p.len() == 7 && matches!(word(&p[5..]), 0x2800 | 0x2801) => {
+                // A 16-bit client asks for group type 0x2800 and sees only 16-bit services; a
+                // 128-bit one asks for 0x2801 (Bluetooth Core 5.4 Vol 3 Part F 3.4.4.9).
+                let wide = word(&p[5..]) == 0x2801;
                 let mut r = vec![0x11, 0];
                 let Some(table) = self.table.as_ref() else {
                     return;
@@ -837,14 +1000,18 @@ impl Peer {
                     if *characteristic != usize::MAX || !(start..=end).contains(handle) {
                         continue;
                     }
-                    // Three services (20 bytes) fit the default ATT MTU.
-                    if r.len() + 6 > 20 {
+                    let uuid = table[*service].uuid_bytes();
+                    if (uuid.len() == 16) != wide {
+                        continue;
+                    }
+                    // An ATT PDU fits the default MTU of 23 bytes, header included.
+                    if r.len() + 4 + uuid.len() > 23 {
                         break;
                     }
                     let last = service_end(&self.handles, *service);
                     r.extend_from_slice(&handle.to_le_bytes());
                     r.extend_from_slice(&last.to_le_bytes());
-                    r.extend_from_slice(&table[*service].uuid.to_le_bytes());
+                    r.extend_from_slice(&uuid);
                 }
                 r[1] = (r.len() - 2) as u8;
                 if r.len() == 2 {
@@ -858,20 +1025,32 @@ impl Peer {
                 let Some(table) = self.table.as_ref() else {
                     return;
                 };
+                // Read By Type never mixes value lengths in one response (Vol 3 Part F 3.4.4.8):
+                // the first declaration's UUID width fixes the rest.
+                let mut width = 0;
                 for (handle, service, characteristic) in &self.handles {
-                    if *characteristic == usize::MAX || !(start..=end).contains(handle) {
+                    if *characteristic == usize::MAX
+                        || !(start..=end).contains(handle)
+                        || is_value_handle(&self.handles, *handle, *service, *characteristic)
+                    {
                         continue;
                     }
-                    // Three entries (23 bytes) fit the default ATT MTU.
-                    if r.len() + 7 > 21 {
+                    let found = &table[*service].characteristics[*characteristic];
+                    let uuid = found.uuid_bytes();
+                    if width == 0 {
+                        width = uuid.len();
+                    } else if uuid.len() != width {
                         break;
                     }
-                    let found = &table[*service].characteristics[*characteristic];
+                    // The header and the largest entry must fit the default ATT MTU.
+                    if r.len() + 5 + uuid.len() > 23 {
+                        break;
+                    }
                     let value_handle = handle + 1;
                     r.extend_from_slice(&handle.to_le_bytes());
                     r.push(att_props(found.flags));
                     r.extend_from_slice(&value_handle.to_le_bytes());
-                    r.extend_from_slice(&found.uuid.to_le_bytes());
+                    r.extend_from_slice(&uuid);
                 }
                 r[1] = (r.len() - 2) as u8;
                 if r.len() == 2 {
@@ -882,12 +1061,20 @@ impl Peer {
             }
             4 if p.len() == 5 => {
                 let mut r = vec![5, 0];
-                for (handle, _service, characteristic) in &self.handles {
+                for (handle, service, characteristic) in &self.handles {
                     if !(start..=end).contains(handle) {
                         continue;
                     }
                     let kind: u16 = if *characteristic == usize::MAX {
-                        0x2800
+                        if self
+                            .table
+                            .as_ref()
+                            .is_some_and(|t| t[*service].uuid128.is_some())
+                        {
+                            0x2801
+                        } else {
+                            0x2800
+                        }
                     } else {
                         0x2803
                     };
@@ -971,6 +1158,19 @@ fn handle_map(table: &[GattService]) -> Vec<(u16, usize, usize)> {
         }
     }
     handles
+}
+
+/// A characteristic's value handle shares its `(service, characteristic)` with the declaration
+/// one handle below, so discovery can tell the two apart without another table.
+fn is_value_handle(
+    handles: &[(u16, usize, usize)],
+    handle: u16,
+    service: usize,
+    characteristic: usize,
+) -> bool {
+    handles
+        .iter()
+        .any(|(h, s, c)| *h + 1 == handle && *s == service && *c == characteristic)
 }
 
 fn service_end(handles: &[(u16, usize, usize)], service: usize) -> u16 {
@@ -1739,5 +1939,195 @@ mod tests {
         c.reset();
         assert_eq!(status(&mut c, 0x2028, &remove(1)), 0x02);
         assert!(c.drain_log().iter().all(|l| !l.contains("unsupported")));
+    }
+
+    /// The next HCI ACL packet, skipping Number Of Completed Packets credits.
+    fn next_acl(c: &mut Session) -> Vec<u8> {
+        loop {
+            let p = c.pop_packet().unwrap();
+            if p[0] == 2 {
+                return p;
+            }
+        }
+    }
+    fn acl_cid(c: &mut Session, cid: u16, p: &[u8]) {
+        let mut packet = vec![2, 1, 0x20, (p.len() + 4) as u8, 0, p.len() as u8, 0];
+        packet.extend_from_slice(&cid.to_le_bytes());
+        packet.extend_from_slice(p);
+        c.send(&packet);
+    }
+    /// LE Create Connection as the guest, to a public address; drain the status and event.
+    fn central_connect(c: &mut Session, addr: [u8; 6]) {
+        let mut p = [0u8; 25];
+        p[6..12].copy_from_slice(&addr);
+        cmd(c, 0x200d, &p);
+        while c.pop_packet().is_some() {}
+    }
+
+    #[test]
+    fn extended_advertising_and_scanning_use_extended_reports() {
+        let mut c = Session::default();
+        cmd(&mut c, 0x2003, &[]);
+        let features = c.pop_packet().unwrap();
+        assert_eq!(features[8] & 0x10, 0x10, "LE Extended Advertising");
+        cmd(&mut c, 0x203a, &[]);
+        assert_eq!(&c.pop_packet().unwrap()[6..], &[0, 0x72, 0x06]);
+        cmd(&mut c, 0x203b, &[]);
+        assert_eq!(&c.pop_packet().unwrap()[6..], &[0, 1]);
+        let mut params = vec![0u8, 0x13, 0, 0xa0, 0, 0, 0xa0, 0, 0, 7, 0, 0];
+        params.extend_from_slice(&[0; 6]);
+        params.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
+        assert_eq!(params.len(), 24);
+        assert_eq!(status(&mut c, 0x2036, &params), 0);
+        let data: Vec<u8> = (0..40).collect();
+        let mut p = vec![0, 3, 0, 40];
+        p.extend_from_slice(&data);
+        assert_eq!(status(&mut c, 0x2037, &p), 0);
+        assert_eq!(status(&mut c, 0x2039, &[1, 1, 0, 0, 0, 0]), 0);
+        assert_eq!(status(&mut c, 0x2041, &[0, 0, 1, 0, 0xa0, 0, 0xa0, 0]), 0);
+        assert_eq!(status(&mut c, 0x2042, &[1, 0, 0, 0, 0, 0]), 0);
+        let reports: Vec<_> = std::iter::from_fn(|| c.pop_packet())
+            .filter(|p| p[1] == 0x3e && p[3] == 0x0d)
+            .collect();
+        assert_eq!(reports.len(), 1, "one passive extended report");
+        let r = &reports[0];
+        assert_eq!(r[4], 1, "one report in the subevent");
+        assert_eq!(u16::from_le_bytes([r[5], r[6]]) & 0x10, 0x10);
+        assert_eq!(&r[8..14], &super::super::PEER);
+        // The peer stops advertising through the legacy command path.
+        assert_eq!(status(&mut c, 0x2039, &[0, 1, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn a_128_bit_gatt_table_is_discovered_with_16_byte_uuids() {
+        let service = parse_uuid("4fafc201-1fb5-459e-8fcc-c5c9c331914b").unwrap();
+        let characteristic = parse_uuid("beb5483e-36e1-4688-b7f5-ea07361b26a8").unwrap();
+        let addr = [4, 3, 2, 1, 0xaa, 0xc4];
+        let mut around = thermo();
+        around.gatt = vec![GattService {
+            uuid: 0,
+            uuid128: Some(service),
+            characteristics: vec![GattCharacteristic {
+                uuid: 0,
+                uuid128: Some(characteristic),
+                flags: 1,
+                value: vec![9],
+            }],
+        }];
+        let mut c = Session::default();
+        c.set_nearby(vec![around]);
+        central_connect(&mut c, addr);
+
+        acl(&mut c, &[0x10, 1, 0, 0xff, 0xff, 0x01, 0x28]);
+        let r = next_acl(&mut c);
+        assert_eq!(&r[9..15], &[0x11, 20, 1, 0, 3, 0]);
+        assert_eq!(&r[15..31], &service);
+
+        acl(&mut c, &[8, 1, 0, 0xff, 0xff, 0x03, 0x28]);
+        let r = next_acl(&mut c);
+        assert_eq!(&r[9..14], &[9, 21, 2, 0, 2]);
+        assert_eq!(&r[14..16], &[3, 0]);
+        assert_eq!(&r[16..32], &characteristic);
+        assert!(c.drain_log().iter().all(|l| !l.contains("unsupported")));
+    }
+
+    #[test]
+    fn just_works_pairing_completes_the_smp_exchange_and_encryption_changes() {
+        let addr = [4, 3, 2, 1, 0xaa, 0xc4];
+        let mut c = Session::default();
+        c.set_nearby(vec![thermo()]);
+        central_connect(&mut c, addr);
+        let preq = [0x01u8, 0x03, 0x00, 0x00, 0x10, 0x00, 0x00];
+        acl_cid(&mut c, 6, &preq);
+        let response = next_acl(&mut c);
+        let confirm = next_acl(&mut c);
+        assert_eq!(
+            &response[9..16],
+            &[0x02, 0x03, 0x00, 0x00, 0x10, 0x00, 0x00]
+        );
+        let pres: [u8; 7] = response[9..16].try_into().unwrap();
+        assert_eq!(confirm[9], 0x03, "the responder's confirm");
+        let s_confirm: [u8; 16] = confirm[10..26].try_into().unwrap();
+
+        let m_rand = [0x11u8; 16];
+        let m_confirm = c1(&m_rand, &preq, &pres, &super::super::ADDRESS, 0, &addr, 0);
+        acl_cid(&mut c, 6, &[&[0x03][..], &m_confirm].concat());
+        acl_cid(&mut c, 6, &[&[0x04][..], &m_rand].concat());
+        let random = next_acl(&mut c);
+        assert_eq!(random[9], 0x04, "the responder's random");
+        let s_rand: [u8; 16] = random[10..26].try_into().unwrap();
+        assert_eq!(
+            s_confirm,
+            c1(&s_rand, &preq, &pres, &super::super::ADDRESS, 0, &addr, 0),
+            "the confirm covers the responder's own random"
+        );
+        assert!(c
+            .drain_log()
+            .iter()
+            .any(|l| l.contains("smp paired just-works")));
+
+        // LE Start Encryption: Command Status, then Encryption Change.
+        let mut p = [0u8; 28];
+        p[0] = 1;
+        assert_eq!(status(&mut c, 0x2019, &p), 0);
+        assert_eq!(c.pop_packet().unwrap(), [4, 8, 4, 0, 1, 0, 1]);
+        let mut p = [0u8; 2];
+        p[0] = 1;
+        assert_eq!(status(&mut c, 0x201b, &p), 0);
+        assert_eq!(c.pop_packet().unwrap(), [4, 8, 4, 0x05, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_wrong_confirm_fails_pairing() {
+        let addr = [4, 3, 2, 1, 0xaa, 0xc4];
+        let mut c = Session::default();
+        c.set_nearby(vec![thermo()]);
+        central_connect(&mut c, addr);
+        acl_cid(&mut c, 6, &[0x01, 0x03, 0, 0, 0x10, 0, 0]);
+        next_acl(&mut c);
+        next_acl(&mut c);
+        acl_cid(&mut c, 6, &[&[0x03u8][..], &[0u8; 16]].concat());
+        acl_cid(&mut c, 6, &[&[0x04u8][..], &[0x22u8; 16]].concat());
+        let failed = next_acl(&mut c);
+        assert_eq!(&failed[9..11], &[0x05, 0x04], "Confirm Value Failed");
+        assert!(c.drain_log().iter().any(|l| l.contains("confirm mismatch")));
+    }
+
+    #[test]
+    fn characteristic_discovery_lists_declarations_not_value_handles() {
+        let addr = [4, 3, 2, 1, 0xaa, 0xc4];
+        let mut around = thermo();
+        around.gatt = vec![GattService {
+            uuid: 0x180f,
+            uuid128: None,
+            characteristics: vec![
+                GattCharacteristic {
+                    uuid: 0x2a19,
+                    uuid128: None,
+                    flags: 1,
+                    value: vec![100],
+                },
+                GattCharacteristic {
+                    uuid: 0x2a1a,
+                    uuid128: None,
+                    flags: 1,
+                    value: Vec::new(),
+                },
+            ],
+        }];
+        let mut c = Session::default();
+        c.set_nearby(vec![around]);
+        central_connect(&mut c, addr);
+        acl(&mut c, &[8, 1, 0, 0xff, 0xff, 0x03, 0x28]);
+        let r = next_acl(&mut c);
+        assert_eq!(&r[9..11], &[9, 14]);
+        assert_eq!(
+            (
+                u16::from_le_bytes([r[11], r[12]]),
+                u16::from_le_bytes([r[18], r[19]])
+            ),
+            (2, 4),
+            "handles 2 and 4 are declarations; 3 and 5 are their values"
+        );
     }
 }

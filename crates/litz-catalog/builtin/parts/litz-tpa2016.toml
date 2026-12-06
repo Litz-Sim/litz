@@ -1,0 +1,55 @@
+[part]
+id = "litz-tpa2016"
+name = "TPA2016"
+version = "1.0.0"
+description = "I2C-controlled 2.8 W class-D audio amplifier module"
+license = "MIT"
+
+[pins.VIN]
+kind = "power"
+
+[pins.GND]
+kind = "ground"
+
+[pins.SDA]
+kind = "i2c-sda"
+label = "I2C data, address 0x58"
+
+[pins.SCL]
+kind = "i2c-scl"
+label = "I2C clock"
+
+[pins.SHDN]
+kind = "digital-in"
+label = "enable, high to run"
+
+[pins."IN+"]
+kind = "analog-in"
+
+[pins."IN-"]
+kind = "analog-in"
+
+[pins."OUT+"]
+kind = "analog-out"
+label = "bridge output, positive"
+
+[pins."OUT-"]
+kind = "analog-out"
+label = "bridge output, negative"
+
+# The linear gain seeded into register 5, the fixed-gain register, before
+# firmware writes the bus. The datasheet default is +6 dB, which is 2.0.
+[attrs.gain]
+type = "string"
+default = "2"
+
+[attrs.supply]
+type = "string"
+default = "5"
+
+[buses.i2c0]
+address = 0x58
+
+[simulation]
+backend = "builtin"
+engine = "tpa2016"

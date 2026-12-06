@@ -36,6 +36,9 @@ pub struct ClassicI2s {
     pub inner: I2s,
     ram: RegRam,
     dma: esp_periph::gdma::GdmaInCh,
+    /// OUT_LINK state: the classic transmitter walks SLC descriptors itself, the
+    /// same three-word layout the receiver's shared channel parses.
+    dma_tx: esp_periph::gdma::GdmaOutCh,
     pub(crate) clock_enabled: bool,
     #[cfg(test)]
     pub(crate) step_calls: u64,
@@ -64,6 +67,7 @@ impl ClassicI2s {
                 conf1: LC_CONF_RESET & CHECK_OWNER,
                 ..Default::default()
             },
+            dma_tx: esp_periph::gdma::GdmaOutCh::default(),
             clock_enabled: false,
             #[cfg(test)]
             step_calls: 0,
@@ -84,6 +88,11 @@ impl ClassicI2s {
     /// esp32-camera v2.1.4 target/esp32/ll_cam.c:294-337 configures I2S0 only.
     /// This is header/driver-derived, not silicon-verified. No PCM width/rate
     /// validation applies: that driver explicitly programs RX_BITS_MOD=0.
+    /// The built-in ADC/DAC mode: LCD_EN with camera mode off (IDF i2s_ll.h:1124).
+    /// Both flags share CONF2; the camera needs both.
+    pub(crate) fn adc_mode(&self) -> bool {
+        self.ram.read(0xa8) & 0x20 != 0 && self.ram.read(0xa8) & 1 == 0
+    }
     pub fn camera_rx(&self) -> Option<CameraRx> {
         if !self.camera_capable || self.ram.read(0xa8) & 0x21 != 0x21 {
             return None;
@@ -137,6 +146,7 @@ impl ClassicI2s {
                 | (bits.saturating_sub(1) << 13)
                 | ((if bits <= 16 { 15 } else { 31 }) << 18),
         );
+        self.sync_tx();
         // RX_CHAN_MOD 1/2 selects one slot and RX_MSB_RIGHT (CONF bit 17) decides which:
         // IDF v5.5.4 hal/esp32/include/hal/i2s_ll.h:859-875 writes RIGHT as msb_right ? 1 : 2
         // and LEFT as msb_right ? 2 : 1. The shared TDM mask has left in bit 0, right in bit 1.
@@ -168,6 +178,52 @@ impl ClassicI2s {
                 | fill24,
         );
     }
+    /// Map the classic transmitter's registers onto the shared I2S transmitter, which
+    /// owns the frame clock and the sample sink. The classic part has no TDM: its
+    /// frame is two slots, or one when TX_MONO (CONF bit 14) is set.
+    fn sync_tx(&mut self) {
+        let conf = self.ram.read(8);
+        let clock = self.ram.read(0xac);
+        let sample = self.ram.read(0xb0);
+        let bits = (sample >> 12) & 63; // TX_BITS_MOD 17:12
+        let bck = sample & 63; // TX_BCK_DIV_NUM 5:0
+        let (a, b) = ((clock >> 14) & 63, (clock >> 8) & 63);
+        let div = if b == 0 || a < b {
+            0
+        } else {
+            b | ((a % b) << 9) | ((a / b - 1) << 18)
+        };
+        // CLKA_ENA selects the APLL, whose rate this model does not know; the same
+        // rule the receiver applies. Without it the source is PLL_D2, 160 MHz.
+        let supported = clock & (1 << 21) == 0 && bck != 0 && [16, 24, 32].contains(&bits);
+        let mut tx_conf = 0;
+        if conf & (1 << 4) != 0 {
+            tx_conf |= 1 << 2; // TX_START, the shared TX_CONF's running bit
+        }
+        if conf & (1 << 14) != 0 {
+            tx_conf |= 1 << 5; // TX_MONO
+        }
+        Device::write(&mut self.inner, 0x24, tx_conf);
+        Device::write(
+            &mut self.inner,
+            0x2c,
+            if supported {
+                (bits.saturating_sub(1) << 13)
+                    | (bck.saturating_sub(1) << 7)
+                    | (bits.saturating_sub(1) << 18)
+            } else {
+                0
+            },
+        );
+        Device::write(
+            &mut self.inner,
+            0x34,
+            (clock & 255) | (2 << 27) | if supported { 1 << 26 } else { 0 },
+        );
+        Device::write(&mut self.inner, 0x3c, div);
+        // Two slots in a classic frame; the shared model turns mono into one.
+        Device::write(&mut self.inner, 0x54, (1 << 16) | 3);
+    }
     #[inline]
     pub(crate) fn data(
         &mut self,
@@ -196,6 +252,14 @@ impl ClassicI2s {
     }
     /// Map the shared channel's GDMA-layout interrupt bits onto classic INT_RAW: IN_DONE 0,
     /// IN_SUC_EOF 1, IN_DSCR_ERR 3 and IN_DSCR_EMPTY 4 become bits 8, 9, 13 and 15.
+    /// OUT_DONE (bit 11), OUT_EOF (bit 12) and OUT_TOTAL_EOF (bit 16) from the
+    /// transmitter's progress since the last tick.
+    #[inline]
+    pub(crate) fn raise_tx(&mut self, done: bool, eof: bool, total: bool) {
+        self.inner.int_raw |= u32::from(done) << 11;
+        self.inner.int_raw |= u32::from(eof) << 12;
+        self.inner.int_raw |= u32::from(total) << 16;
+    }
     #[inline]
     pub(crate) fn raise(&mut self, gdma: u32, eof_desc: u32) {
         if gdma & (1 << 1) != 0 {
@@ -209,6 +273,10 @@ impl Device for ClassicI2s {
     fn read(&mut self, off: u32) -> u32 {
         match off {
             0xc | 0x10 | 0x14 => self.inner.read(off),
+            0x38 => self.dma_tx.eof_desc,
+            // OUT_EOF_BFR_DES_ADDR names the buffer descriptor whose last sample
+            // went out; this model completes a descriptor and its buffer together.
+            0x40 => self.dma_tx.eof_desc,
             // IDF v5.5.4 i2s_reg.h:105-128: all four reset bits are plain R/W.
             8 => self.ram.read(off),
             0xbc => 1,
@@ -242,9 +310,27 @@ impl Device for ClassicI2s {
                 self.dma.rx_eof_pos = 0;
             }
         }
+        if off == 8 && value & 0x5 != 0 {
+            // TX_RESET and TX_FIFO_RESET discard the transmitter's progress.
+            self.dma_tx.running = false;
+            self.dma_tx.buf_pos = 0;
+        }
         match off {
             0x14 | 0x18 => {
                 Device::write(&mut self.inner, off, value);
+            }
+            0x30 => {
+                // OUT_LINK mirrors IN_LINK: START self-clears, STOP parks, and both
+                // START and RESTART take the address in bits 19:0.
+                self.ram.write(off, value & !(1 << 29));
+                if value & (1 << 28) != 0 {
+                    self.dma_tx.running = false;
+                }
+                if value & (3 << 29) != 0 {
+                    self.dma_tx.desc = 0x3ff0_0000 | (value & 0xfffff);
+                    self.dma_tx.buf_pos = 0;
+                    self.dma_tx.running = true;
+                }
             }
             0x34 => {
                 // ESP32 TRM v5.8, section 2.6 (I2S DMA): INLINK_START is
@@ -264,7 +350,7 @@ impl Device for ClassicI2s {
                 }
             }
             0x60 => self.dma.conf1 = value & CHECK_OWNER,
-            8 | 0x2c | 0xa8 | 0xac | 0xb0 => self.sync(),
+            8 | 0x2c | 0xa0 | 0xa8 | 0xac | 0xb0 => self.sync(),
             _ => {}
         }
         WriteEffect::NONE
@@ -328,10 +414,123 @@ impl SocBus {
             i2s.camera = Some(Box::new(crate::camera_dma::Capture::armed(self.cycles)));
         }
     }
+    /// The transmitter's share of a tick: the frames due at the configured rate are
+    /// taken from the OUT chain, one descriptor at a time, and each completed
+    /// descriptor goes back to the CPU with its owner bit cleared, as the SLC does.
+    fn i2s_tx_step(&mut self, port: usize, cycles: u64) {
+        let (frames, bpf, sample_bytes) = {
+            let i = &mut self.periph.i2s[port];
+            (
+                i.inner.frames_due(cycles),
+                i.inner.bytes_per_frame as usize,
+                i.inner.sample_bytes(),
+            )
+        };
+        if frames == 0 || bpf == 0 {
+            return;
+        }
+        let mut need = frames as usize * bpf;
+        let mut stream = Vec::with_capacity(need);
+        let mut tx = self.periph.i2s[port].dma_tx;
+        let (mut done, mut eof, mut total, mut error) = (false, false, false, false);
+        let mut walk =
+            esp_periph::gdma::DescriptorWalk::new(esp_periph::gdma::GDMA_DESCRIPTOR_STEP_BUDGET);
+        while need != 0 {
+            if !tx.running || tx.desc == 0 {
+                break;
+            }
+            let read = walk.read_with(tx.desc, |a| self.dma_read_word(a).ok_or(Fault::Unmapped));
+            let (dw0, d) = match read {
+                Ok(read) => read,
+                Err(_) => {
+                    error = true;
+                    tx.running = false;
+                    break;
+                }
+            };
+            let remaining = d.length.saturating_sub(tx.buf_pos) as usize;
+            if remaining == 0 {
+                // SLC hands a finished descriptor back regardless of OUT_EOF_MODE.
+                if !self.dma_write_word(tx.desc, dw0 & !(1 << 31)) {
+                    error = true;
+                    tx.running = false;
+                    break;
+                }
+                done = true;
+                if d.eof {
+                    eof = true;
+                    tx.eof_desc = tx.desc;
+                }
+                if d.next == 0 {
+                    tx.running = false;
+                    tx.desc = 0;
+                    total = d.eof;
+                    break;
+                }
+                tx.desc = d.next;
+                tx.buf_pos = 0;
+                continue;
+            }
+            let take = remaining.min(need);
+            match self.dma_read_bytes(d.buf.wrapping_add(tx.buf_pos), take) {
+                Some(bytes) => stream.extend_from_slice(&bytes),
+                None => {
+                    error = true;
+                    tx.running = false;
+                    break;
+                }
+            }
+            tx.buf_pos += take as u32;
+            need -= take;
+            if tx.buf_pos == d.length {
+                // The last byte of the descriptor has gone out: hand it back now,
+                // not on the next tick, so OUT_EOF accompanies the sample.
+                if !self.dma_write_word(tx.desc, dw0 & !(1 << 31)) {
+                    error = true;
+                    tx.running = false;
+                    break;
+                }
+                done = true;
+                if d.eof {
+                    eof = true;
+                    tx.eof_desc = tx.desc;
+                }
+                if d.next == 0 {
+                    tx.running = false;
+                    tx.desc = 0;
+                    total = d.eof;
+                    break;
+                }
+                tx.desc = d.next;
+                tx.buf_pos = 0;
+            }
+        }
+        let i = &mut self.periph.i2s[port];
+        i.dma_tx = tx;
+        i.raise_tx(done, eof, total);
+        if error {
+            i.inner.int_raw |= 1 << 13; // OUT_DSCR_ERR
+        }
+        i.inner.frames_out += (stream.len() / bpf) as u64;
+        for frame in stream.chunks_exact(bpf) {
+            let sample = if sample_bytes == 1 {
+                (frame[0] as i8 as i16) << 8
+            } else {
+                i16::from_le_bytes([frame[sample_bytes - 2], frame[sample_bytes - 1]])
+            };
+            i.inner.pcm.push(sample);
+        }
+    }
     #[inline]
     pub(crate) fn i2s_step(&mut self, cycles: u64) {
         for port in 0..2 {
-            if !self.periph.i2s[port].clock_enabled || !self.periph.i2s[port].dma.running {
+            if !self.periph.i2s[port].clock_enabled {
+                continue;
+            }
+            if self.periph.i2s[port].inner.tx_running() {
+                self.i2s_tx_step(port, cycles);
+            }
+            if !self.periph.i2s[port].dma.running {
                 continue;
             }
             #[cfg(test)]
@@ -340,7 +539,16 @@ impl SocBus {
             }
             // Pin-routed sources live on controller 0, as on the other chips.
             let mut bank = self.periph.i2s[0].inner.take_pcm_bank();
-            let data = if self.periph.i2s[port].camera_mode {
+            // adc_continuous on the classic ESP32 is I2S0 in built-in ADC mode: SARADC_DATA_TO_I2S
+            // gates the SAR results into the same RX DMA chain (IDF adc_hal.c:19-38, 130-136).
+            let adc_rate = self.periph.i2s[0].inner.rx_rate();
+            let adc_dma = port == 0
+                && self.periph.i2s[0].adc_mode()
+                && self.periph.i2s[0].inner.active()
+                && self.periph.syscon.read(0x10) & (1 << 26) != 0;
+            let data = if adc_dma {
+                self.periph.adc.continuous_data(cycles, adc_rate)
+            } else if self.periph.i2s[port].camera_mode {
                 self.camera_dma_data(cycles).unwrap_or_else(|| {
                     self.periph.i2s[port].data(
                         cycles,
@@ -710,6 +918,40 @@ mod tests {
         }
     }
 
+    /// 16-bit stereo at 7843 Hz: one frame of the OUT chain goes out, the descriptor
+    /// returns to the CPU with its owner bit cleared, and OUT_DONE, OUT_EOF and
+    /// OUT_TOTAL_EOF follow in the same tick.
+    #[test]
+    fn out_chain_sends_samples_and_returns_descriptors() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let base = 0x3ff4_f000;
+        b.write32(0x3ff0_00c0, 1 << 4).unwrap(); // I2S0 clock gate
+        b.write32(0x3ff0_00c4, 0).unwrap();
+        b.write32(base + 0xac, 25 | (1 << 8) | (2 << 14)).unwrap();
+        b.write32(base + 0xb0, 25 | (16 << 12)).unwrap();
+        let (desc, buf) = (DRAM_LOW, DRAM_LOW + 0x100);
+        b.write32(desc, 4 | (4 << 12) | (1 << 30) | (1 << 31))
+            .unwrap();
+        b.write32(desc + 4, buf).unwrap();
+        b.write32(desc + 8, 0).unwrap();
+        b.write32(buf, 0x7856_3412).unwrap();
+        b.write32(base + 8, 1 << 4).unwrap(); // TX_START
+        b.write32(base + 0x30, (desc & 0xfffff) | (1 << 29))
+            .unwrap();
+        assert!(b.periph.i2s[0].inner.tx_running());
+        assert_eq!(b.read32(base + 0x30).unwrap() & (1 << 29), 0);
+        b.i2s_step(31_000);
+        assert_eq!(b.periph.i2s[0].inner.pcm, [0x3412]);
+        assert_eq!(b.periph.i2s[0].inner.frames_out, 1);
+        assert_eq!(b.read32(desc).unwrap() & (1 << 31), 0, "owner returned");
+        let raw = b.read32(base + 0xc).unwrap();
+        for bit in [11, 12, 16] {
+            assert_ne!(raw & (1 << bit), 0, "interrupt bit {bit}");
+        }
+        assert_eq!(b.read32(base + 0x38).unwrap(), desc);
+        assert!(!b.periph.i2s[0].dma_tx.running);
+    }
+
     /// Classic keeps 24-bit samples in 32-bit words, as IDF sizes them; 16/32-bit are unchanged.
     #[test]
     fn classic_24_bit_samples_fill_words() {
@@ -725,5 +967,40 @@ mod tests {
                 "{bits}-bit"
             );
         }
+    }
+
+    /// adc_continuous on the classic ESP32 is I2S0 in built-in ADC mode: the SAR pattern
+    /// table is scanned at the I2S BCK rate and the results land in the RX descriptor chain.
+    #[test]
+    fn continuous_adc_feeds_the_i2s_rx_chain() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let base = 0x3ff4_f000;
+        b.write32(0x3ff0_00c0, 1 << 4).unwrap(); // I2S0 clock gate
+        b.write32(0x3ff0_00c4, 0).unwrap();
+        // ADC1 channel 6 is GPIO34; one entry, 12-bit, 0 dB.
+        b.write32(0x3ff6_601c, 0x6f00_0000).unwrap();
+        b.write32(0x3ff6_6010, 1 << 26).unwrap(); // SARADC_DATA_TO_I2S, pattern length 1
+        b.periph
+            .adc
+            .analog
+            .set(34, esp_periph::AnalogSource::Const(0.800));
+        // Built-in ADC mode, 16-bit samples, RX BCK divider 16. MCLK = 160 MHz / 250 = 640 kHz,
+        // so one sample every 2 BCK is 20 kHz.
+        b.write32(base + 0xa8, 0x20).unwrap();
+        b.write32(base + 0xb0, (16 << 18) | (16 << 6)).unwrap();
+        b.write32(base + 0xac, 250 | (1 << 14)).unwrap();
+        b.write32(base + 0x24, 2).unwrap(); // RX EOF: two 16-bit results
+        let (desc, buf) = (DRAM_LOW, DRAM_LOW + 0x100);
+        b.write32(desc, 8 | (8 << 12) | (1 << 30) | (1 << 31))
+            .unwrap();
+        b.write32(desc + 4, buf).unwrap();
+        b.write32(desc + 8, 0).unwrap();
+        b.write32(base + 0x34, (desc & 0xfffff) | (1 << 29))
+            .unwrap();
+        b.write32(base + 8, 1 << 5).unwrap(); // RX_START
+        assert_eq!(b.periph.i2s[0].inner.rx_rate(), Some(1250));
+        b.i2s_step(240_000); // 1 ms: 20 samples at 20 kHz
+        assert_eq!(b.read32(buf).unwrap(), 0x6331_6331, "channel 6, 0.800 V");
+        assert_eq!(b.read32(desc).unwrap() & (1 << 31), 0, "owner returned");
     }
 }

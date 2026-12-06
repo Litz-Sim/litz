@@ -1,0 +1,59 @@
+[part]
+id = "litz-lm386"
+name = "LM386"
+version = "1.0.0"
+description = "Low-voltage class-AB audio power amplifier"
+license = "MIT"
+
+[pins.GAIN1]
+kind = "passive"
+number = 1
+label = "gain setting, with GAIN8"
+
+[pins."IN-"]
+kind = "analog-in"
+number = 2
+label = "inverting input"
+
+[pins."IN+"]
+kind = "analog-in"
+number = 3
+label = "non-inverting input"
+
+[pins.GND]
+kind = "ground"
+number = 4
+
+[pins.OUT]
+kind = "analog-out"
+number = 5
+label = "speaker output, AC-coupled"
+
+[pins.VS]
+kind = "power"
+number = 6
+label = "supply"
+
+[pins.BYPASS]
+kind = "passive"
+number = 7
+label = "bias bypass"
+
+[pins.GAIN8]
+kind = "passive"
+number = 8
+label = "gain setting, with GAIN1"
+
+# 20 with the gain pins open, 200 with a capacitor across them.
+[attrs.gain]
+type = "string"
+default = "20"
+
+[attrs.supply]
+type = "string"
+default = "5"
+# Supply volts. The output stage saturates about 0.12 V from each rail.
+
+[simulation]
+backend = "builtin"
+engine = "lm386"

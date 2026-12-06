@@ -6,6 +6,7 @@ description = "Espressif ESP32-S31 Function CoreBoard"
 chip = "esp32s31"
 flash_size = "16MB"
 psram = true
+psram_size = "16MB"
 schematic = "onboard-devkit.json"
 
 [[pins]]

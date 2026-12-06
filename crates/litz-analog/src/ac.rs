@@ -495,6 +495,32 @@ fn assemble(
                 stamp_three_terminal(&mut a, n, ib, ib, ic, ie, b_be, b_bc);
                 stamp_three_terminal(&mut a, n, ie, ib, ic, ie, e_be, e_bc);
             }
+            Element::Pnp {
+                collector,
+                base,
+                emitter,
+                model,
+            } => {
+                let veb = node_voltage(dc, emitter) - node_voltage(dc, base);
+                let vcb = node_voltage(dc, collector) - node_voltage(dc, base);
+                let q = device::pnp(veb, vcb, veb, vcb, &model);
+                let ib = node_index(base, n_nodes);
+                let ic = node_index(collector, n_nodes);
+                let ie = node_index(emitter, n_nodes);
+
+                // `device::pnp` differentiates against Veb/Vcb; the stamp is
+                // written against Vb - Ve and Vb - Vc.
+                let a_be = -q.d_ic_dvbe;
+                let a_bc = -q.d_ic_dvbc;
+                let b_be = -q.d_ib_dvbe;
+                let b_bc = -q.d_ib_dvbc;
+                let e_be = -(a_be + b_be);
+                let e_bc = -(a_bc + b_bc);
+
+                stamp_three_terminal(&mut a, n, ic, ib, ic, ie, a_be, a_bc);
+                stamp_three_terminal(&mut a, n, ib, ib, ic, ie, b_be, b_bc);
+                stamp_three_terminal(&mut a, n, ie, ib, ic, ie, e_be, e_bc);
+            }
             Element::Mosfet {
                 drain,
                 gate,
@@ -536,7 +562,9 @@ fn assemble(
                 // The small-signal gain is the DC gain in the linear region and
                 // zero when the DC output is against a rail: a saturated
                 // amplifier does not move, so its output is an AC ground.
-                let target = model.gain * (node_voltage(dc, plus) - node_voltage(dc, minus));
+                let midpoint = (model.rail_low + model.rail_high) * 0.5;
+                let target =
+                    midpoint + model.gain * (node_voltage(dc, plus) - node_voltage(dc, minus));
                 let railed = target > model.rail_high
                     || target < model.rail_low
                     || node_voltage(dc, out) > model.rail_high

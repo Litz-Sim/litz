@@ -1,0 +1,83 @@
+[part]
+id = "litz-ym3812"
+name = "YM3812 OPL2"
+version = "1.0.0"
+description = "Nine-channel two-operator FM synthesizer behind an 8-bit register bus"
+license = "MIT"
+
+[pins.A0]
+kind = "digital-in"
+number = 9
+label = "address latch when low, data register when high"
+
+[pins.AUDIO]
+kind = "digital-out"
+number = 14
+label = "mixed audio around a 1.65 V bias"
+
+[pins.CS]
+kind = "digital-in"
+number = 10
+label = "chip select, active low"
+
+[pins.D0]
+kind = "digital-in"
+number = 1
+label = "least significant data bit"
+
+[pins.D1]
+kind = "digital-in"
+number = 2
+
+[pins.D2]
+kind = "digital-in"
+number = 3
+
+[pins.D3]
+kind = "digital-in"
+number = 4
+
+[pins.D4]
+kind = "digital-in"
+number = 5
+
+[pins.D5]
+kind = "digital-in"
+number = 6
+
+[pins.D6]
+kind = "digital-in"
+number = 7
+
+[pins.D7]
+kind = "digital-in"
+number = 8
+label = "most significant data bit"
+
+[pins.GND]
+kind = "ground"
+number = 13
+
+[pins.RD]
+kind = "digital-in"
+number = 12
+label = "status read, active low"
+
+[pins.VCC]
+kind = "power"
+number = 18
+
+[pins.WR]
+kind = "digital-in"
+number = 11
+label = "write strobe, active low"
+
+[attrs.clock]
+type = "string"
+default = "3579545"
+# Master clock in hertz. The operators run at clock / 72; a diagram can use a
+# different crystal and the pitch follows it.
+
+[simulation]
+backend = "builtin"
+engine = "ym3812"

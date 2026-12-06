@@ -168,6 +168,8 @@ functions = ["uart"]
 | `simulator` | one of `chip` / `simulator` | a wasm MCU component |
 | `flash_size` | no | size text such as `4MB`, parsed by the runner |
 | `psram` | no | boolean, default `false` |
+| `psram_size` | no | size text such as `16MB`; a board with PSRAM and no size gets the adapter's default |
+| `model` | no | the chip crate's model of the physical board, such as `waveshare-p4-lcd35` or `mosaico`; it supplies the panel, touch controller and other onboard devices beside the diagram's wires |
 | `schematic` | no | file name of the onboard schematic, next to the manifest |
 
 `[board.simulator]` fields:
@@ -201,13 +203,15 @@ The engine names below are the values a part manifest writes in `[simulation].en
 
 | Group | Engines |
 |---|---|
-| Pin-level | `4017`, `4051`, `4094`, `74hc138`, `74hc139`, `74hc164`, `74hc165`, `74hc166`, `74hc238`, `74hc573`, `a4988`, `analog`, `analog-joystick`, `analog-sensor`, `battery`, `bjt`, `buzzer`, `capacitor`, `cd4067`, `clock-generator`, `dc-motor`, `dht22`, `diode`, `dip-switch`, `dip-switch-8`, `dpdt-relay`, `ds18b20`, `flame-sensor`, `flex-sensor`, `force-sensor`, `fuse`, `gas-sensor`, `gate`, `hall-sensor`, `hc-sr04`, `hd44780`, `heart-beat-sensor`, `hx711`, `inductor`, `ir-emitting-diode`, `ir-receiver`, `l293d`, `led`, `led-bar-graph`, `level-shifter`, `lm393`, `max7219-single`, `membrane-keypad`, `mosfet`, `neopixel`, `ntc-temperature-sensor`, `opamp`, `photoresistor-sensor`, `pir-motion-sensor`, `potentiometer`, `pushbutton`, `pushbutton-latching`, `reed-switch`, `relay`, `resistor`, `rgb-led`, `rotary-encoder`, `segments`, `segments-4digit`, `servo`, `signal-generator`, `slide-potentiometer`, `slide-switch`, `stepper-motor`, `tcrt5000`, `tilt-switch`, `tm1637`, `traffic-light`, `uln2003`, `vibration-motor`, `voltage-source` |
+| Pin-level | `4017`, `4051`, `4094`, `74hc138`, `74hc139`, `74hc164`, `74hc165`, `74hc166`, `74hc238`, `74hc573`, `a4988`, `analog`, `analog-joystick`, `analog-sensor`, `battery`, `bjt`, `buzzer`, `capacitor`, `cd4067`, `clock-generator`, `crystal`, `dc-motor`, `dht22`, `diode`, `dip-switch`, `dip-switch-8`, `dpdt-relay`, `ds18b20`, `flame-sensor`, `flex-sensor`, `force-sensor`, `fuse`, `gas-sensor`, `gate`, `hall-sensor`, `hc-sr04`, `hd44780`, `heart-beat-sensor`, `hx711`, `inductor`, `ir-emitting-diode`, `ir-receiver`, `l293d`, `led`, `led-bar-graph`, `level-shifter`, `lm393`, `max7219-single`, `membrane-keypad`, `mosfet`, `neopixel`, `ntc-temperature-sensor`, `opamp`, `oscillator`, `photoresistor-sensor`, `pir-motion-sensor`, `potentiometer`, `pushbutton`, `pushbutton-latching`, `reed-switch`, `relay`, `resistor`, `rgb-led`, `rotary-encoder`, `segments`, `segments-4digit`, `servo`, `signal-generator`, `slide-potentiometer`, `slide-switch`, `stepper-motor`, `tcrt5000`, `tilt-switch`, `tm1637`, `traffic-light`, `uln2003`, `vibration-motor`, `voltage-source` |
 | I2C device | `ads111x`, `adxl345`, `apds9960`, `bme280`, `bme680`, `bmp280`, `bh1750`, `ds1307`, `ds3231`, `hd44780-i2c`, `ina219`, `lm75`, `mcp23017`, `mcp4725`, `mlx90614`, `mpu6050`, `pca9685`, `pcf8574`, `pcf8591`, `qmc5883l`, `sgp30`, `sh1106`, `sht31`, `ssd1306`, `tca9548a`, `tcs34725`, `tmp102`, `tsl2561`, `veml7700`, `vl53l0x`, `vl53l1x` |
 | SPI device | `epaper`, `ili9341`, `max7219`, `mcp3008`, `microsd`, `pcd8544`, `rfid-rc522`, `st7735`, `w25q32`, `xpt2046` |
 | UART peer | `fingerprint`, `gps-neo6m`, `pms5003` |
 | Radio, network and Bluetooth | `at86rf233`, `ble-beacon`, `nrf24l01`, `router`, `sx1276` |
 
 A part that declares `[buses.*]` is built as that bus device and gets a passive pin shell, so its power and ground pins still join the netlist without a second driver touching a rail. An engine in the wrong group is a manifest error: a part cannot be an LED and an I2C device at the same time. An engine name the catalog accepts but this build does not implement is refused when the board is built.
+
+The three clock parts are not interchangeable. `litz-clock-generator` is a free-running bench source with no supply pin. `litz-oscillator` is a powered oscillator can: its output is high-Z until `VCC` is high, it waits for its startup delay, and `EN` turns it off. `litz-crystal` is a two-terminal quartz resonator for the analog view; it has no digital behaviour, because a crystal alone does not oscillate without an amplifier, and Litz's microcontroller models run at their own built-in clock rates rather than exposing oscillator pins. The board's analog transient step is 1 µs, so a 16 MHz crystal's resonance is below its resolution; use `litz-analog`'s AC sweep for that, or a 32.768 kHz part in the board view.
 
 The `voltage-source` engine backs `litz-power-supply` and `litz-battery`. The bench supply is adjustable while the run is live: `set_named_control(part, "voltage", "3.3")` moves its output, and `"current"` sets the limit in amperes (`0` turns the limit off). A scenario writes the same call as `set-control: { part-id: pwr, name: voltage, value: "3.3" }`, and the JavaScript session exposes it as `setNamedControl`. When the load would draw more than the limit, the analog solve stops holding the set voltage and delivers the limit instead, so the terminal sags to whatever the load takes at that current; `analog_solve().current(part)` reports the element current, negative when the supply is delivering. The battery keeps its fixed `voltage` attribute and has no limit.
 
@@ -241,6 +245,8 @@ The builtin boards and their MCUs:
 | `board-esp32-s3-devkitc-1` | `esp32s3` |
 | `board-esp32-s3-devkitc-1-n16r8` | `esp32s3` |
 | `board-esp32-s31-coreboard` | `esp32s31` |
+| `board-esp32-s31-mosaico` | `esp32s31` |
+| `board-waveshare-p4-lcd35` | `esp32p4rev3` |
 | `board-litz-rv32` | wasm component, `litz-mcu-1` |
 | `board-raspberry-pi-pico` | `rp2040` |
 | `board-raspberry-pi-pico-2` | `rp2350` |
@@ -290,7 +296,7 @@ const session = litz.createSession({
 
 The JavaScript side instantiates each transpiled component and answers its host calls through `chipImports` in `js/src/jco.js` and the `litz_host` bridge. The Rust side implements `HostPart` and `HostChip`; the `litz:mcu@0.2.0` host calls are answered by `crates/litz-mcu-wasm/src/host.rs`, which is wasmtime-free and reached from the wasm build through `litz_guest_call` in `crates/litz-wasm`. The same board description therefore runs in a browser, under Node, or through the native wasmtime path.
 
-The package boots every builtin chip a diagram's board names: ESP32-C3 (`esp32c3`), ESP32-C6 (`esp32c6`), ESP32-P4 (`esp32p4`) and ESP32-S31 (`esp32s31`) on RISC-V, the AVR parts ATmega328P (`atmega328p`), ATmega2560 (`atmega2560`), ATmega32U4 (`atmega32u4`) and ATtiny85 (`attiny85`), RP2040 (`rp2040`), RP2350 (`rp2350`), STC89C52RC (`stc89c52`) and CH32V003 (`ch32v003`). The classic ESP32 (`esp32`) and ESP32-S3 (`esp32s3`) are Xtensa; their simulator executes guest blocks through a host JIT, which the wasm build does not carry, so `createSession` reports that instead of booting them. A custom chip of either ABI version is bridged in full: images, pins, console and fault, and for `litz:mcu@0.2.0` the analog, bus, Wi-Fi, socket and BLE host calls. The only chips the wasm build excludes are the two Xtensa parts above.
+The package boots every builtin chip a diagram's board names: ESP32-C3 (`esp32c3`), ESP32-C6 (`esp32c6`), ESP32-P4 (`esp32p4` and `esp32p4rev3`) and ESP32-S31 (`esp32s31`) on RISC-V, the AVR parts ATmega328P (`atmega328p`), ATmega2560 (`atmega2560`), ATmega32U4 (`atmega32u4`) and ATtiny85 (`attiny85`), RP2040 (`rp2040`), RP2350 (`rp2350`), STC89C52RC (`stc89c52`) and CH32V003 (`ch32v003`). The classic ESP32 (`esp32`) and ESP32-S3 (`esp32s3`) are Xtensa; their simulator executes guest blocks through a host JIT, which the wasm build does not carry, so `createSession` reports that instead of booting them. A custom chip of either ABI version is bridged in full: images, pins, console and fault, and for `litz:mcu@0.2.0` the analog, bus, Wi-Fi, socket and BLE host calls. The only chips the wasm build excludes are the two Xtensa parts above.
 
 ## The part and MCU ABIs
 
