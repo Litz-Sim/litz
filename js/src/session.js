@@ -304,6 +304,188 @@ export class Session {
     return Number.isNaN(amps) ? null : amps;
   }
 
+  /**
+   * Start recording the board's audio graph.
+   *
+   * `part` names the speaker or output; omit it to record the first one.
+   * Throws when the circuit has no audio path. Call `takeAudio()` after
+   * advancing to drain what has been recorded.
+   */
+  startAudioCapture(part = null) {
+    this.#assertOpen();
+    const text = part === null || part === undefined ? "" : String(part);
+    const buf = hold(this.#io, ENCODER.encode(text));
+    let code;
+    try {
+      code = this.#x.litz_audio_start(this.#handle, buf.ptr, buf.len);
+    } finally {
+      this.#io.release(buf);
+    }
+    if (code < 0) throw new LitzError(this.#io.stored());
+  }
+
+  /** Recorded samples waiting for the host, counting every channel. */
+  audioSamples() {
+    this.#assertOpen();
+    return this.#x.litz_audio_samples(this.#handle);
+  }
+
+  /** One for mono, two for interleaved stereo. */
+  audioChannels() {
+    this.#assertOpen();
+    return this.#x.litz_audio_channels(this.#handle);
+  }
+
+  /** The sample rate of the recorded output, in hertz. */
+  audioRate() {
+    this.#assertOpen();
+    return this.#x.litz_audio_rate(this.#handle);
+  }
+
+  /**
+   * Copy out and clear the recorded PCM as an `Int16Array`.
+   *
+   * Stereo recordings interleave left and right; `audioChannels()` says
+   * which. An empty array means nothing was recorded since the last call.
+   */
+  takeAudio() {
+    this.#assertOpen();
+    const samples = this.audioSamples();
+    if (samples === 0) return new Int16Array(0);
+    const cap = this.#io.writeOut(samples * 2);
+    const written = this.#x.litz_audio_take(this.#handle, cap.ptr, cap.len);
+    if (written === 0) {
+      const error = this.#io.stored();
+      if (error) throw new LitzError(error);
+      return new Int16Array(0);
+    }
+    const raw = this.#io.copyOut(written);
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const out = new Int16Array(Math.floor(written / 2));
+    for (let index = 0; index < out.length; index += 1) {
+      out[index] = view.getInt16(index * 2, true);
+    }
+    return out;
+  }
+
+  /**
+   * The SPICE deck for the current circuit, as text.
+   *
+   * It is built from the same netlist the analog view solves, with the
+   * current chip drives, part positions and any vendor subcircuits, so a
+   * host can show or export exactly what the fidelity engine would run.
+   */
+  fidelityDeck() {
+    this.#assertOpen();
+    const text = this.#readText(
+      (ptr, cap) => this.#x.litz_fidelity_deck(this.#handle, ptr, cap),
+      4096,
+    );
+    const error = this.#io.stored();
+    if (!text && error) throw new LitzError(error);
+    return text;
+  }
+
+  /**
+   * The fidelity engine's operating point.
+   *
+   * Returns `{ parts, nodes }`: `parts` maps a part id to its solved pins and
+   * their volts, and `nodes` maps deck node names to volts. A pin or node the
+   * engine did not solve is absent rather than zero.
+   */
+  fidelityOp() {
+    this.#assertOpen();
+    const text = this.#readText(
+      (ptr, cap) => this.#x.litz_fidelity_op(this.#handle, ptr, cap),
+      4096,
+    );
+    const error = this.#io.stored();
+    if (!text && error) throw new LitzError(error);
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      throw new LitzError("the fidelity operating point was not valid JSON", { cause: error });
+    }
+  }
+
+  /**
+   * One AC sweep on the fidelity deck.
+   *
+   * `options.drive` and `options.probe` are `{ part, pin }`: the sweep puts
+   * a 1 V stimulus on the drive pin's voltage source and measures the probe.
+   * The rest of `options` carries `points` (default 64), `startHz` (10),
+   * `stopHz` (1 MHz) and `sweep` (`"decade"`, `"octave"` or `"linear"`).
+   * Returns `{ hz, magnitude }` at the probe.
+   */
+  fidelityAc(options) {
+    this.#assertOpen();
+    const request = hold(
+      this.#io,
+      ENCODER.encode(JSON.stringify(options)),
+    );
+    let text;
+    try {
+      text = this.#readText(
+        (ptr, cap) =>
+          this.#x.litz_fidelity_ac(this.#handle, request.ptr, request.len, ptr, cap),
+        4096,
+      );
+    } finally {
+      this.#io.release(request);
+    }
+    const error = this.#io.stored();
+    if (!text && error) throw new LitzError(error);
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      throw new LitzError("the AC result was not valid JSON", { cause: error });
+    }
+  }
+
+  /**
+   * Bind a part to a subcircuit from a vendor library's text.
+   *
+   * `mapping` is `[modelPin, partPin]` pairs in the vendor subcircuit's pin
+   * order. The built-in element for the part is left out of the fidelity
+   * deck, so the vendor model and the built-in one never drive it together.
+   */
+  bindVendorModel(target, library, subcircuit, mapping, name) {
+    this.#assertOpen();
+    const request = hold(
+      this.#io,
+      ENCODER.encode(
+        JSON.stringify({
+          target: String(target),
+          library: String(library),
+          subcircuit: String(subcircuit),
+          mapping: mapping.map(([modelPin, partPin]) => [String(modelPin), String(partPin)]),
+          name: name === undefined ? undefined : String(name),
+        }),
+      ),
+    );
+    let code;
+    try {
+      code = this.#x.litz_vendor_bind(this.#handle, request.ptr, request.len);
+    } finally {
+      this.#io.release(request);
+    }
+    if (code < 0) throw new LitzError(this.#io.stored());
+  }
+
+  /** Drop a part's vendor binding; `true` when one was bound. */
+  unbindVendorModel(target) {
+    this.#assertOpen();
+    const buf = hold(this.#io, ENCODER.encode(String(target)));
+    let code;
+    try {
+      code = this.#x.litz_vendor_unbind(this.#handle, buf.ptr, buf.len);
+    } finally {
+      this.#io.release(buf);
+    }
+    if (code < 0) throw new LitzError(this.#io.stored());
+    return code === 1;
+  }
+
   /** The level the chip sees on one of its own pads, by GPIO number. */
   gpio(pin) {
     this.#assertOpen();

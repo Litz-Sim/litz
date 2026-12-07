@@ -1,0 +1,50 @@
+#!/bin/sh
+# wasm32-unknown-unknown ships no C++ runtime, so any C++ compiled for it needs
+# a sysroot with libc++ headers. `ymfm-sys` vendors one beside its own sources
+# and points its C++ compiles at it. The `cxx` crate is compiled before
+# `ymfm-sys` and has no such sysroot, so route every wasm C++ compile through
+# this wrapper and reuse the one in the registry.
+#
+# The wrapper is wired up by `.cargo/config.toml` as CXX_wasm32-unknown-unknown.
+# Override the compiler with LITZ_WASM_CXX when clang++ is not the driver.
+
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+registry=${CARGO_HOME:-$HOME/.cargo}/registry/src
+
+# Prefer the version this workspace locked; a checkout with no Cargo.lock (or
+# a crate built from another project) falls back to the newest extracted one.
+version=$(
+    awk '/^name = "ymfm-sys"$/ { getline; sub(/^version = "/, ""); sub(/"$/, ""); print; exit }' \
+        "$root/Cargo.lock" 2>/dev/null || true
+)
+if [ -n "$version" ]; then
+    sysroot=$(
+        find "$registry" -maxdepth 5 -type d \
+            -path "*/ymfm-sys-$version/components/wasm32-unknown-unknown-libcxx" \
+            2>/dev/null | head -n 1
+    )
+fi
+if [ -z "${sysroot:-}" ]; then
+    sysroot=$(
+        find "$registry" -maxdepth 5 -type d -name wasm32-unknown-unknown-libcxx 2>/dev/null \
+            | sort | tail -n 1
+    )
+fi
+
+if [ -z "$sysroot" ]; then
+    cat >&2 <<'EOF'
+litz: no wasm32 libc++ sysroot found.
+The wasm build takes one from the `ymfm-sys` crate, which should already be
+downloaded by the time the C++ is compiled. Run `cargo fetch` and retry.
+EOF
+    exit 1
+fi
+
+cxx=${LITZ_WASM_CXX:-clang++}
+exec "$cxx" \
+    --sysroot="$sysroot" \
+    -D__OpenBSD__ \
+    -D__WASM32_UNKNOWN_UNKNOWN__ \
+    "$@"

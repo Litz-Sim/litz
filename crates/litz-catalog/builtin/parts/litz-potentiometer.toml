@@ -23,6 +23,12 @@ kind = "passive"
 type = "string"
 default = "50"
 
+[attrs.resistance]
+type = "string"
+default = "10k"
+# End-to-end track resistance, the potentiometer's maximum. The same text
+# forms as a resistor: 10k, 100k, 1M.
+
 [simulation]
 backend = "builtin"
 engine = "potentiometer"

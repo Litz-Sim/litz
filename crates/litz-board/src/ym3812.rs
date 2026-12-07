@@ -5,9 +5,15 @@
 //! (high), a write latches on the rising edge of `/WR`, and a read drives the
 //! status byte while `/RD` is low. The synthesis core is [`oplon`], a
 //! `no_std` integer OPL2/OPL3 engine that runs at the chip's native
-//! `clock / 72` rate (49 716 Hz for the canonical 3 579 545 Hz clock). This
-//! module owns the bus, the two timers and the status register, and presents
-//! the mixed sample on `AUDIO` as a voltage around a 1.65 V bias.
+//! `clock / 72` rate (49 716 Hz for the canonical 3 579 545 Hz clock).
+//!
+//! The YM3812 has no DAC and no analog output. Each mixed sample leaves as a
+//! 16-bit serial frame on `MO`, clocked by `ΦSY` and framed by `SH`, for a
+//! YM3014B or equivalent DAC. The frame is transmitted LSB first: three
+//! ignored bits, the ten-bit mantissa (sign in bit 9), then the three-bit
+//! exponent. A frame takes 64 of the 72 master clocks; `ΦSY` is `ΦM / 4`, the
+//! first rising edge is four clocks after the frame starts, and `SH` falls on
+//! the 66th clock to latch the word.
 //!
 //! The timers are the chip's documented ones: timer 1 ticks every 80 µs and
 //! timer 2 every 320 µs, each counting down from `256 - preset`. Their expiry
@@ -33,14 +39,47 @@ fn timer2_period(preset: u8) -> Tick {
     u64::from(256 - u16::from(preset)) * 320_000
 }
 
-/// The pin numbers the chip's bus lives behind.
+/// The pin numbers the chip's bus and serial DAC port live behind.
 pub(crate) struct Ports {
-    audio: u16,
     a0: u16,
     cs: u16,
     data: [u16; 8],
     rd: u16,
     wr: u16,
+    /// Serial data, bit clock and frame latch for the external DAC.
+    mo: u16,
+    sy: u16,
+    sh: u16,
+}
+
+/// Encode one mixed sample as the YM3014B's 16-bit serial word.
+///
+/// The word carries a 13-bit floating-point sample: three ignored bits, a
+/// ten-bit two's-complement mantissa and a three-bit exponent, transmitted
+/// LSB first. The exponent is the number of places the sample was shifted
+/// left to fill the mantissa, so the DAC shifts it back by `7 - exponent`.
+/// The encoder picks the largest shift that still fits, which is what gives
+/// the format its 16-bit dynamic range.
+pub(crate) fn encode_sample(sample: i32) -> [bool; 16] {
+    let sample = i64::from(sample.clamp(-32_768, 32_767));
+    let scaled = |shift: u32| (sample as f64 * f64::from(1u32 << shift) / 64.0).round();
+    // Largest shift whose mantissa fits: 511 positive, -512 negative.
+    let mut shift = 6;
+    while shift > 0 && !(-512.0..=511.0).contains(&scaled(shift)) {
+        shift -= 1;
+    }
+    let mantissa = scaled(shift).clamp(-512.0, 511.0) as i32 + 512;
+    let exponent = 7 - shift;
+
+    let mut bits = [false; 16];
+    for bit in 0..9 {
+        bits[3 + bit] = mantissa & (1 << bit) != 0;
+    }
+    bits[12] = mantissa & (1 << 9) != 0;
+    for bit in 0..3 {
+        bits[13 + bit] = exponent & (1 << bit) != 0;
+    }
+    bits
 }
 
 /// Build the engine from a manifest's pins.
@@ -65,12 +104,14 @@ pub fn build(part: &FlatPart) -> Result<Box<dyn Part>, BuildError> {
         });
     Ok(Box::new(Ym3812::new(
         Ports {
-            audio: index("AUDIO")?,
             a0: index("A0")?,
             cs: index("CS")?,
             data,
             rd: index("RD")?,
             wr: index("WR")?,
+            mo: index("MO")?,
+            sy: index("SY")?,
+            sh: index("SH")?,
         },
         clock,
     )))
@@ -95,6 +136,16 @@ pub struct Ym3812 {
     next_sample: Option<Tick>,
     /// The last rendered mono sample, in the operator's ±4084-per-voice scale.
     sample: i32,
+    /// The master clock, which sets the serial bit rate.
+    clock_hz: u32,
+    /// The word being shifted out and the index of the next bit.
+    frame: [bool; 16],
+    serial_index: u8,
+    /// The next `ΦSY` half-period edge and the levels currently driven.
+    serial_at: Option<Tick>,
+    mo_high: bool,
+    sy_high: bool,
+    sh_high: bool,
     /// Timer presets, running state and expiry deadlines.
     timer1_preset: u8,
     timer2_preset: u8,
@@ -132,6 +183,13 @@ impl Ym3812 {
             sample_index: 0,
             next_sample: None,
             sample: 0,
+            clock_hz,
+            frame: [false; 16],
+            serial_index: 0,
+            serial_at: None,
+            mo_high: false,
+            sy_high: false,
+            sh_high: false,
             timer1_preset: 0,
             timer2_preset: 0,
             timer1_running: false,
@@ -233,11 +291,49 @@ impl Ym3812 {
         Some(if self.a0 { 0xff } else { self.status_byte() })
     }
 
-    fn volts(&self) -> f32 {
-        // Full scale is the ±4084-per-voice operator range summed over nine
-        // voices; 1.65 V is the coupling bias the output sits around.
-        let volts = 1.65 + self.sample as f32 / 32_768.0 * 1.65;
-        volts.clamp(0.0, 3.3)
+    /// One master clock in ticks. `ΦSY` is a quarter of it.
+    fn clock_period(&self) -> Tick {
+        (litz_core::TICKS_PER_SEC / u64::from(self.clock_hz.max(1))).max(1)
+    }
+
+    /// Start the serial frame for `sample` at `at`: the first bit is already
+    /// on `MO`, `SH` is high, and the first `ΦSY` rising edge follows after
+    /// four master clocks.
+    fn start_frame(&mut self, sample: i32, at: Tick) {
+        self.frame = encode_sample(sample);
+        self.serial_index = 1;
+        self.mo_high = self.frame[0];
+        self.sy_high = false;
+        self.sh_high = true;
+        self.serial_at = Some(at.saturating_add(4 * self.clock_period()));
+    }
+
+    /// Advance the `ΦSY`/`SH`/`MO` state machine up to `now`.
+    ///
+    /// The bit is put on `MO` at the falling edge before the rising edge that
+    /// shifts it, so a DAC sampling on the rise sees settled data. The
+    /// sixteenth rising edge is followed two clocks later by the falling edge
+    /// that also drops `SH`, which is the frame's 66th clock.
+    fn step_serial(&mut self, now: Tick) {
+        while let Some(at) = self.serial_at {
+            if at > now {
+                break;
+            }
+            if !self.sy_high {
+                self.sy_high = true;
+                self.serial_at = Some(at.saturating_add(2 * self.clock_period()));
+            } else {
+                self.sy_high = false;
+                if self.serial_index < 16 {
+                    self.mo_high = self.frame[usize::from(self.serial_index)];
+                    self.serial_index += 1;
+                    self.serial_at = Some(at.saturating_add(2 * self.clock_period()));
+                } else {
+                    self.sh_high = false;
+                    self.serial_at = None;
+                }
+            }
+        }
     }
 
     fn tone_hz(&self) -> u32 {
@@ -275,12 +371,17 @@ impl Ym3812 {
 
 impl Part for Ym3812 {
     fn drive(&self, pin: PinId) -> Drive {
-        if pin.0 == self.ports.audio {
-            return Drive::strong(if self.sample > 0 {
-                Level::High
-            } else {
-                Level::Low
-            });
+        let serial = if pin.0 == self.ports.mo {
+            Some(self.mo_high)
+        } else if pin.0 == self.ports.sy {
+            Some(self.sy_high)
+        } else if pin.0 == self.ports.sh {
+            Some(self.sh_high)
+        } else {
+            None
+        };
+        if let Some(high) = serial {
+            return Drive::strong(if high { Level::High } else { Level::Low });
         }
         let Some(byte) = self.read_byte() else {
             return Drive::HIGH_Z;
@@ -325,6 +426,7 @@ impl Part for Ym3812 {
     fn next_event(&self) -> Option<Tick> {
         self.next_sample
             .into_iter()
+            .chain(self.serial_at)
             .chain(self.timer1_deadline)
             .chain(self.timer2_deadline)
             .min()
@@ -332,21 +434,25 @@ impl Part for Ym3812 {
 
     fn advance(&mut self, now: Tick) {
         self.advance_timers(now);
-        let Some(mut at) = self.next_sample else {
-            return;
-        };
-        while at <= now {
+        let mut next = self.next_sample;
+        while let Some(at) = next {
+            if at > now {
+                break;
+            }
             let (left, right) = self.opl.render_frame();
             self.sample = (left + right) / 2;
+            self.start_frame(self.sample, at);
             self.sample_index += 1;
-            at = self.sample_deadline(self.sample_index);
-            if !self.playing() {
-                self.next_sample = None;
+            if self.playing() {
+                next = Some(self.sample_deadline(self.sample_index));
+            } else {
+                // The frame for this last sample is still on its way out.
+                next = None;
                 self.sample = 0;
-                return;
             }
         }
-        self.next_sample = Some(at);
+        self.next_sample = next;
+        self.step_serial(now);
     }
 
     fn state(&self) -> PartState {
@@ -356,12 +462,8 @@ impl Part for Ym3812 {
         }
     }
 
-    fn analog(&self, pin: PinId) -> Option<f32> {
-        (pin.0 == self.ports.audio).then(|| self.volts())
-    }
-
     fn audio_active(&self) -> bool {
-        true
+        false
     }
 }
 
@@ -372,12 +474,14 @@ mod tests {
     fn part() -> Ym3812 {
         Ym3812::new(
             Ports {
-                audio: 0,
                 a0: 1,
                 cs: 2,
                 data: [4, 5, 6, 7, 8, 9, 10, 11],
                 rd: 12,
                 wr: 13,
+                mo: 14,
+                sy: 15,
+                sh: 16,
             },
             YM3812_CLOCK,
         )
@@ -503,6 +607,140 @@ mod tests {
         for bit in 0..8u16 {
             assert!(part.drive(PinId(4 + bit)).is_driving(), "D{bit}");
         }
-        assert_eq!(part.drive(PinId(0)).level, Level::Low, "AUDIO idle");
+        assert_eq!(part.drive(PinId(14)).level, Level::Low, "MO idle");
+        assert_eq!(part.drive(PinId(15)).level, Level::Low, "SY idle");
+        assert_eq!(part.drive(PinId(16)).level, Level::Low, "SH idle");
+    }
+
+    #[test]
+    fn the_serial_frame_carries_the_sample_for_the_dac() {
+        // A full-scale positive sample uses the whole 9-bit mantissa with no
+        // shift: exponent 7, mantissa 511.
+        let bits = encode_sample(32_767);
+        assert!(bits[12], "offset binary: positive is above midscale");
+        assert!(bits[3..12].iter().all(|&bit| bit), "all mantissa bits");
+        let exponent = u8::from(bits[13]) | (u8::from(bits[14]) << 1) | (u8::from(bits[15]) << 2);
+        assert_eq!(exponent, 7);
+        assert_eq!(&bits[..3], &[false, false, false], "three ignored bits");
+
+        // Zero normalises to the largest shift, exponent 1. The mantissa field
+        // is offset binary, so midscale is the top bit alone.
+        let bits = encode_sample(0);
+        let exponent = u8::from(bits[13]) | (u8::from(bits[14]) << 1) | (u8::from(bits[15]) << 2);
+        assert_eq!(exponent, 1);
+        assert!(bits[3..12].iter().all(|&bit| !bit), "zero mantissa");
+        assert!(bits[12], "midscale has only the top bit");
+    }
+
+    #[test]
+    fn a_frame_drives_sixteen_clock_edges_and_drops_sh_on_the_last() {
+        let mut part = part();
+        write(&mut part, 0x43, 0x00, 0);
+        write(&mut part, 0x63, 0xf0, 0);
+        write(&mut part, 0xa0, 0x44, 0);
+        write(&mut part, 0xb0, 0x32, 0);
+        // Frame starts at the sample deadline, 0. The first rising edge is
+        // four master clocks later.
+        let period = part.clock_period();
+        part.advance(0);
+        assert_eq!(
+            part.drive(PinId(16)).level,
+            Level::High,
+            "SH frames the word"
+        );
+        part.advance(4 * period);
+        assert_eq!(part.drive(PinId(15)).level, Level::High, "ΦSY rises");
+        let mut edges = 1;
+        while let Some(at) = part.next_event() {
+            if at > 66 * period {
+                break;
+            }
+            part.advance(at);
+            if part.drive(PinId(15)).level == Level::High {
+                edges += 1;
+            }
+        }
+        assert_eq!(edges, 16, "sixteen bits per frame");
+        assert_eq!(
+            part.drive(PinId(16)).level,
+            Level::Low,
+            "SH latches the word"
+        );
+    }
+
+    #[test]
+    fn the_serial_stream_carries_the_tone() {
+        let mut part = part();
+        write(&mut part, 0x20, 0x21, 0);
+        write(&mut part, 0x23, 0x21, 0);
+        write(&mut part, 0x40, 0x3f, 0);
+        write(&mut part, 0x43, 0x00, 0);
+        write(&mut part, 0x60, 0xf0, 0);
+        write(&mut part, 0x63, 0xf0, 0);
+        write(&mut part, 0x80, 0x00, 0);
+        write(&mut part, 0x83, 0x0f, 0);
+        write(&mut part, 0xc0, 0x00, 0);
+        write(&mut part, 0xa0, 0x44, 0);
+        write(&mut part, 0xb0, 0x32, 0);
+
+        // Rebuild each word from the clock and data lines, then count sign
+        // changes at the latch. Fifty milliseconds cover twenty-two cycles.
+        let mut frame = [false; 16];
+        let mut bit = 0;
+        let mut previous_sy = false;
+        let mut previous_sh = false;
+        let mut last_sign = None;
+        let mut crossings = 0;
+        let mut frames = 0;
+        let mut now = 0;
+        while now < 50_000_000 {
+            let Some(at) = part.next_event() else { break };
+            now = at;
+            part.advance(now);
+            let sy = part.drive(PinId(15)).level == Level::High;
+            if sy && !previous_sy {
+                frame[bit] = part.drive(PinId(14)).level == Level::High;
+                bit += 1;
+            }
+            previous_sy = sy;
+            let sh = part.drive(PinId(16)).level == Level::High;
+            if previous_sh && !sh {
+                assert_eq!(bit, 16, "a whole word before the latch");
+                let sign = frame[12];
+                if last_sign.is_some_and(|last| last != sign) {
+                    crossings += 1;
+                }
+                last_sign = Some(sign);
+                frames += 1;
+                bit = 0;
+            }
+            previous_sh = sh;
+        }
+        let sample_hz = part.clock_hz / 72;
+        let hz = f64::from(crossings) * f64::from(sample_hz) / f64::from(frames) / 2.0;
+        assert!(frames > 2_000, "only {frames} frames");
+        assert!((hz - 440.0).abs() < 25.0, "the stream carries {hz} Hz");
+    }
+
+    #[test]
+    fn the_wire_format_round_trips_through_the_dac() {
+        use crate::ym3014b::Ym3014b;
+        let mut dac = Ym3014b::new(None, 0, 2, 1, 3, 4, None, 5.0);
+        for sample in [-32_768, -12_345, -1, 0, 1, 12_345, 32_767] {
+            let bits = encode_sample(sample);
+            for bit in bits {
+                dac.set_pin(PinId(1), if bit { Level::High } else { Level::Low }, 0);
+                dac.set_pin(PinId(2), Level::High, 0);
+                dac.set_pin(PinId(2), Level::Low, 0);
+            }
+            dac.set_pin(PinId(3), Level::High, 0);
+            dac.set_pin(PinId(3), Level::Low, 0);
+            let expected = 2.5 + f32::from(sample as i16) / 32_768.0 * 1.25;
+            let actual = dac.analog(PinId(0)).expect("the DAC drives OUT");
+            assert!(
+                (actual - expected).abs() < 0.01,
+                "sample {sample}: {actual} V, expected {expected} V"
+            );
+        }
     }
 }

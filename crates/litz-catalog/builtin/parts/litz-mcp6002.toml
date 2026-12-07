@@ -1,0 +1,62 @@
+[part]
+id = "litz-mcp6002"
+name = "MCP6002"
+version = "1.0.0"
+description = "Rail-to-rail dual op-amp, 1.8-6.0 V, 1 MHz"
+license = "MIT"
+
+# 8-pin package, datasheet pin order. A and B are independent amplifiers.
+
+[pins.VOUTA]
+kind = "analog-out"
+number = 1
+label = "amplifier A output"
+
+[pins."VINA-"]
+kind = "analog-in"
+number = 2
+label = "amplifier A inverting input"
+
+[pins."VINA+"]
+kind = "analog-in"
+number = 3
+label = "amplifier A non-inverting input"
+
+[pins.VSS]
+kind = "ground"
+number = 4
+label = "negative supply, usually ground"
+
+[pins."VINB+"]
+kind = "analog-in"
+number = 5
+label = "amplifier B non-inverting input"
+
+[pins."VINB-"]
+kind = "analog-in"
+number = 6
+label = "amplifier B inverting input"
+
+[pins.VOUTB]
+kind = "analog-out"
+number = 7
+label = "amplifier B output"
+
+[pins.VDD]
+kind = "power"
+number = 8
+label = "positive supply, 1.8 V through 6.0 V"
+
+[attrs.gain]
+type = "float"
+default = 316000.0
+# Open-loop gain, about 110 dB, shared by both amplifiers.
+
+[attrs.supply]
+type = "string"
+default = "5"
+# Output rails in volts when VDD is not wired to one of the board's rails.
+
+[simulation]
+backend = "builtin"
+engine = "mcp6002"

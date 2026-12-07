@@ -1,0 +1,16 @@
+[package]
+name = "litz-spice"
+description = "SPICE fidelity for Litz: Dune engine, PSpice dialect and vendor model libraries."
+keywords = ["spice", "simulator", "electronics", "pspice"]
+categories = ["simulation", "science"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+dune-core = "0.8.1"
+dune-netlist = "0.8.1"
+thiserror = "2.0.21"

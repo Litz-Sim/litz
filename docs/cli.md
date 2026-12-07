@@ -8,6 +8,8 @@ The `litz` binary runs a firmware image against a diagram, tests it, validates t
 litz <command> [directory] [options]
 litz catalog <subcommand> [arguments] [options]
 litz board check [directory]
+litz spice DECK.cir [--json]
+litz model LIBRARY.lib [--json]
 litz heap FIRMWARE.elf
 litz toolchain [--json]        (alias: litz doctor)
 litz editor --vscode [directory] [--force] [--gdb-port N]
@@ -28,6 +30,8 @@ litz --version
 | `litz serve` | Serves a directory over HTTP on loopback. |
 | `litz catalog` | Prints or manages the builtin and project catalog. |
 | `litz board check` | Parses and instantiates a board bundle. |
+| `litz spice` | Runs a SPICE deck's operating point through the fidelity engine. |
+| `litz model` | Lists the subcircuits and models in a vendor library. |
 | `litz heap` | Reads static RAM and heap bounds from an ELF. |
 | `litz toolchain` (`doctor`) | Reports the installed firmware toolchains. |
 | `litz editor` | Writes VS Code launch and task files. |
@@ -106,7 +110,7 @@ A missing `litz.lock` is written automatically. Without `--update-lock`, an exis
 | Option | Meaning |
 |---|---|
 | `--vcd FILE` | Writes every net transition to `FILE` as a VCD. |
-| `--wav FILE` | Writes the speaker or amplifier output as 16-bit mono audio at 48 kHz, falling back to the chip's own I2S PCM when the circuit has no audio part. |
+| `--wav FILE` | Writes the speaker or amplifier output as 16-bit PCM at 48 kHz, stereo when the recorded part has a left and a right output and mono otherwise, falling back to the chip's own I2S PCM when the circuit has no audio part. |
 | `--pcap FILE` | Writes the simulated network's traffic as a pcap. |
 | `--pcap-air FILE` | Writes every 802.11 frame as a link-type-105 pcap. |
 | `--pcap-eth FILE` | Writes the station's Ethernet frames as a link-type-1 pcap. |
@@ -272,6 +276,28 @@ litz board check boards/board-example
 ```
 
 A bundle is written by `litz catalog new board`; its `simulator/build.sh` builds the component the check loads.
+
+## spice
+
+`litz spice DECK.cir [--json]` normalizes and parses a SPICE deck through the fidelity engine (`litz-spice`, backed by Dune) and runs its operating point. It prints every voltage and branch current the deck saves, one `name = value` line each; `--json` prints the same variables as an object. PSpice dialect rewrites and unsupported constructs are written to stderr, so a vendor file's `E/G VALUE`, `TABLE` and `VSWITCH` lowering is visible.
+
+```sh
+litz spice filters/rc.cir
+litz spice filters/rc.cir --json
+```
+
+The exit code is 0 when the deck parses and solves, 1 when it does not, and 2 for a malformed invocation. `litz spice` does not read `diagram.json`; it is the way to run a vendor model standalone.
+
+## model
+
+`litz model LIBRARY.lib [--json]` lists what a vendor library contains: `.lib` sections, `.subckt` names with their pins and parameters, and `.model` names with their device kind. An encrypted PSpice block (`$CDNENCSTART`, `$ENCRYPTED_LIB`, `.PROT`) is refused with the line number, because no open simulator can read it.
+
+```sh
+litz model vendor/opa1641.lib
+litz model vendor/opa1641.lib --json
+```
+
+The exit code is 0 on success, 1 when the file cannot be read or is encrypted, and 2 for a malformed invocation.
 
 ## heap
 

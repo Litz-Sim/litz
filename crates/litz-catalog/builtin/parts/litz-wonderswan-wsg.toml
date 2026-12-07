@@ -1,0 +1,156 @@
+[part]
+id = "litz-wonderswan-wsg"
+name = "WonderSwan WSG"
+version = "1.0.0"
+description = "Four-channel wavetable, sweep and noise sound unit with stereo outputs"
+license = "MIT"
+
+[pins.A0]
+kind = "digital-in"
+number = 9
+label = "least significant address bit"
+
+[pins.A1]
+kind = "digital-in"
+number = 10
+
+[pins.A2]
+kind = "digital-in"
+number = 11
+
+[pins.A3]
+kind = "digital-in"
+number = 12
+
+[pins.A4]
+kind = "digital-in"
+number = 13
+
+[pins.A5]
+kind = "digital-in"
+number = 14
+
+[pins.A6]
+kind = "digital-in"
+number = 15
+
+[pins.A7]
+kind = "digital-in"
+number = 16
+
+[pins.A8]
+kind = "digital-in"
+number = 17
+
+[pins.A9]
+kind = "digital-in"
+number = 18
+
+[pins.A10]
+kind = "digital-in"
+number = 19
+
+[pins.A11]
+kind = "digital-in"
+number = 20
+
+[pins.A12]
+kind = "digital-in"
+number = 21
+
+[pins.A13]
+kind = "digital-in"
+number = 22
+label = "most significant address bit, 16 KiB of waveform RAM"
+
+[pins.CLK]
+kind = "digital-in"
+number = 27
+label = "master clock, nominally 3.072 MHz"
+
+[pins.CS]
+kind = "digital-in"
+number = 24
+label = "chip select, active low"
+
+[pins.D0]
+kind = "digital-in"
+number = 1
+label = "least significant data bit"
+
+[pins.D1]
+kind = "digital-in"
+number = 2
+
+[pins.D2]
+kind = "digital-in"
+number = 3
+
+[pins.D3]
+kind = "digital-in"
+number = 4
+
+[pins.D4]
+kind = "digital-in"
+number = 5
+
+[pins.D5]
+kind = "digital-in"
+number = 6
+
+[pins.D6]
+kind = "digital-in"
+number = 7
+
+[pins.D7]
+kind = "digital-in"
+number = 8
+label = "most significant data bit"
+
+[pins.GND]
+kind = "ground"
+number = 31
+
+[pins.IO]
+kind = "digital-in"
+number = 23
+label = "high selects the register window, low the waveform RAM"
+
+[pins.OUTL]
+kind = "passive"
+number = 28
+label = "left channel output stage"
+
+[pins.OUTR]
+kind = "passive"
+number = 29
+label = "right channel output stage"
+
+[pins.RESET]
+kind = "digital-in"
+number = 26
+label = "reset, active low"
+
+[pins.VDD]
+kind = "power"
+number = 30
+
+[pins.WR]
+kind = "digital-in"
+number = 25
+label = "write strobe, active low"
+
+[attrs.clock]
+type = "string"
+default = "3072000"
+# Master clock in hertz. The unit samples at clock / 128, so the console's
+# 3.072 MHz gives 24 000 Hz.
+
+[attrs.supply]
+type = "string"
+default = "3.3"
+# The supply the output stages are referenced to.
+
+[simulation]
+backend = "builtin"
+engine = "wonderswan"

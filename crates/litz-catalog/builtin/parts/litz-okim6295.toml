@@ -1,0 +1,129 @@
+[part]
+id = "litz-okim6295"
+name = "OKI MSM6295"
+version = "1.0.0"
+description = "Four-voice OKI ADPCM decoder with an external sample ROM"
+license = "MIT"
+
+[pins.A0]
+kind = "digital-in"
+number = 9
+label = "least significant register address bit"
+
+[pins.A1]
+kind = "digital-in"
+number = 10
+
+[pins.A2]
+kind = "digital-in"
+number = 11
+
+[pins.A3]
+kind = "digital-in"
+number = 12
+label = "most significant register address bit"
+
+[pins.CLK]
+kind = "digital-in"
+number = 17
+label = "master clock, nominally 1 MHz"
+
+[pins.CS]
+kind = "digital-in"
+number = 14
+label = "chip select, active low"
+
+[pins.D0]
+kind = "digital-in"
+number = 1
+label = "least significant data bit"
+
+[pins.D1]
+kind = "digital-in"
+number = 2
+
+[pins.D2]
+kind = "digital-in"
+number = 3
+
+[pins.D3]
+kind = "digital-in"
+number = 4
+
+[pins.D4]
+kind = "digital-in"
+number = 5
+
+[pins.D5]
+kind = "digital-in"
+number = 6
+
+[pins.D6]
+kind = "digital-in"
+number = 7
+
+[pins.D7]
+kind = "digital-in"
+number = 8
+label = "most significant data bit"
+
+[pins.GND]
+kind = "ground"
+number = 21
+
+[pins.OUT]
+kind = "passive"
+number = 19
+label = "analog output"
+
+[pins.RD]
+kind = "digital-in"
+number = 15
+label = "status read, active low"
+
+[pins.RESET]
+kind = "digital-in"
+number = 16
+label = "reset, active low"
+
+[pins.SS]
+kind = "digital-in"
+number = 18
+label = "sample-rate select, high for the /132 divider"
+
+[pins.VDD]
+kind = "power"
+number = 20
+
+[pins.WR]
+kind = "digital-in"
+number = 13
+label = "write strobe, active low"
+
+[attrs.clock]
+type = "string"
+default = "1000000"
+# Master clock in hertz. The decoder samples at clock / 165 with SS low and
+# clock / 132 with SS high.
+
+[attrs.supply]
+type = "string"
+default = "5"
+# The supply the output stage is referenced to.
+
+[attrs.rom-hex]
+type = "string"
+default = ""
+# The sample ROM inline, as hexadecimal bytes. Each sample starts with a
+# three-byte start address, a three-byte end address and two ignored bytes,
+# all relative to the ROM. Inline data wins over `rom`.
+
+[attrs.rom]
+type = "string"
+default = ""
+# A file holding the sample ROM, resolved against the process working
+# directory. Ignored when `rom-hex` is not empty.
+
+[simulation]
+backend = "builtin"
+engine = "okim6295"

@@ -1,0 +1,128 @@
+[part]
+id = "litz-ymf262"
+name = "YMF262 OPL3"
+version = "1.0.0"
+description = "Eighteen-channel two-operator FM synthesizer with four serial DAC outputs"
+license = "MIT"
+
+[pins.A0]
+kind = "digital-in"
+number = 4
+label = "address or data select, low half of the register address"
+
+[pins.A1]
+kind = "digital-in"
+number = 5
+label = "register array select: low for the OPL2-compatible bank"
+
+[pins.CLK]
+kind = "digital-in"
+number = 24
+label = "master clock, nominally 14.31818 MHz"
+
+[pins.CS]
+kind = "digital-in"
+number = 8
+label = "chip select, active low"
+
+[pins.D0]
+kind = "digital-in"
+number = 10
+label = "least significant data bit"
+
+[pins.D1]
+kind = "digital-in"
+number = 11
+
+[pins.D2]
+kind = "digital-in"
+number = 13
+
+[pins.D3]
+kind = "digital-in"
+number = 14
+
+[pins.D4]
+kind = "digital-in"
+number = 15
+
+[pins.D5]
+kind = "digital-in"
+number = 16
+
+[pins.D6]
+kind = "digital-in"
+number = 17
+
+[pins.D7]
+kind = "digital-in"
+number = 18
+label = "most significant data bit"
+
+[pins.DOAB]
+kind = "digital-out"
+number = 21
+label = "serial data for output channels A and B, LSB first"
+
+[pins.DOCD]
+kind = "digital-out"
+number = 22
+label = "serial data for output channels C and D, LSB first"
+
+[pins.GND]
+kind = "ground"
+number = 12
+
+[pins.IC]
+kind = "digital-in"
+number = 3
+label = "initial clear, active low"
+
+[pins.IRQ]
+kind = "digital-out"
+number = 2
+label = "timer interrupt, open drain and active low"
+
+[pins.RD]
+kind = "digital-in"
+number = 7
+label = "status read, active low"
+
+[pins.SMPAC]
+kind = "digital-out"
+number = 20
+label = "channel A and C sample latch, falls after the first word"
+
+[pins.SMPBD]
+kind = "digital-out"
+number = 19
+label = "channel B and D sample latch, falls after the second word"
+
+[pins.SY]
+kind = "digital-out"
+number = 23
+label = "serial bit clock, master clock / 8"
+
+[pins.TEST]
+kind = "digital-in"
+number = 9
+label = "LSI test pin, leave unconnected"
+
+[pins.VDD]
+kind = "power"
+number = 1
+
+[pins.WR]
+kind = "digital-in"
+number = 6
+label = "write strobe, active low"
+
+[attrs.clock]
+type = "string"
+default = "14318180"
+# Master clock in hertz. The operators run at clock / 288, so the canonical
+# crystal gives 49 716 Hz and the serial frame is 36 SY clocks long.
+
+[simulation]
+backend = "builtin"
+engine = "ymf262"

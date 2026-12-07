@@ -1,0 +1,166 @@
+[part]
+id = "litz-ay-3-8910"
+name = "AY-3-8910 PSG"
+version = "1.0.0"
+description = "Three-voice programmable sound generator with noise, envelope and two 8-bit I/O ports"
+license = "MIT"
+
+[pins.BDIR]
+kind = "digital-in"
+number = 27
+label = "bus direction and strobe"
+
+[pins.BC1]
+kind = "digital-in"
+number = 29
+label = "bus control 1"
+
+[pins.BC2]
+kind = "digital-in"
+number = 28
+label = "bus control 2, normally tied high"
+
+[pins.D0]
+kind = "digital-in"
+number = 37
+label = "data/address, least significant bit"
+
+[pins.D1]
+kind = "digital-in"
+number = 36
+
+[pins.D2]
+kind = "digital-in"
+number = 35
+
+[pins.D3]
+kind = "digital-in"
+number = 34
+
+[pins.D4]
+kind = "digital-in"
+number = 33
+
+[pins.D5]
+kind = "digital-in"
+number = 32
+
+[pins.D6]
+kind = "digital-in"
+number = 31
+
+[pins.D7]
+kind = "digital-in"
+number = 30
+label = "data/address, most significant bit"
+
+[pins.GND]
+kind = "ground"
+number = 1
+
+[pins.VCC]
+kind = "power"
+number = 40
+
+[pins.OUTA]
+kind = "passive"
+number = 4
+label = "channel A analog output, around VCC/2"
+
+[pins.OUTB]
+kind = "passive"
+number = 3
+label = "channel B analog output, around VCC/2"
+
+[pins.OUTC]
+kind = "passive"
+number = 38
+label = "channel C analog output, around VCC/2"
+
+[pins."/RESET"]
+kind = "digital-in"
+number = 23
+label = "clears every register when low"
+
+[pins.IOA0]
+kind = "passive"
+number = 21
+
+[pins.IOA1]
+kind = "passive"
+number = 20
+
+[pins.IOA2]
+kind = "passive"
+number = 19
+
+[pins.IOA3]
+kind = "passive"
+number = 18
+
+[pins.IOA4]
+kind = "passive"
+number = 17
+
+[pins.IOA5]
+kind = "passive"
+number = 16
+
+[pins.IOA6]
+kind = "passive"
+number = 15
+
+[pins.IOA7]
+kind = "passive"
+number = 14
+
+[pins.IOB0]
+kind = "passive"
+number = 13
+
+[pins.IOB1]
+kind = "passive"
+number = 12
+
+[pins.IOB2]
+kind = "passive"
+number = 11
+
+[pins.IOB3]
+kind = "passive"
+number = 10
+
+[pins.IOB4]
+kind = "passive"
+number = 9
+
+[pins.IOB5]
+kind = "passive"
+number = 8
+
+[pins.IOB6]
+kind = "passive"
+number = 7
+
+[pins.IOB7]
+kind = "passive"
+number = 6
+
+[attrs.clock]
+type = "string"
+default = "1789772"
+# Tone, noise and envelope clock in hertz. The MSX and most AY boards use
+# 1.7897725 MHz; the ZX Spectrum 128 uses 1.7734 MHz.
+
+[attrs.supply]
+type = "string"
+default = "5"
+
+[attrs.variant]
+type = "string"
+default = "ay"
+# "ay" for the General Instrument chip, "ym" for the YM2149 envelope DAC.
+
+[simulation]
+backend = "builtin"
+engine = "ay38910"

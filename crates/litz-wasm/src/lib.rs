@@ -45,6 +45,16 @@
 //! | [`litz_part_pin_level`] | `(handle, id, id_len, pin, pin_len) -> i32` | a part pin's level |
 //! | [`litz_part_voltage`] | `(handle, id, id_len, pin, pin_len) -> f64` | a part pin's volts, `NaN` when floating |
 //! | [`litz_part_current`] | `(handle, id, id_len) -> f64` | a part's current in amps, `NaN` when unsolved |
+//! | [`litz_audio_start`] | `(handle, part, part_len) -> i32` | start recording the audio graph; empty part picks the first output |
+//! | [`litz_audio_samples`] | `(handle) -> u32` | recorded samples waiting, every channel counted |
+//! | [`litz_audio_channels`] | `(handle) -> u32` | one for mono, two for interleaved stereo |
+//! | [`litz_audio_rate`] | `(handle) -> u32` | the recorded sample rate |
+//! | [`litz_audio_take`] | `(handle, dst, cap) -> u32` | copy and clear the recorded `i16` PCM |
+//! | [`litz_fidelity_deck`] | `(handle, dst, cap) -> u32` | the SPICE deck for the current circuit |
+//! | [`litz_fidelity_op`] | `(handle, dst, cap) -> u32` | pin and node voltages from the fidelity engine, as JSON |
+//! | [`litz_fidelity_ac`] | `(handle, req, req_len, dst, cap) -> u32` | an AC sweep from a JSON request |
+//! | [`litz_vendor_bind`] | `(handle, req, req_len) -> i32` | bind a part to a vendor subcircuit |
+//! | [`litz_vendor_unbind`] | `(handle, id, id_len) -> i32` | drop a part's vendor binding |
 //! | [`litz_gpio_level`] | `(handle, pin: u32) -> i32` | a chip pad's level |
 //! | [`litz_set_named_control`] | `(handle, id, name, value) -> i32` | set `temperature`, `lux`, ... |
 //! | [`litz_heap`] | `(handle: u32) -> i32` | the firmware's free heap, or -1 |
@@ -829,6 +839,106 @@ pub mod abi {
         }
     }
 
+    /// The SPICE deck for the current circuit, as text.
+    ///
+    /// The deck is built from the same netlist the analog view solves,
+    /// with current drives and vendor bindings, and includes the
+    /// subcircuit definitions a bound vendor library needs.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_fidelity_deck(handle: u32, dst_ptr: u32, cap: u32) -> u32 {
+        clear_error();
+        if !has_session(handle) {
+            return error_u32(missing_session(handle));
+        }
+        if dst_ptr == 0 || cap == 0 {
+            return 0;
+        }
+        match with_session(handle, |session| session.fidelity_deck()) {
+            Some(Ok(text)) => memory::copy_out(dst_ptr, cap, text.as_bytes()),
+            Some(Err(message)) => error_u32(message),
+            None => error_u32(missing_session(handle)),
+        }
+    }
+
+    /// Run the fidelity operating point; pin and node voltages as JSON.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_fidelity_op(handle: u32, dst_ptr: u32, cap: u32) -> u32 {
+        clear_error();
+        if !has_session(handle) {
+            return error_u32(missing_session(handle));
+        }
+        if dst_ptr == 0 || cap == 0 {
+            return 0;
+        }
+        match with_session(handle, |session| session.fidelity_op()) {
+            Some(Ok(text)) => memory::copy_out(dst_ptr, cap, text.as_bytes()),
+            Some(Err(message)) => error_u32(message),
+            None => error_u32(missing_session(handle)),
+        }
+    }
+
+    /// Run an AC sweep from a JSON request; `{ hz, magnitude }` as JSON.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_fidelity_ac(
+        handle: u32,
+        request_ptr: u32,
+        request_len: u32,
+        dst_ptr: u32,
+        cap: u32,
+    ) -> u32 {
+        clear_error();
+        if !has_session(handle) {
+            return error_u32(missing_session(handle));
+        }
+        let request = match memory::to_string(request_ptr, request_len, "AC request") {
+            Ok(request) => request,
+            Err(message) => return error_u32(message),
+        };
+        if dst_ptr == 0 || cap == 0 {
+            return 0;
+        }
+        match with_session(handle, |session| session.fidelity_ac(&request)) {
+            Some(Ok(text)) => memory::copy_out(dst_ptr, cap, text.as_bytes()),
+            Some(Err(message)) => error_u32(message),
+            None => error_u32(missing_session(handle)),
+        }
+    }
+
+    /// Bind a part to a vendor subcircuit; `1` on success.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_vendor_bind(handle: u32, request_ptr: u32, request_len: u32) -> i32 {
+        clear_error();
+        if !has_session(handle) {
+            return error_i32(missing_session(handle));
+        }
+        let request = match memory::to_string(request_ptr, request_len, "vendor request") {
+            Ok(request) => request,
+            Err(message) => return error_i32(message),
+        };
+        match with_session(handle, |session| session.bind_vendor_model(&request)) {
+            Some(Ok(())) => 1,
+            Some(Err(message)) => error_i32(message),
+            None => error_i32(missing_session(handle)),
+        }
+    }
+
+    /// Drop a part's vendor binding; `1` when one was bound.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_vendor_unbind(handle: u32, id_ptr: u32, id_len: u32) -> i32 {
+        clear_error();
+        if !has_session(handle) {
+            return error_i32(missing_session(handle));
+        }
+        let target = match memory::to_string(id_ptr, id_len, "part id") {
+            Ok(target) => target,
+            Err(message) => return error_i32(message),
+        };
+        match with_session(handle, |session| session.unbind_vendor_model(&target)) {
+            Some(bound) => i32::from(bound),
+            None => error_i32(missing_session(handle)),
+        }
+    }
+
     /// Drain one board's console; the merged stream is `litz_serial_take`.
     #[unsafe(no_mangle)]
     pub extern "C" fn litz_serial_take_board(
@@ -1416,6 +1526,81 @@ pub mod abi {
         with_session(handle, |session| session.part_current(&id))
             .flatten()
             .unwrap_or(f64::NAN)
+    }
+
+    /// Start recording the board's audio graph.
+    ///
+    /// `part` names the speaker or output; an empty slice picks the first
+    /// one. Returns `1` on success, `-1` when the circuit has no audio path.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_audio_start(handle: u32, part_ptr: u32, part_len: u32) -> i32 {
+        clear_error();
+        if !has_session(handle) {
+            return error_i32(missing_session(handle));
+        }
+        let part = match memory::to_string(part_ptr, part_len, "part id") {
+            Ok(part) if part.is_empty() => None,
+            Ok(part) => Some(part),
+            Err(message) => return error_i32(message),
+        };
+        match with_session(handle, |session| {
+            session.start_audio_capture(part.as_deref())
+        }) {
+            Some(Ok(())) => 1,
+            Some(Err(message)) => error_i32(message),
+            None => error_i32(missing_session(handle)),
+        }
+    }
+
+    /// Recorded samples waiting for the host, counting every channel.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_audio_samples(handle: u32) -> u32 {
+        clear_error();
+        with_session(handle, |session| session.audio_samples())
+            .map(|samples| u32::try_from(samples).unwrap_or(u32::MAX))
+            .unwrap_or_else(|| error_u32(missing_session(handle)))
+    }
+
+    /// One for mono, two for interleaved stereo.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_audio_channels(handle: u32) -> u32 {
+        clear_error();
+        with_session(handle, |session| u32::from(session.audio_channels()))
+            .unwrap_or_else(|| error_u32(missing_session(handle)))
+    }
+
+    /// The sample rate of the recorded output.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_audio_rate(handle: u32) -> u32 {
+        clear_error();
+        with_session(handle, |session| session.audio_rate())
+            .unwrap_or_else(|| error_u32(missing_session(handle)))
+    }
+
+    /// Copy the recorded PCM as little-endian `i16` and clear the recorder.
+    ///
+    /// Returns the bytes written. Allocate `litz_audio_samples * 2` bytes;
+    /// a smaller buffer truncates the recording.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn litz_audio_take(handle: u32, dst_ptr: u32, cap: u32) -> u32 {
+        clear_error();
+        if !has_session(handle) {
+            return error_u32(missing_session(handle));
+        }
+        if dst_ptr == 0 || cap == 0 {
+            return 0;
+        }
+        match with_session(handle, |session| session.take_audio()) {
+            Some(Some(samples)) => {
+                let mut bytes = Vec::with_capacity(samples.len() * 2);
+                for sample in samples {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                memory::copy_out(dst_ptr, cap, &bytes)
+            }
+            Some(None) => 0,
+            None => error_u32(missing_session(handle)),
+        }
     }
 
     /// The level the chip sees on one of its own pads, by GPIO number.

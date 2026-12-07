@@ -1,0 +1,138 @@
+[part]
+id = "litz-sid-6581"
+name = "MOS 6581 SID"
+version = "1.0.0"
+description = "Three-voice synthesizer with ADSR envelopes and a multimode analogue filter, the Commodore 64's sound chip"
+license = "MIT"
+
+[pins.CAP1A]
+kind = "passive"
+number = 1
+
+[pins.CAP1B]
+kind = "passive"
+number = 2
+
+[pins.CAP2A]
+kind = "passive"
+number = 3
+
+[pins.CAP2B]
+kind = "passive"
+number = 4
+
+[pins."/RESET"]
+kind = "digital-in"
+number = 5
+label = "clears every register when low for ten clock cycles"
+
+[pins.PHI2]
+kind = "digital-in"
+number = 6
+label = "system clock, data transfers only while high"
+
+[pins."R/W"]
+kind = "digital-in"
+number = 7
+
+[pins."/CS"]
+kind = "digital-in"
+number = 8
+
+[pins.A0]
+kind = "digital-in"
+number = 9
+
+[pins.A1]
+kind = "digital-in"
+number = 10
+
+[pins.A2]
+kind = "digital-in"
+number = 11
+
+[pins.A3]
+kind = "digital-in"
+number = 12
+
+[pins.A4]
+kind = "digital-in"
+number = 13
+
+[pins.GND]
+kind = "ground"
+number = 14
+
+[pins.D0]
+kind = "digital-in"
+number = 15
+
+[pins.D1]
+kind = "digital-in"
+number = 16
+
+[pins.D2]
+kind = "digital-in"
+number = 17
+
+[pins.D3]
+kind = "digital-in"
+number = 18
+
+[pins.D4]
+kind = "digital-in"
+number = 19
+
+[pins.D5]
+kind = "digital-in"
+number = 20
+
+[pins.D6]
+kind = "digital-in"
+number = 21
+
+[pins.D7]
+kind = "digital-in"
+number = 22
+
+[pins.POTY]
+kind = "passive"
+number = 23
+
+[pins.POTX]
+kind = "passive"
+number = 24
+
+[pins.VCC]
+kind = "power"
+number = 25
+label = "+5 V logic supply"
+
+[pins."EXT IN"]
+kind = "passive"
+number = 26
+label = "external audio input, mixed with the voices"
+
+[pins."AUDIO OUT"]
+kind = "passive"
+number = 27
+label = "about 6 V DC, 3 V peak to peak at full volume"
+
+[pins.VDD]
+kind = "power"
+number = 28
+label = "+12 V analogue supply; 9 V on the 8580"
+
+[attrs.clock]
+type = "string"
+default = "985248"
+# PAL C64 clock. NTSC machines run 1022727 Hz; the register values follow the
+# clock, so a manifest that changes this attribute changes every pitch.
+
+[attrs.model]
+type = "string"
+default = "6581"
+
+[simulation]
+backend = "builtin"
+engine = "sid"

@@ -1,0 +1,87 @@
+[part]
+id = "litz-ym3012"
+name = "YM3012 DAC-MS"
+version = "1.0.0"
+description = "Two-channel floating-point DAC, the analog half of the OPM pair"
+license = "MIT"
+
+[pins.BC]
+kind = "passive"
+number = 14
+label = "bias compensation, usually a capacitor to ground"
+
+[pins.BUFF]
+kind = "passive"
+number = 12
+label = "DAC current output, normally the input of a buffer amplifier"
+
+[pins.CH1]
+kind = "passive"
+number = 9
+label = "channel 1 sample-and-hold output"
+
+[pins.CH2]
+kind = "passive"
+number = 10
+label = "channel 2 sample-and-hold output"
+
+[pins.CLOCK]
+kind = "digital-in"
+number = 2
+label = "serial clock, one bit shifted on each rising edge"
+
+[pins.COM]
+kind = "passive"
+number = 11
+label = "common input of both sample-and-hold switches"
+
+[pins.GND]
+kind = "ground"
+number = 3
+repeat = 3
+label = "digital and analog ground pins"
+
+[pins.ICL]
+kind = "digital-in"
+number = 7
+label = "initial clear, active low"
+
+[pins.MP]
+kind = "passive"
+number = 13
+label = "DAC centre voltage, normally RB through a buffer"
+
+[pins.RB]
+kind = "passive"
+number = 15
+label = "internal half-supply reference"
+
+[pins.SAM1]
+kind = "digital-in"
+number = 6
+label = "falling edge latches channel 1"
+
+[pins.SAM2]
+kind = "digital-in"
+number = 5
+label = "falling edge latches channel 2"
+
+[pins.SD]
+kind = "digital-in"
+number = 4
+label = "serial data, least significant bit first"
+
+[pins.VDD]
+kind = "power"
+number = 1
+
+[attrs.supply]
+type = "string"
+default = "5"
+# The supply the output stage is referenced to. Keep it equal to the voltage
+# wired to VDD; the model uses it for the half-supply centre and the
+# quarter-supply full scale.
+
+[simulation]
+backend = "builtin"
+engine = "ym3012"

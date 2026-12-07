@@ -1,0 +1,37 @@
+[part]
+id = "litz-audio-potentiometer"
+name = "Audio potentiometer"
+version = "1.0.0"
+description = "Panel volume potentiometer with a configurable track resistance"
+license = "MIT"
+
+# The same three terminals as any potentiometer. Wired across a signal and
+# ground with the wiper into an amplifier, it is the volume control the audio
+# graph solves once per sample.
+
+[pins."1"]
+kind = "passive"
+label = "top of the track"
+
+[pins."2"]
+kind = "analog-out"
+label = "wiper"
+
+[pins."3"]
+kind = "passive"
+label = "bottom of the track"
+
+[attrs.value]
+type = "string"
+default = "100"
+# Initial position, 0 through 100 percent of travel from pin 1 to pin 3.
+
+[attrs.resistance]
+type = "string"
+default = "10k"
+# End-to-end track resistance, the potentiometer's maximum. Set it to the
+# value the circuit needs: 1k, 10k, 100k, 1M.
+
+[simulation]
+backend = "builtin"
+engine = "potentiometer"

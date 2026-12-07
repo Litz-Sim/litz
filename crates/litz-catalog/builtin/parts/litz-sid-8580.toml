@@ -1,0 +1,131 @@
+[part]
+id = "litz-sid-8580"
+name = "MOS 8580 SID"
+version = "1.0.0"
+description = "The HMOS revision of the Commodore 64 sound chip, with a cleaner filter and symmetric output"
+license = "MIT"
+
+[pins.CAP1A]
+kind = "passive"
+number = 1
+
+[pins.CAP1B]
+kind = "passive"
+number = 2
+
+[pins.CAP2A]
+kind = "passive"
+number = 3
+
+[pins.CAP2B]
+kind = "passive"
+number = 4
+
+[pins."/RESET"]
+kind = "digital-in"
+number = 5
+
+[pins.PHI2]
+kind = "digital-in"
+number = 6
+
+[pins."R/W"]
+kind = "digital-in"
+number = 7
+
+[pins."/CS"]
+kind = "digital-in"
+number = 8
+
+[pins.A0]
+kind = "digital-in"
+number = 9
+
+[pins.A1]
+kind = "digital-in"
+number = 10
+
+[pins.A2]
+kind = "digital-in"
+number = 11
+
+[pins.A3]
+kind = "digital-in"
+number = 12
+
+[pins.A4]
+kind = "digital-in"
+number = 13
+
+[pins.GND]
+kind = "ground"
+number = 14
+
+[pins.D0]
+kind = "digital-in"
+number = 15
+
+[pins.D1]
+kind = "digital-in"
+number = 16
+
+[pins.D2]
+kind = "digital-in"
+number = 17
+
+[pins.D3]
+kind = "digital-in"
+number = 18
+
+[pins.D4]
+kind = "digital-in"
+number = 19
+
+[pins.D5]
+kind = "digital-in"
+number = 20
+
+[pins.D6]
+kind = "digital-in"
+number = 21
+
+[pins.D7]
+kind = "digital-in"
+number = 22
+
+[pins.POTY]
+kind = "passive"
+number = 23
+
+[pins.POTX]
+kind = "passive"
+number = 24
+
+[pins.VCC]
+kind = "power"
+number = 25
+
+[pins."EXT IN"]
+kind = "passive"
+number = 26
+
+[pins."AUDIO OUT"]
+kind = "passive"
+number = 27
+
+[pins.VDD]
+kind = "power"
+number = 28
+label = "+9 V analogue supply"
+
+[attrs.clock]
+type = "string"
+default = "985248"
+
+[attrs.model]
+type = "string"
+default = "8580"
+
+[simulation]
+backend = "builtin"
+engine = "sid"

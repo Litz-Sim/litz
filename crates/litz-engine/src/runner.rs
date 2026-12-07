@@ -59,7 +59,8 @@ pub enum Mode {
 pub struct Options {
     /// Write every net transition to this file as a VCD.
     pub vcd: Option<PathBuf>,
-    /// Write the board's audio output to this file as a 16-bit mono WAV. The
+    /// Write the board's audio output to this file as a 16-bit WAV, stereo
+    /// when the recorded part has two output channels and mono otherwise. The
     /// board's own sample clock records a speaker or amplifier output; a
     /// board with no audio part falls back to the PCM its I2S transmitter
     /// sent.
@@ -1185,8 +1186,12 @@ fn finish_recording(
             .borrow_mut()
             .take_audio()
             .filter(|samples| !samples.is_empty());
+        let mut channels = 1;
         let (samples, rate) = match recorded {
-            Some(samples) => (samples, board.borrow().audio_rate()),
+            Some(samples) => {
+                channels = board.borrow().audio_channels();
+                (samples, board.borrow().audio_rate())
+            }
             None => match mcu.audio() {
                 Some((pcm, rate)) if !pcm.is_empty() => (pcm.to_vec(), rate),
                 _ => {
@@ -1198,7 +1203,7 @@ fn finish_recording(
                 }
             },
         };
-        litz_board::audio::write_wav(path, &samples, rate)
+        litz_board::audio::write_wav(path, &samples, rate, u16::from(channels))
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if let Some(path) = &options.sd_export {

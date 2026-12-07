@@ -1,0 +1,31 @@
+#!/bin/sh
+# macOS's `ar` skips wasm objects, leaving empty archives, so the wasm C++
+# build has to archive with LLVM's tool. Prefer one on PATH, then the copy in
+# the Rust toolchain (rustup component `llvm-tools`), and fall back to `ar`
+# for hosts whose binutils handles wasm objects.
+#
+# The wrapper is wired up by `.cargo/config.toml` as AR_wasm32-unknown-unknown.
+
+set -eu
+
+if command -v llvm-ar >/dev/null 2>&1; then
+    exec llvm-ar "$@"
+fi
+
+ar=$(
+    find "$(rustc --print sysroot)/lib/rustlib" -maxdepth 3 -type f -name llvm-ar 2>/dev/null \
+        | head -n 1
+)
+if [ -n "$ar" ]; then
+    exec "$ar" "$@"
+fi
+
+# BSD ar reports a wasm object as "not a mach-o file" and leaves the archive
+# empty, which only shows up much later as undefined C++ symbols. GNU ar
+# handles wasm objects, so the fallback is safe on Linux and other ELF hosts.
+if [ "$(uname -s)" = Darwin ]; then
+    echo "litz: no llvm-ar found; run 'rustup component add llvm-tools'" >&2
+    exit 1
+fi
+
+exec ar "$@"

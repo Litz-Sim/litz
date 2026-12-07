@@ -21,6 +21,7 @@
 //! clean one, which is what the part models promise.
 
 use crate::analog::AnalogConfig;
+use crate::audio_net::AudioNetwork;
 use crate::flatten::{Endpoint, Engine, FlatBoard, Rail};
 use litz_core::{Part, PinId, TICKS_PER_SEC, Tick};
 use std::collections::BTreeMap;
@@ -44,11 +45,19 @@ enum Target {
     /// The voltage between two pins of one part, which is what a speaker's
     /// voice coil carries.
     Pins { part: usize, plus: u16, minus: u16 },
+    /// A left and a right pair of pins, each referred to ground.
+    Stereo {
+        left: (usize, u16, u16),
+        right: (usize, u16, u16),
+    },
 }
 
 struct Capture {
     samples: Vec<i16>,
-    dc: f32,
+    /// One DC blocker per channel, so a stereo bias does not leak into either
+    /// side of the file.
+    dc: [f32; 2],
+    channels: u8,
 }
 
 #[derive(Default)]
@@ -65,6 +74,9 @@ pub(crate) struct AudioGraph {
     net_rails: Vec<Option<Rail>>,
     /// The resolved voltage on each net at the current sample.
     volts: Vec<f32>,
+    /// The passive/op-amp circuit around the audio path, when the board has
+    /// one. `None` keeps the averaging path.
+    network: Option<AudioNetwork>,
     index: u64,
     next_at: Option<Tick>,
     capture: Option<Capture>,
@@ -72,7 +84,7 @@ pub(crate) struct AudioGraph {
 }
 
 impl AudioGraph {
-    pub(crate) fn build(flat: &FlatBoard, parts: &[Box<dyn Part>]) -> Self {
+    pub(crate) fn build(flat: &FlatBoard, parts: &[Box<dyn Part>], config: &AnalogConfig) -> Self {
         let active_parts: Vec<usize> = parts
             .iter()
             .enumerate()
@@ -117,6 +129,7 @@ impl AudioGraph {
             pin_net,
             net_rails,
             volts: vec![0.0; flat.nets.len()],
+            network: AudioNetwork::build(flat, parts, config),
             index: 0,
             next_at: None,
             capture: None,
@@ -162,8 +175,25 @@ impl AudioGraph {
                 .or_else(|| {
                     self.active_parts.iter().copied().find(|&index| {
                         let pins = &flat.parts[index].pins;
-                        pins.iter()
-                            .any(|pin| pin == "OUT" || pin == "OUT+" || pin == "LOUT")
+                        pins.iter().any(|pin| {
+                            matches!(
+                                pin.as_str(),
+                                "OUT"
+                                    | "OUT+"
+                                    | "OUTA"
+                                    | "OUTL"
+                                    | "LOUT"
+                                    | "AOUT"
+                                    | "AUDIO"
+                                    | "AUDIO OUT"
+                                    | "AUD"
+                                    | "MOL"
+                                    | "MO"
+                                    | "CH1"
+                                    | "VOUT"
+                                    | "VOUTA"
+                            )
+                        })
                     })
                 })
                 .ok_or_else(|| {
@@ -177,14 +207,33 @@ impl AudioGraph {
                 .find_map(|name| pins.iter().position(|pin| pin == name))
                 .map(|pin| pin as u16)
         };
+        // A part with two named outputs records both. The amplifier and the
+        // sound chips expose the pair the hardware does; a speaker is mono.
+        let stereo =
+            named(&["OUTL", "LOUT", "CH1", "MOL"]).zip(named(&["OUTR", "ROUT", "CH2", "MOR"]));
+        if let (Some((left, right)), Some(ground)) = (stereo, named(&["GND"])) {
+            self.target = Some(Target::Stereo {
+                left: (index, left, ground),
+                right: (index, right, ground),
+            });
+            self.capture = Some(Capture {
+                samples: Vec::new(),
+                dc: [0.0; 2],
+                channels: 2,
+            });
+            return Ok(());
+        }
         let (plus, minus) = if pins.iter().any(|pin| pin == "1") {
             (named(&["1"]), named(&["2"]))
         } else if pins.iter().any(|pin| pin == "OUT+") {
             (named(&["OUT+"]), named(&["OUT-"]))
-        } else if pins.iter().any(|pin| pin == "LOUT") {
-            (named(&["LOUT"]), named(&["GND"]))
         } else {
-            (named(&["OUT"]), named(&["GND"]))
+            (
+                named(&[
+                    "OUT", "VOUT", "VOUTA", "AUDIO", "AUD", "AOUT", "MO", "MOL", "CH1",
+                ]),
+                named(&["GND", "VSS"]),
+            )
         };
         let (Some(plus), Some(minus)) = (plus, minus) else {
             return Err(format!(
@@ -199,7 +248,8 @@ impl AudioGraph {
         });
         self.capture = Some(Capture {
             samples: Vec::new(),
-            dc: 0.0,
+            dc: [0.0; 2],
+            channels: 1,
         });
         Ok(())
     }
@@ -245,12 +295,72 @@ impl AudioGraph {
         for &index in &self.active_parts {
             parts[index].audio_advance(PERIOD_NS);
         }
+        // A rail voltage or a potentiometer default is baked into the network
+        // at build time, so a changed configuration rebuilds it.
+        if self
+            .network
+            .as_ref()
+            .is_some_and(|network| network.config() != *config)
+        {
+            self.network = AudioNetwork::build(flat, parts, config);
+        }
+        let solved = match self.network.as_mut() {
+            Some(network) => network.solve(parts, chip_analog, &mut self.volts),
+            None => false,
+        };
+        if !solved {
+            self.average(parts, flat, chip_analog, config);
+        }
+        for net in 0..self.volts.len() {
+            let volts = self.volts[net];
+            for &(index, pin) in &self.net_parts[net] {
+                parts[index].audio_sample(PinId(pin), volts);
+            }
+        }
+        let volts = match self.target {
+            Some(Target::Pins { part, plus, minus }) => Some((
+                self.pin_volts(part, plus) - self.pin_volts(part, minus),
+                0.0,
+            )),
+            Some(Target::Stereo { left, right }) => Some((
+                self.pin_volts(left.0, left.1) - self.pin_volts(left.0, left.2),
+                self.pin_volts(right.0, right.1) - self.pin_volts(right.0, right.2),
+            )),
+            None => None,
+        };
+        if let (Some(capture), Some((left, right))) = (&mut self.capture, volts) {
+            // A one-pole DC blocker. A line output sits at half its rail; a
+            // WAV should not.
+            let alpha = (core::f32::consts::TAU * CAPTURE_DC_HZ / RATE_HZ as f32).min(1.0);
+            let mut record = |volts: f32, channel: usize| {
+                capture.dc[channel] += alpha * (volts - capture.dc[channel]);
+                let sample = (volts - capture.dc[channel]) / CAPTURE_FULL_SCALE;
+                (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
+            };
+            capture.samples.push(record(left, 0));
+            if capture.channels == 2 {
+                capture.samples.push(record(right, 1));
+            }
+        }
+    }
+
+    /// Resolve every net as the average of the voltages sourcing it. This is
+    /// the audio graph without a passive network: it is exact for a source
+    /// wired straight to a sink, and it is the fallback when the network
+    /// cannot be built or stepped.
+    fn average(
+        &mut self,
+        parts: &[Box<dyn Part>],
+        flat: &FlatBoard,
+        chip_analog: &BTreeMap<(u16, u8), f64>,
+        config: &AnalogConfig,
+    ) {
         for net in 0..self.volts.len() {
             // A rail is a stiff source. It fixes the net instead of averaging
             // with a part, which is what makes a speaker wired straight to
             // 3V3 see the same voltage the analog view solves.
             if let Some(rail) = self.net_rails[net] {
-                self.volts[net] = rail_volts(rail, config);
+                self.volts[net] = rail_volts(rail, config) as f32;
                 continue;
             }
             let mut sum = 0.0f32;
@@ -272,55 +382,40 @@ impl AudioGraph {
             }
             self.volts[net] = if count == 0 { 0.0 } else { sum / count as f32 };
         }
-        for net in 0..self.volts.len() {
-            let volts = self.volts[net];
-            for &(index, pin) in &self.net_parts[net] {
-                parts[index].audio_sample(PinId(pin), volts);
-            }
-        }
-        if let Some(Target::Pins { part, plus, minus }) = self.target
-            && let Some(capture) = &mut self.capture
-        {
-            let plus = self
-                .pin_net
-                .get(part)
-                .and_then(|pins| pins.get(usize::from(plus)))
-                .copied()
-                .filter(|net| *net != u16::MAX)
-                .map_or(0.0, |net| self.volts[usize::from(net)]);
-            let minus = self
-                .pin_net
-                .get(part)
-                .and_then(|pins| pins.get(usize::from(minus)))
-                .copied()
-                .filter(|net| *net != u16::MAX)
-                .map_or(0.0, |net| self.volts[usize::from(net)]);
-            let volts = plus - minus;
-            // A one-pole DC blocker. A line output sits at half its rail; a
-            // WAV should not.
-            let alpha = (core::f32::consts::TAU * CAPTURE_DC_HZ / RATE_HZ as f32).min(1.0);
-            capture.dc += alpha * (volts - capture.dc);
-            let sample = (volts - capture.dc) / CAPTURE_FULL_SCALE;
-            let sample = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-            capture.samples.push(sample);
-        }
+    }
+
+    /// The voltage on one part pin's net, zero when the pin is unwired.
+    fn pin_volts(&self, part: usize, pin: u16) -> f32 {
+        self.pin_net
+            .get(part)
+            .and_then(|pins| pins.get(usize::from(pin)))
+            .copied()
+            .filter(|net| *net != u16::MAX)
+            .map_or(0.0, |net| self.volts[usize::from(net)])
+    }
+
+    pub(crate) fn channels(&self) -> u8 {
+        self.capture.as_ref().map_or(1, |capture| capture.channels)
     }
 }
 
-/// Encode signed 16-bit mono samples as a RIFF/WAVE file. The header is the
-/// canonical 44-byte one, so any player or editor reads it.
-pub fn wav_bytes(samples: &[i16], rate: u32) -> Vec<u8> {
+/// Encode signed 16-bit PCM samples as a RIFF/WAVE file. `channels` is 1 for
+/// mono or 2 for interleaved stereo. The header is the canonical 44-byte one,
+/// so any player or editor reads it.
+pub fn wav_bytes(samples: &[i16], rate: u32, channels: u16) -> Vec<u8> {
+    let channels = channels.max(1);
     let data_bytes = (samples.len() * 2) as u32;
+    let block_align = channels * 2;
     let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
     bytes.extend_from_slice(b"RIFF");
     bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
     bytes.extend_from_slice(b"WAVEfmt ");
     bytes.extend_from_slice(&16u32.to_le_bytes());
     bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&channels.to_le_bytes());
     bytes.extend_from_slice(&rate.to_le_bytes());
-    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
-    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&(rate * u32::from(block_align)).to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
     bytes.extend_from_slice(&16u16.to_le_bytes());
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&data_bytes.to_le_bytes());
@@ -330,17 +425,22 @@ pub fn wav_bytes(samples: &[i16], rate: u32) -> Vec<u8> {
     bytes
 }
 
-/// Write signed 16-bit mono samples to `path` as a RIFF/WAVE file.
-pub fn write_wav(path: &std::path::Path, samples: &[i16], rate: u32) -> std::io::Result<()> {
-    std::fs::write(path, wav_bytes(samples, rate))
+/// Write signed 16-bit PCM samples to `path` as a RIFF/WAVE file.
+pub fn write_wav(
+    path: &std::path::Path,
+    samples: &[i16],
+    rate: u32,
+    channels: u16,
+) -> std::io::Result<()> {
+    std::fs::write(path, wav_bytes(samples, rate, channels))
 }
 
 /// The voltage a rail holds in the audio view.
-fn rail_volts(rail: Rail, config: &AnalogConfig) -> f32 {
+pub(crate) fn rail_volts(rail: Rail, config: &AnalogConfig) -> f64 {
     match rail {
         Rail::Gnd => 0.0,
-        Rail::V33 => config.v33 as f32,
-        Rail::V5 => config.v5 as f32,
-        Rail::Vin => config.vin as f32,
+        Rail::V33 => config.v33,
+        Rail::V5 => config.v5,
+        Rail::Vin => config.vin,
     }
 }

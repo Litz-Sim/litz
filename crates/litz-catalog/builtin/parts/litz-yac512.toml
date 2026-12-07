@@ -1,0 +1,92 @@
+[part]
+id = "litz-yac512"
+name = "YAC512 DAC"
+version = "1.0.0"
+description = "Two-channel floating-point DAC, the analog half of the OPL3 pair"
+license = "MIT"
+
+[pins.AOUT]
+kind = "passive"
+number = 13
+label = "converted output, feed back to SWIN through a buffer"
+
+[pins.CH1]
+kind = "passive"
+number = 10
+label = "channel 1 sample-and-hold output"
+
+[pins.CH2]
+kind = "passive"
+number = 11
+label = "channel 2 sample-and-hold output"
+
+[pins.CLK]
+kind = "digital-in"
+number = 5
+label = "serial clock, one bit shifted on each rising edge"
+
+[pins.CV]
+kind = "passive"
+number = 16
+label = "internal half-supply reference, needs an external capacitor"
+
+[pins.DIN]
+kind = "digital-in"
+number = 4
+label = "serial data, least significant bit first"
+
+[pins.FSEL]
+kind = "digital-in"
+number = 6
+label = "high for offset binary, low for two's complement"
+
+[pins.GND]
+kind = "ground"
+number = 2
+
+[pins.MP]
+kind = "passive"
+number = 14
+label = "DAC centre voltage, normally CV through a buffer"
+
+[pins.SMP1]
+kind = "digital-in"
+number = 8
+label = "falling edge latches the shift register into channel 2"
+
+[pins.SMP2]
+kind = "digital-in"
+number = 7
+label = "falling edge latches the shift register into channel 1"
+
+[pins.SWIN]
+kind = "passive"
+number = 12
+label = "sample-and-hold analog input, driven by the buffered AOUT"
+
+[pins.TST1]
+kind = "digital-in"
+number = 9
+label = "LSI test pin, connect to VDD"
+
+[pins.TST2]
+kind = "digital-in"
+number = 15
+label = "LSI test pin, leave unconnected"
+
+[pins.VDD]
+kind = "power"
+number = 1
+repeat = 2
+label = "two supply pins, both at 5 V"
+
+[attrs.supply]
+type = "string"
+default = "5"
+# The supply the output stage is referenced to. Keep it equal to the voltage
+# wired to both VDD pins; the model uses it for the half-supply centre and the
+# quarter-supply full scale.
+
+[simulation]
+backend = "builtin"
+engine = "yac512"

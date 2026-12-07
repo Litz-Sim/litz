@@ -1,0 +1,125 @@
+[part]
+id = "litz-ym2151"
+name = "YM2151 OPM"
+version = "1.0.0"
+description = "Eight-channel four-operator FM synthesizer with a stereo serial DAC port"
+license = "MIT"
+
+[pins.A0]
+kind = "digital-in"
+number = 4
+label = "address when low, data when high"
+
+[pins.CLK]
+kind = "digital-in"
+number = 24
+label = "master clock, nominally 3.58 MHz"
+
+[pins.CS]
+kind = "digital-in"
+number = 7
+label = "chip select, active low"
+
+[pins.CT1]
+kind = "digital-out"
+number = 9
+label = "general-purpose control output, register 0x1b bit 6"
+
+[pins.CT2]
+kind = "digital-out"
+number = 8
+label = "general-purpose control output, register 0x1b bit 7"
+
+[pins.D0]
+kind = "digital-in"
+number = 10
+label = "least significant data bit"
+
+[pins.D1]
+kind = "digital-in"
+number = 12
+
+[pins.D2]
+kind = "digital-in"
+number = 13
+
+[pins.D3]
+kind = "digital-in"
+number = 14
+
+[pins.D4]
+kind = "digital-in"
+number = 15
+
+[pins.D5]
+kind = "digital-in"
+number = 16
+
+[pins.D6]
+kind = "digital-in"
+number = 17
+
+[pins.D7]
+kind = "digital-in"
+number = 18
+label = "most significant data bit"
+
+[pins.GND]
+kind = "ground"
+number = 1
+repeat = 2
+label = "two ground pins"
+
+[pins.IC]
+kind = "digital-in"
+number = 3
+label = "initial clear, active low"
+
+[pins.IRQ]
+kind = "digital-out"
+number = 2
+label = "timer interrupt, open drain and active low"
+
+[pins.PHI1]
+kind = "digital-out"
+number = 23
+label = "DAC bit clock, half the master clock"
+
+[pins.RD]
+kind = "digital-in"
+number = 6
+label = "status read, active low"
+
+[pins.SH1]
+kind = "digital-out"
+number = 20
+label = "sample and hold for the right word, falls at the word boundary"
+
+[pins.SH2]
+kind = "digital-out"
+number = 19
+label = "sample and hold for the left word, falls at the end of the frame"
+
+[pins.SO]
+kind = "digital-out"
+number = 21
+label = "serial DAC data, least significant bit first"
+
+[pins.VDD]
+kind = "power"
+number = 22
+
+[pins.WR]
+kind = "digital-in"
+number = 5
+label = "write strobe, active low"
+
+[attrs.clock]
+type = "string"
+default = "3579545"
+# Master clock in hertz. The chip samples at clock / 64, so the arcade
+# standard 3.58 MHz gives 55 930 Hz.
+
+[simulation]
+backend = "builtin"
+engine = "ym2151"

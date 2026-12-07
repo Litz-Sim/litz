@@ -2,18 +2,13 @@
 id = "litz-ym3812"
 name = "YM3812 OPL2"
 version = "1.0.0"
-description = "Nine-channel two-operator FM synthesizer behind an 8-bit register bus"
+description = "Nine-channel two-operator FM synthesizer behind an 8-bit register bus and a serial DAC port"
 license = "MIT"
 
 [pins.A0]
 kind = "digital-in"
 number = 9
 label = "address latch when low, data register when high"
-
-[pins.AUDIO]
-kind = "digital-out"
-number = 14
-label = "mixed audio around a 1.65 V bias"
 
 [pins.CS]
 kind = "digital-in"
@@ -58,10 +53,25 @@ label = "most significant data bit"
 kind = "ground"
 number = 13
 
+[pins.MO]
+kind = "digital-out"
+number = 21
+label = "16-bit serial sample frame: pad bits, mantissa, exponent"
+
 [pins.RD]
 kind = "digital-in"
 number = 12
 label = "status read, active low"
+
+[pins.SH]
+kind = "digital-out"
+number = 20
+label = "frame latch, falls after the sixteenth bit"
+
+[pins.SY]
+kind = "digital-out"
+number = 23
+label = "serial bit clock, master clock / 4"
 
 [pins.VCC]
 kind = "power"

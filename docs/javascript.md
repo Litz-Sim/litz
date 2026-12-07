@@ -210,6 +210,42 @@ Returns the volts on one of a part's pins from the analog solve, which is what a
 
 Returns the amperes through a part's main element from the analog solve. For a resistor, and for a multimeter in either mode, positive current flows from the part's first pin to its second; for an LED it is the forward current. A part outside the netlist returns `null`.
 
+### `startAudioCapture(part?: string): void`
+
+Starts recording the board's 48 kHz audio graph at a speaker or output part. With no id, the first speaker is recorded, then the first part with a named audio output. A part with named left and right outputs records as interleaved stereo, which `audioChannels()` reports. A circuit with no audio path throws `LitzError`. Call it before advancing; `takeAudio()` drains everything recorded since the last call.
+
+### `audioSamples(): number`
+
+The samples waiting in the recorder, counting every channel. Multiply by `audioChannels()` for frames, and by two for the bytes `takeAudio()` will return.
+
+### `audioChannels(): number`
+
+One for mono, two for interleaved stereo. The count is fixed when capture starts.
+
+### `audioRate(): number`
+
+The recorded sample rate, 48 000 Hz.
+
+### `takeAudio(): Int16Array`
+
+Copies out and clears the recorded signed 16-bit PCM. Stereo recordings interleave left and right. An empty array means nothing was recorded since the last call.
+
+### `fidelityDeck(): string`
+
+Returns the circuit as a SPICE deck, built from the same netlist the analog solve uses, with the current drives, part positions, regulator folds and vendor bindings. A part bound with `bindVendorModel` appears as an `X` card, and its built-in element is left out of the deck. The text is ready for `litz spice` or any SPICE engine.
+
+### `fidelityOp(): { parts, nodes }`
+
+Runs the deck's operating point through the fidelity engine, which is Dune rather than the small analog solver. `parts` maps a part id to its solved pins and their volts; `nodes` maps deck node names to volts. A pin or node the engine did not solve is absent, never zero. Use this when a vendor model or a device the fast solver does not implement decides the answer.
+
+### `fidelityAc(options): { hz, magnitude }`
+
+Sweeps AC on the deck. `options.drive` and `options.probe` are `{ part, pin }`: a 1 V stimulus goes on the voltage source under the drive pin's net, and the magnitude is measured at the probe. The other options are `points` (64 by default), `startHz` (10), `stopHz` (1 MHz) and `sweep` (`"decade"`, `"octave"` or `"linear"`). A drive net with no voltage source throws.
+
+### `bindVendorModel(target, library, subcircuit, mapping, name?)`
+
+Binds a part to a subcircuit from a vendor library's text. `mapping` is an array of `[modelPin, partPin]` pairs in the order the subcircuit declares its pins, so a vendor's pin numbering does not have to match Litz's part. `name` labels the library in error messages and defaults to `<target>.lib`. An encrypted block, a missing subcircuit or a pin count that does not match throws `LitzError`. `unbindVendorModel(target)` removes the binding and returns whether one existed.
+
 ### `gpio(pin: number): Level | null`
 
 Returns the level the chip sees on one of its own pads, by GPIO number. The pin is converted to an unsigned 32-bit integer. A pad the chip does not have returns `null`.

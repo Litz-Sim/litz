@@ -547,6 +547,9 @@ pub(crate) struct Circuit {
     /// The flat board's endpoints, copied so a solved node can be reported on
     /// every pin and chip pad tied to it.
     nets: Vec<Vec<Endpoint>>,
+    /// The flat part that owns each element, in insertion order. Rails and
+    /// chip drivers have no owner.
+    element_parts: Vec<Option<u16>>,
     net_count: usize,
     part_ids: Vec<String>,
     pin_names: Vec<Vec<String>>,
@@ -558,6 +561,17 @@ impl Circuit {
     /// The netlist a transient run steps.
     pub(crate) fn netlist(&self) -> &Netlist {
         &self.netlist
+    }
+
+    /// The node that carries each flat net, or `None` when it floats.
+    pub(crate) fn node_of_net(&self) -> &[Option<usize>] {
+        &self.node_of_net
+    }
+
+    /// The part that owns each element, parallel to
+    /// [`Netlist::elements`]. `None` for rails and chip drivers.
+    pub(crate) fn element_parts(&self) -> &[Option<u16>] {
+        &self.element_parts
     }
 
     /// Solve the circuit's DC operating point.
@@ -886,7 +900,11 @@ pub(crate) fn build(
 
     let mut current_elements: Vec<(u16, ElementId)> = Vec::new();
     let mut leds = BTreeSet::new();
+    // Everything added before the models is a rail or a chip driver, which
+    // belongs to no part.
+    let mut element_parts: Vec<Option<u16>> = vec![None; netlist.len()];
     for model in &models {
+        let before = netlist.len();
         model.build(
             &mut netlist,
             &node_of_net,
@@ -895,12 +913,17 @@ pub(crate) fn build(
             &mut current_elements,
             &mut leds,
         )?;
+        element_parts.extend(std::iter::repeat_n(
+            Some(model.owner()),
+            netlist.len() - before,
+        ));
     }
 
     Ok(Circuit {
         netlist,
         node_of_net,
         nets: flat.nets.clone(),
+        element_parts,
         net_count,
         part_ids: flat.parts.iter().map(|part| part.id.clone()).collect(),
         pin_names: flat.parts.iter().map(|part| part.pins.clone()).collect(),
@@ -973,6 +996,7 @@ enum Model {
         color: String,
     },
     Potentiometer {
+        part: u16,
         end1: Option<usize>,
         wiper: Option<usize>,
         end3: Option<usize>,
@@ -990,6 +1014,17 @@ enum Model {
         p: Option<usize>,
         n: Option<usize>,
         volts: f64,
+    },
+    /// The YM3014B DAC: its audio output and its `RB` reference are both
+    /// ground-referred sources, the latter at half the supply for the buffer
+    /// an application puts between `RB` and `MP`.
+    Ym3014b {
+        part: u16,
+        out: Option<usize>,
+        rb: Option<usize>,
+        ground: Option<usize>,
+        out_volts: f64,
+        rb_volts: f64,
     },
     /// A three-terminal linear regulator: `volts` at `out` referred to
     /// `ground`, until its input is closer than `dropout`, at which point it
@@ -1063,6 +1098,7 @@ enum Model {
     /// An NTC or photoresistor module's output, as a divider between a
     /// reference rail and ground at the part's control fraction.
     SensorDivider {
+        part: u16,
         ao: Option<usize>,
         reference: Option<usize>,
         ground: Option<usize>,
@@ -1091,14 +1127,57 @@ enum Model {
         model: MosfetModel,
     },
     OpAmp {
+        part: u16,
         plus: Option<usize>,
         minus: Option<usize>,
         out: Option<usize>,
         model: OpAmpModel,
     },
+    /// A multi-channel package: each channel is an independent op-amp.
+    OpAmpBank {
+        part: u16,
+        channels: Vec<OpAmpChannel>,
+    },
+}
+
+/// One channel of a multi-channel op-amp package, with its terminals resolved
+/// to flat nets.
+struct OpAmpChannel {
+    plus: Option<usize>,
+    minus: Option<usize>,
+    out: Option<usize>,
+    model: OpAmpModel,
 }
 
 impl Model {
+    /// The flat part this model belongs to. It lets a fidelity deck
+    /// replace a part with a vendor subcircuit without guessing from
+    /// the element's shape.
+    fn owner(&self) -> u16 {
+        match *self {
+            Model::Resistor { part, .. }
+            | Model::Led { part, .. }
+            | Model::Potentiometer { part, .. }
+            | Model::Diode { part, .. }
+            | Model::VoltageSource { part, .. }
+            | Model::Ym3014b { part, .. }
+            | Model::Regulator { part, .. }
+            | Model::Converter { part, .. }
+            | Model::CurrentSource { part, .. }
+            | Model::Capacitor { part, .. }
+            | Model::Inductor { part, .. }
+            | Model::Crystal { part, .. }
+            | Model::Pushbutton { part, .. }
+            | Model::SlideSwitch { part, .. }
+            | Model::SensorDivider { part, .. }
+            | Model::Bjt { part, .. }
+            | Model::Pnp { part, .. }
+            | Model::Mosfet { part, .. }
+            | Model::OpAmp { part, .. }
+            | Model::OpAmpBank { part, .. } => part,
+        }
+    }
+
     /// Connectivity for deciding which components the solve can reference.
     fn union(&self, sets: &mut DisjointSet, transient: bool) {
         match self {
@@ -1134,6 +1213,16 @@ impl Model {
                 n: Some(n),
                 ..
             } => sets.union(*p, *n),
+            Model::Ym3014b {
+                out,
+                rb,
+                ground: Some(ground),
+                ..
+            } => {
+                for source in out.iter().chain(rb.iter()) {
+                    sets.union(*source, *ground);
+                }
+            }
             // A regulator holds its output against its own ground pin, drooped
             // or not: the reference is the same terminal either way.
             Model::Regulator {
@@ -1343,6 +1432,7 @@ impl Model {
                 end3,
                 total_ohms,
                 travel,
+                ..
             } => {
                 let Some(wiper) = node(*wiper) else {
                     return Ok(());
@@ -1403,6 +1493,33 @@ impl Model {
                         "source",
                     )?;
                     currents.push((*part, id));
+                }
+            }
+            Model::Ym3014b {
+                out,
+                rb,
+                ground,
+                out_volts,
+                rb_volts,
+                ..
+            } => {
+                if let Some(ground) = node(*ground) {
+                    for (source, volts, what) in [
+                        (*out, *out_volts, "DAC output"),
+                        (*rb, *rb_volts, "DAC reference"),
+                    ] {
+                        if let Some(source) = node(source) {
+                            add(
+                                netlist,
+                                Element::VoltageSource {
+                                    p: source,
+                                    n: ground,
+                                    volts,
+                                },
+                                what,
+                            )?;
+                        }
+                    }
                 }
             }
             Model::Regulator {
@@ -1664,6 +1781,7 @@ impl Model {
                 ground,
                 fraction,
                 total_ohms,
+                ..
             } => {
                 let (Some(ao), Some(reference), Some(ground)) =
                     (node(*ao), node(*reference), node(*ground))
@@ -1765,6 +1883,7 @@ impl Model {
                 minus,
                 out,
                 model,
+                ..
             } => {
                 if let (Some(plus), Some(minus), Some(out)) =
                     (node(*plus), node(*minus), node(*out))
@@ -1779,6 +1898,24 @@ impl Model {
                         },
                         "op-amp",
                     )?;
+                }
+            }
+            Model::OpAmpBank { channels, .. } => {
+                for channel in channels {
+                    if let (Some(plus), Some(minus), Some(out)) =
+                        (node(channel.plus), node(channel.minus), node(channel.out))
+                    {
+                        add(
+                            netlist,
+                            Element::OpAmp {
+                                plus,
+                                minus,
+                                out,
+                                model: channel.model,
+                            },
+                            "op-amp",
+                        )?;
+                    }
                 }
             }
         }
@@ -1805,6 +1942,54 @@ fn contact_ohms(closed: bool) -> f64 {
 struct Rails<'a> {
     global: &'a BTreeMap<Rail, usize>,
     v33: Option<usize>,
+}
+
+/// The voltage a net holds when it is one of the diagram's rails.
+fn rail_of_net(rails: &Rails<'_>, net: Option<usize>, config: &AnalogConfig) -> Option<f64> {
+    let net = net?;
+    rails
+        .global
+        .iter()
+        .find(|(_, candidate)| **candidate == net)
+        .map(|(rail, _)| rail_volts(*rail, config))
+        .or_else(|| (Some(net) == rails.v33).then_some(config.v33))
+}
+
+/// The op-amp model a part describes.
+///
+/// `supply` and `ground` are the solved rail voltages on its `VDD`/`VSS` pins
+/// when the diagram wires them to one of the board's rails. An explicit
+/// `rail_high`/`rail_low` attribute wins, then the wired rail, then the
+/// `supply` attribute, then the family default. Wired rails are what make a
+/// 3.3 V part clamp at 3.3 V even when its manifest ships a 5 V default.
+pub(crate) fn opamp_model(
+    part: &FlatPart,
+    config: &AnalogConfig,
+    supply: Option<f64>,
+    ground: Option<f64>,
+) -> OpAmpModel {
+    let attr = |name: &str| part.attrs.get(name).map(String::as_str);
+    let number = |name: &str| attr(name).and_then(|text| text.trim().parse::<f64>().ok());
+    let gain = number("gain").filter(|gain| *gain > 0.0).unwrap_or(1e5);
+    let rail_low = number("rail_low").or(ground).unwrap_or(0.0);
+    let default_high = match &part.engine {
+        Engine::Builtin(engine) if crate::mcp600x::is_engine(engine) => 5.0,
+        _ => config.v33,
+    };
+    let rail_high = number("rail_high")
+        .or(supply)
+        .or_else(|| number("supply"))
+        .unwrap_or(default_high);
+    let rail_high = if rail_high > rail_low {
+        rail_high
+    } else {
+        rail_low + 1.0
+    };
+    OpAmpModel {
+        gain,
+        rail_low,
+        rail_high,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1881,6 +2066,7 @@ fn part_model(
         }),
         "potentiometer" => {
             let total_ohms = attr("resistance")
+                .or_else(|| attr("max"))
                 .and_then(parse_resistance)
                 .unwrap_or(config.pot_ohms);
             let travel = match state() {
@@ -1888,6 +2074,7 @@ fn part_model(
                 _ => attr("value").map_or(0.5, parse_percent),
             };
             Some(Model::Potentiometer {
+                part: index,
                 end1: net(pin(&["1"])),
                 wiper: net(pin(&["2", "W", "wiper"])),
                 end3: net(pin(&["3"])),
@@ -2037,7 +2224,22 @@ fn part_model(
                 volts,
             })
         }
-        "signal-generator" | "microphone" | "sn76489" | "ym3812" => {
+        "ym3014b" => {
+            let part = parts.get(index as usize)?;
+            let out_pin = pin(&["OUT"])?;
+            let rb_pin = pin(&["RB"]);
+            Some(Model::Ym3014b {
+                part: index,
+                out: net(Some(out_pin)),
+                rb: rb_pin.and_then(|pin| net(Some(pin))),
+                ground: net(pin(&["GND"])),
+                out_volts: part.analog(PinId(out_pin)).map_or(0.0, f64::from),
+                rb_volts: rb_pin
+                    .and_then(|pin| part.analog(PinId(pin)))
+                    .map_or(0.0, f64::from),
+            })
+        }
+        "signal-generator" | "microphone" | "sn76489" => {
             // The engine owns the waveform; the source's value is whatever it
             // reports on OUT at the current phase. A pin that reports no
             // voltage contributes no source to the solve.
@@ -2140,6 +2342,7 @@ fn part_model(
                 }
             };
             Some(Model::SensorDivider {
+                part: index,
                 ao: net(pin(&["AO"])),
                 reference: net(pin(&["VCC", "V+", "Vdd", "VDD"])).or(rails.v33),
                 ground: net(pin(&["GND", "G"])).or_else(|| rail_net(rails.global, Rail::Gnd)),
@@ -2155,6 +2358,7 @@ fn part_model(
                     .map_or(0.5, |light| (light / 1000.0).clamp(0.0, 1.0)),
             };
             Some(Model::SensorDivider {
+                part: index,
                 ao: net(pin(&["AO"])),
                 reference: net(pin(&["VCC", "V+", "Vdd", "VDD"])).or(rails.v33),
                 ground: net(pin(&["GND", "G"])).or_else(|| rail_net(rails.global, Rail::Gnd)),
@@ -2232,24 +2436,33 @@ fn part_model(
             })
         }
         "opamp" | "op-amp" => {
-            let gain = attr("gain")
-                .and_then(|text| text.trim().parse::<f64>().ok())
-                .unwrap_or(1e5);
-            let rail_low = attr("rail_low")
-                .and_then(|text| text.trim().parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let rail_high = attr("rail_high")
-                .and_then(|text| text.trim().parse::<f64>().ok())
-                .unwrap_or(config.v33);
+            let supply = rail_of_net(rails, net(pin(&["V+", "VDD", "VCC", "VS+"])), config);
+            let ground = rail_of_net(rails, net(pin(&["V-", "VSS", "VEE", "GND"])), config);
             Some(Model::OpAmp {
+                part: index,
                 plus: net(pin(&["+", "plus", "IN+", "INP", "P"])),
                 minus: net(pin(&["-", "minus", "IN-", "INN", "N"])),
                 out: net(pin(&["OUT", "out", "O"])),
-                model: OpAmpModel {
-                    gain,
-                    rail_low,
-                    rail_high,
-                },
+                model: opamp_model(part, config, supply, ground),
+            })
+        }
+        engine if crate::mcp600x::is_engine(engine) => {
+            let channels = crate::mcp600x::channels(part)?;
+            let supply = rail_of_net(rails, net(pin(&["VDD", "V+", "VCC"])), config);
+            let ground = rail_of_net(rails, net(pin(&["VSS", "V-", "VEE", "GND"])), config);
+            let model = opamp_model(part, config, supply, ground);
+            let channels: Vec<OpAmpChannel> = channels
+                .into_iter()
+                .map(|channel| OpAmpChannel {
+                    plus: net(Some(channel.plus)),
+                    minus: net(Some(channel.minus)),
+                    out: net(Some(channel.out)),
+                    model,
+                })
+                .collect();
+            Some(Model::OpAmpBank {
+                part: index,
+                channels,
             })
         }
         _ => None,
@@ -2463,7 +2676,7 @@ fn parse_volts(text: &str) -> Option<f64> {
 }
 
 /// The catalog writes a potentiometer's initial position as 0–100 percent.
-fn parse_percent(text: &str) -> f64 {
+pub(crate) fn parse_percent(text: &str) -> f64 {
     text.trim()
         .parse::<f64>()
         .map_or(0.5, |percent| (percent / 100.0).clamp(0.0, 1.0))

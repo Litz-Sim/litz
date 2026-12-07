@@ -23,6 +23,11 @@ default = "0"
 type = "string"
 default = "30"
 
+[attrs.resistance]
+type = "string"
+default = "10k"
+# End-to-end track resistance, the potentiometer's maximum.
+
 [simulation]
 backend = "builtin"
 engine = "slide-potentiometer"

@@ -21,7 +21,8 @@ Litz is a Rust workspace before it is a CLI or a JavaScript package. The same cr
 | `litz-mcu-wit`, `litz-part-wit` | The WIT contracts (`litz:mcu@0.2.0`, `litz:part@0.2.0`) and the component bindings they generate. |
 | `litz-part-sdk` | The guest SDK: bindings, `Guest`, `export!` and the host helpers for a `litz:part` component. |
 | `litz-net`, `litz-ble`, `litz-radio` | The Wi-Fi/802.11 network, Bluetooth and packet-radio models the board attaches to its parts. |
-| `litz-analog` | The analog solver: nodes, devices, DC and transient solves, the AC sweep. |
+| `litz-analog` | The fast analog solver: nodes, devices, DC and transient solves, the AC sweep. |
+| `litz-spice` | The fidelity engine: Dune-backed SPICE decks, PSpice normalization, vendor `.lib` parsing and subcircuit binding. |
 | `litz-fixture` | Hand-assembled firmware images (and the `stage2` writer) the tests and example projects boot. |
 | `litz-editor`, `litz-project` | Document editing over `diagram.json`, and the project format (`litz.toml`, `litz.lock`). |
 | `litz` | The umbrella: `litz::core`, `litz::mcu`, `litz::esp`, `litz::diagram` and `litz::catalog` as re-exports. |
@@ -175,6 +176,34 @@ A `Channel` holds the probe, one `Series` (level changes, not samples, plus the 
 
 With `BootOptions { analog: true, .. }` or `[sim] analog = true`, `Board` solves the circuit's node voltages alongside the digital levels. `analog_solve()` returns the current solution, `node_voltage(part, pin)` and `node_voltage_gpio(gpio)` read one node, and `analog_advance(to_ns)` steps the solver. An ADC in the chip reads the solved voltage on its channel instead of a digital level. The solver's timestep and options are in `AnalogConfig`.
 
+### SPICE fidelity
+
+`litz-analog` is the fast, deterministic solver. When a circuit needs a vendor device model or a full SPICE analysis, `litz-spice` translates the same circuit into a Dune-backed deck. `Board::fidelity_deck()` builds it from the current drives, part positions and regulator folds; `fidelity_op()` runs the operating point. A part can be bound to a vendor subcircuit with `set_vendor_model`; the built-in element is left out of the deck so the two never drive the same pins. `fidelity_node_voltage` reads one pin from the operating point, and `fidelity_ac` sweeps the net under a pin with a 1 V stimulus.
+
+```rust
+use litz_spice::{ModelLibrary, VendorModel};
+
+let library = ModelLibrary::from_text("opa1641.lib", std::fs::read_to_string("opa1641.lib")?)?;
+let model = VendorModel::new(
+    "u1",
+    library,
+    "OPA1641",
+    &[
+        ("IN+".into(), "+".into()),
+        ("IN-".into(), "-".into()),
+        ("VCC".into(), "V+".into()),
+        ("VEE".into(), "V-".into()),
+        ("OUT".into(), "OUT".into()),
+    ],
+)?;
+board.set_vendor_model(model);
+
+let (deck, op) = board.fidelity_op()?;
+let out = deck.pin_voltage(board.flat(), &op, "u1", "OUT");
+```
+
+`SpiceDeck::from_text` reads a deck directly and exposes `op`, `ac`, `tran`, `dc`, `pz`, `noise`, `sens` and `disto`; `ModelLibrary::from_text` inventories a vendor library and reports an encrypted block with its line. The PSpice front end lowers `E/G VALUE`, `E/G TABLE`, `E/G POLY`, `AKO:` models, `VSWITCH`/`ISWITCH`, `^`, `&` and `|`; `LAPLACE`, `ddt` and `idt` are reported as unsupported rather than silently dropped. `FidelityDeck::ac_at(net, ...)` runs an AC sweep with a 1 V stimulus on one board net.
+
 ## Custom parts
 
 A native part implements `litz_core::Part`: it sees pin levels and time, never chip registers.
@@ -243,7 +272,7 @@ The manifest's `abi` field selects the contract; a 0.1 module stays loadable. Ev
 - Xtensa execution (classic ESP32 and ESP32-S3) needs a host JIT and is not compiled into the zero-import browser module. The RISC-V ESP parts (C3, C6, P4, S31), the AVR parts, the RP2040, the RP2350, the STC89C52RC and the CH32V003 are.
 - `litz-mcu-wasm` and `litz-part-wasm` are native only: a browser has no wasmtime. On wasm32 the JavaScript host instantiates a jco-transpiled component and `litz-board::host::HostChip`/`HostPart` forward the calls through `litz_host`.
 
-The analog solver, the SD model and the displays are available on both sides because the board and its parts compile on both targets.
+The analog solver, the SD model and the displays are available on both sides because the board and its parts compile on both targets. Some sound chips are C++ through `cxx`, including every `ymfm` and most `chipstream` cores. The wasm build compiles them against the libc++ sysroot that `ymfm-sys` carries, using the wrappers in `tools/wasm`; on macOS that needs clang and the `llvm-tools` rustup component, because the system `ar` cannot archive wasm objects. Native builds use the host C++ toolchain and need neither.
 
 ## Determinism
 

@@ -1,0 +1,132 @@
+[part]
+id = "litz-scc-plus"
+name = "K052539 SCC+"
+version = "1.0.0"
+description = "Five-channel Konami wavetable sound chip, each channel with its own waveform"
+license = "MIT"
+
+[pins.A0]
+kind = "digital-in"
+number = 20
+label = "least significant register address bit"
+
+[pins.A1]
+kind = "digital-in"
+number = 19
+
+[pins.A2]
+kind = "digital-in"
+number = 18
+
+[pins.A3]
+kind = "digital-in"
+number = 17
+
+[pins.A4]
+kind = "digital-in"
+number = 16
+
+[pins.A5]
+kind = "digital-in"
+number = 15
+
+[pins.A6]
+kind = "digital-in"
+number = 14
+
+[pins.A7]
+kind = "digital-in"
+number = 13
+label = "most significant register address bit"
+
+[pins.A8]
+kind = "digital-in"
+number = 30
+label = "high selects the second waveform bank and writes all five channels"
+
+[pins.AUDIO]
+kind = "passive"
+number = 49
+label = "summed analog output, the resistor ladder reduced to one pin"
+
+[pins.CLK]
+kind = "digital-in"
+number = 9
+label = "bus clock, nominally 3.58 MHz"
+
+[pins.CS]
+kind = "digital-in"
+number = 10
+label = "chip select, active low"
+
+[pins.D0]
+kind = "digital-in"
+number = 21
+label = "least significant data bit"
+
+[pins.D1]
+kind = "digital-in"
+number = 22
+
+[pins.D2]
+kind = "digital-in"
+number = 23
+
+[pins.D3]
+kind = "digital-in"
+number = 25
+
+[pins.D4]
+kind = "digital-in"
+number = 26
+
+[pins.D5]
+kind = "digital-in"
+number = 27
+
+[pins.D6]
+kind = "digital-in"
+number = 28
+
+[pins.D7]
+kind = "digital-in"
+number = 29
+label = "most significant data bit"
+
+[pins.GND]
+kind = "ground"
+number = 24
+
+[pins.RD]
+kind = "digital-in"
+number = 11
+label = "read strobe, active low; waveform RAM is readable"
+
+[pins.RESET]
+kind = "digital-in"
+number = 42
+label = "reset, active low"
+
+[pins.VDD]
+kind = "power"
+number = 48
+
+[pins.WR]
+kind = "digital-in"
+number = 12
+label = "write strobe, active low"
+
+[attrs.clock]
+type = "string"
+default = "3579545"
+# Bus clock in hertz. A channel steps 32 waveform entries every
+# clock / (frequency + 1) ticks, so the register gives a note directly.
+
+[attrs.supply]
+type = "string"
+default = "5"
+# The supply the analog output is referenced to.
+
+[simulation]
+backend = "builtin"
+engine = "k052539"

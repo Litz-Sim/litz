@@ -1,0 +1,47 @@
+[part]
+id = "litz-mcp6001"
+name = "MCP6001"
+version = "1.0.0"
+description = "Rail-to-rail single op-amp, 1.8-6.0 V, 1 MHz"
+license = "MIT"
+
+# SOT-23-5, datasheet pin order.
+
+[pins.VOUT]
+kind = "analog-out"
+number = 1
+label = "amplifier output"
+
+[pins.VSS]
+kind = "ground"
+number = 2
+label = "negative supply, usually ground"
+
+[pins."VIN+"]
+kind = "analog-in"
+number = 3
+label = "non-inverting input"
+
+[pins."VIN-"]
+kind = "analog-in"
+number = 4
+label = "inverting input"
+
+[pins.VDD]
+kind = "power"
+number = 5
+label = "positive supply, 1.8 V through 6.0 V"
+
+[attrs.gain]
+type = "float"
+default = 316000.0
+# Open-loop gain, about 110 dB. A feedback network sets the closed-loop gain.
+
+[attrs.supply]
+type = "string"
+default = "5"
+# Output rails in volts when VDD is not wired to one of the board's rails.
+
+[simulation]
+backend = "builtin"
+engine = "mcp6001"

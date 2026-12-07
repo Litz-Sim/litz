@@ -1466,3 +1466,77 @@ fn a_microphone_sources_the_adc() {
     );
     assert_eq!(board.state("mic"), Some(PartState::None));
 }
+
+/// The potentiometer's `resistance` is its end-to-end maximum, so it loads a
+/// series resistor by the value the diagram chose.
+#[test]
+fn a_potentiometer_maximum_resistance_loads_its_source() {
+    let build = |resistance: &str| {
+        let pot = format!(
+            r#"{{"id":"pot1","type":"litz-potentiometer","attrs":{{"value":"0","resistance":"{resistance}"}}}}"#
+        );
+        let mut board = board(
+            &[
+                BOARD,
+                r#"{"id":"r1","type":"litz-resistor","attrs":{"value":"1k"}}"#,
+                &pot,
+            ],
+            &[
+                r#"["esp:3V3","r1:1","",[]]"#,
+                r#"["r1:2","pot1:1","",[]]"#,
+                r#"["pot1:2","esp:GPIO0","",[]]"#,
+                r#"["pot1:3","esp:GND.1","",[]]"#,
+            ],
+        );
+        board.set_analog(true);
+        board
+    };
+
+    let low = adc(&build("1k"), 0).expect("the wiper reaches the ADC");
+    assert!((low - 1.65).abs() < 0.02, "1 kΩ track read {low} V");
+    let high = adc(&build("10k"), 0).expect("the wiper reaches the ADC");
+    assert!((high - 3.0).abs() < 0.05, "10 kΩ track read {high} V");
+}
+
+/// The MCP600x packages are banks of the same op-amp model: each channel
+/// follows its own input, and the second channel of a dual part solves as
+/// independently as the first.
+#[test]
+fn an_mcp6002_has_two_working_followers() {
+    let mut board = board(
+        &[
+            BOARD,
+            r#"{"id":"u1","type":"litz-mcp6002","attrs":{}}"#,
+            r#"{"id":"a1","type":"litz-resistor","attrs":{"value":"10k"}}"#,
+            r#"{"id":"a2","type":"litz-resistor","attrs":{"value":"10k"}}"#,
+            r#"{"id":"b1","type":"litz-resistor","attrs":{"value":"10k"}}"#,
+            r#"{"id":"b2","type":"litz-resistor","attrs":{"value":"10k"}}"#,
+            r#"{"id":"la","type":"litz-resistor","attrs":{"value":"10k"}}"#,
+            r#"{"id":"lb","type":"litz-resistor","attrs":{"value":"10k"}}"#,
+        ],
+        &[
+            r#"["esp:3V3","a1:1","",[]]"#,
+            r#"["a1:2","u1:VINA+","",[]]"#,
+            r#"["u1:VINA+","a2:1","",[]]"#,
+            r#"["a2:2","esp:GND.1","",[]]"#,
+            r#"["u1:VOUTA","u1:VINA-","",[]]"#,
+            r#"["u1:VOUTA","la:1","",[]]"#,
+            r#"["la:2","esp:GND.1","",[]]"#,
+            r#"["esp:3V3","b1:1","",[]]"#,
+            r#"["b1:2","u1:VINB+","",[]]"#,
+            r#"["u1:VINB+","b2:1","",[]]"#,
+            r#"["b2:2","esp:GND.1","",[]]"#,
+            r#"["u1:VOUTB","u1:VINB-","",[]]"#,
+            r#"["u1:VOUTB","lb:1","",[]]"#,
+            r#"["lb:2","esp:GND.1","",[]]"#,
+            r#"["esp:3V3","u1:VDD","",[]]"#,
+            r#"["u1:VSS","esp:GND.1","",[]]"#,
+        ],
+    );
+    board.set_analog(true);
+    let solution = board.analog_solve().expect("the dual op-amp solves");
+    let a = solution.node_voltage("u1", "VOUTA").expect("A is solved");
+    let b = solution.node_voltage("u1", "VOUTB").expect("B is solved");
+    assert!((a - 1.65).abs() < 1e-3, "channel A followed {a} V");
+    assert!((b - 1.65).abs() < 1e-3, "channel B followed {b} V");
+}

@@ -41,7 +41,7 @@ fn board() -> Board {
 /// A millisecond at a time keeps the event loop under its round cap while the
 /// generator's 32 steps per period still land in order.
 fn run(board: &mut Board, millis: u64) {
-    let mut now = 0;
+    let mut now = board.now();
     for _ in 0..millis {
         now += 1_000_000;
         board.advance_to(now);
@@ -87,7 +87,7 @@ fn the_recorder_writes_the_waveform_as_a_16_bit_mono_wav() {
     let peak = samples.iter().map(|sample| sample.abs()).max().unwrap_or(0);
     assert!(peak > 1_000, "the capture carries the tone, peak {peak}");
 
-    let bytes = audio::wav_bytes(&samples, board.audio_rate());
+    let bytes = audio::wav_bytes(&samples, board.audio_rate(), 1);
     assert_eq!(&bytes[0..4], b"RIFF");
     assert_eq!(&bytes[8..12], b"WAVE");
     assert_eq!(&bytes[12..16], b"fmt ");
@@ -314,6 +314,9 @@ fn every_audio_part_manifest_builds_a_board() {
         "litz-lm1875",
         "litz-max98357a",
         "litz-i2s-dac",
+        "litz-mcp6001",
+        "litz-mcp6002",
+        "litz-mcp6004",
     ] {
         let connections = if type_key == "litz-tpa2016" {
             // The TPA2016 answers on I2C as well as playing audio, so its
@@ -340,4 +343,137 @@ fn the_analog_solve_ignores_an_amplifier_it_does_not_model() {
     run(&mut board, 50);
     assert_eq!(board.audio_rate(), 48_000);
     assert!(board.analog_solve().is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Mixers, followers and volume controls
+
+fn audio_board(parts: &[&str], connections: &[&str]) -> Board {
+    let json = [
+        r#"{"version":1,"parts":["#,
+        &parts.join(","),
+        r#"],"connections":["#,
+        &connections.join(","),
+        r#"]}"#,
+    ]
+    .concat();
+    let circuit = Circuit::from_json(&json).unwrap();
+    let flat = FlatBoard::build(&circuit, &Registry::builtin()).expect("the diagram flattens");
+    Board::new(flat).expect("the board builds")
+}
+
+fn captured_peak(samples: &[i16]) -> i32 {
+    // The 5 Hz capture blocker is still settling in a short run. Remove the
+    // window's mean as well, so the peak is the tone's own swing.
+    let skip = samples.len().saturating_sub(960);
+    let window = &samples[skip..];
+    if window.is_empty() {
+        return 0;
+    }
+    let mean = window.iter().map(|sample| f64::from(*sample)).sum::<f64>() / window.len() as f64;
+    window
+        .iter()
+        .map(|sample| (f64::from(*sample) - mean).abs())
+        .fold(0.0, f64::max) as i32
+}
+
+/// Two signal generators, each through a 10 kΩ input resistor into the
+/// inverting input of an MCP6001, with 10 kΩ of feedback and the non-inverting
+/// input biased at 1.65 V. The output is the sum of the two inputs around that
+/// bias.
+fn mixer(second: bool) -> Board {
+    let gen2 = r#"{"id":"gen2","type":"litz-signal-generator","attrs":{"wave":"sine","frequency":"660","amplitude":"0.4","offset":"1.65"}},"#;
+    let rin2 = r#"{"id":"rin2","type":"litz-resistor","attrs":{"value":"10k"}},"#;
+    let wire2 =
+        r#"["gen2:OUT","rin2:1","",[]],["rin2:2","u1:VIN-","",[]],["gen2:GND","esp:GND.1","",[]],"#;
+    let json = [
+        r#"{"version":1,"parts":["#,
+        BOARD,
+        r#","#,
+        r#"{"id":"gen1","type":"litz-signal-generator","attrs":{"wave":"sine","frequency":"440","amplitude":"0.4","offset":"1.65"}},"#,
+        if second { gen2 } else { "" },
+        r#"{"id":"rin1","type":"litz-resistor","attrs":{"value":"10k"}},"#,
+        if second { rin2 } else { "" },
+        r#"{"id":"rf","type":"litz-resistor","attrs":{"value":"10k"}},"#,
+        r#"{"id":"bias1","type":"litz-resistor","attrs":{"value":"10k"}},"#,
+        r#"{"id":"bias2","type":"litz-resistor","attrs":{"value":"10k"}},"#,
+        r#"{"id":"u1","type":"litz-mcp6001","attrs":{}}"#,
+        r#"],"connections":["#,
+        r#"["gen1:GND","esp:GND.1","",[]],"#,
+        if second { wire2 } else { "" },
+        r#"["gen1:OUT","rin1:1","",[]],"#,
+        r#"["rin1:2","u1:VIN-","",[]],"#,
+        r#"["u1:VIN-","rf:1","",[]],"#,
+        r#"["rf:2","u1:VOUT","",[]],"#,
+        r#"["esp:3V3","bias1:1","",[]],"#,
+        r#"["bias1:2","u1:VIN+","",[]],"#,
+        r#"["u1:VIN+","bias2:1","",[]],"#,
+        r#"["bias2:2","esp:GND.1","",[]],"#,
+        r#"["esp:3V3","u1:VDD","",[]],"#,
+        r#"["u1:VSS","esp:GND.1","",[]]"#,
+        r#"]}"#,
+    ]
+    .concat();
+    let circuit = Circuit::from_json(&json).unwrap();
+    let flat = FlatBoard::build(&circuit, &Registry::builtin()).expect("the diagram flattens");
+    Board::new(flat).expect("the board builds")
+}
+
+#[test]
+fn an_mcp6001_sums_two_inputs_through_their_resistors() {
+    let mut one = mixer(false);
+    one.start_audio_capture(Some("u1"))
+        .expect("the op-amp output is a capture target");
+    run(&mut one, 100);
+    let one_peak = captured_peak(&one.take_audio().expect("a capture was running"));
+    assert!(one_peak > 900, "one input peaked at {one_peak}");
+
+    let mut two = mixer(true);
+    two.start_audio_capture(Some("u1"))
+        .expect("the op-amp output is a capture target");
+    run(&mut two, 100);
+    let two_peak = captured_peak(&two.take_audio().expect("a capture was running"));
+    assert!(
+        two_peak > one_peak * 3 / 2,
+        "the second input only took the peak from {one_peak} to {two_peak}"
+    );
+    // 0.4 V of swing around 1.65 V is 0.08 of the 5 V capture scale.
+    assert!(
+        (1_800..=3_200).contains(&two_peak),
+        "the summed output peaked at {two_peak}"
+    );
+}
+
+#[test]
+fn an_audio_potentiometer_at_half_travel_halves_the_signal() {
+    let parts = [
+        BOARD,
+        r#"{"id":"gen","type":"litz-signal-generator","attrs":{"wave":"sine","frequency":"440","amplitude":"0.4","offset":"1.65"}}"#,
+        r#"{"id":"vol","type":"litz-audio-potentiometer","attrs":{"value":"0","resistance":"10k"}}"#,
+        r#"{"id":"u1","type":"litz-mcp6001","attrs":{}}"#,
+    ];
+    let connections = [
+        r#"["gen:GND","esp:GND.1","",[]]"#,
+        r#"["gen:OUT","vol:1","",[]]"#,
+        r#"["vol:2","u1:VIN+","",[]]"#,
+        r#"["vol:3","esp:GND.1","",[]]"#,
+        r#"["u1:VOUT","u1:VIN-","",[]]"#,
+        r#"["esp:3V3","u1:VDD","",[]]"#,
+        r#"["u1:VSS","esp:GND.1","",[]]"#,
+    ];
+    let mut board = audio_board(&parts, &connections);
+    board
+        .start_audio_capture(Some("u1"))
+        .expect("the follower output is a capture target");
+    run(&mut board, 100);
+    let full = captured_peak(&board.take_audio().expect("a capture was running"));
+    assert!(full > 1_000, "full travel peaked at {full}");
+
+    assert!(board.set_control("vol", 500, 100_000_000));
+    run(&mut board, 100);
+    let half = captured_peak(&board.take_audio().expect("a capture was running"));
+    assert!(
+        (half - full / 2).abs() < full / 5,
+        "half travel peaked at {half}, full travel at {full}"
+    );
 }

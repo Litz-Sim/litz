@@ -1,0 +1,55 @@
+[part]
+id = "litz-ym3014b"
+name = "YM3014B DAC"
+version = "1.0.0"
+description = "Serial-input floating-point DAC, the analog half of the OPL2 pair"
+license = "MIT"
+
+[pins.CLOCK]
+kind = "digital-in"
+number = 5
+label = "serial clock, one bit shifted on each rising edge"
+
+[pins.GND]
+kind = "ground"
+number = 6
+
+[pins.LOAD]
+kind = "digital-in"
+number = 3
+label = "latches the word on its trailing edge"
+
+[pins.MP]
+kind = "passive"
+number = 8
+label = "output reference, normally half the supply through a buffer"
+
+[pins.OUT]
+kind = "passive"
+number = 2
+label = "analog output around MP"
+
+[pins.RB]
+kind = "passive"
+number = 7
+label = "internal half-supply reference, needs an external buffer"
+
+[pins.SD]
+kind = "digital-in"
+number = 4
+label = "serial data"
+
+[pins.VDD]
+kind = "power"
+number = 1
+
+[attrs.supply]
+type = "string"
+default = "5"
+# The supply the output swing is referenced to. Keep it equal to the voltage
+# wired to VDD; the analog model uses it for the quarter-supply scale and the
+# half-supply RB reference.
+
+[simulation]
+backend = "builtin"
+engine = "ym3014b"

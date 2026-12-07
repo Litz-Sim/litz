@@ -320,6 +320,35 @@ export interface ScopeDocument {
   decodes: DecodeRecord[];
 }
 
+export interface FidelityPoint {
+  /** Diagram id of the part. */
+  part: string;
+  /** Pin name on that part. */
+  pin: string;
+}
+
+export interface FidelityAcOptions {
+  /** Where the 1 V stimulus is applied; its net needs a voltage source. */
+  drive: FidelityPoint;
+  /** Where the magnitude is measured. */
+  probe: FidelityPoint;
+  /** Points in the sweep; 64 by default. */
+  points?: number;
+  /** First frequency in hertz; 10 by default. */
+  startHz?: number;
+  /** Last frequency in hertz; 1 MHz by default. */
+  stopHz?: number;
+  /** Sweep spacing; `decade` by default. */
+  sweep?: "decade" | "octave" | "linear";
+}
+
+export interface FidelityAc {
+  /** The sweep's frequency points in hertz. */
+  hz: number[];
+  /** The voltage magnitude at the driven pin, one per frequency. */
+  magnitude: number[];
+}
+
 export interface AdvanceOptions {
   /** Steps per inner `run` call. */
   chunkSteps?: number;
@@ -391,6 +420,56 @@ export declare class Session {
    * Positive current flows from the part's first pin to its second.
    */
   partCurrent(id: string): number | null;
+
+  /**
+   * Start recording the board's audio graph. `part` names the speaker or
+   * output; omit it to record the first one. Throws when the circuit has no
+   * audio path.
+   */
+  startAudioCapture(part?: string | null): void;
+  /** Recorded samples waiting for the host, counting every channel. */
+  audioSamples(): number;
+  /** One for mono, two for interleaved stereo. */
+  audioChannels(): number;
+  /** The recorded sample rate, in hertz. */
+  audioRate(): number;
+  /**
+   * Copy out and clear the recorded signed 16-bit PCM. Stereo recordings
+   * interleave left and right.
+   */
+  takeAudio(): Int16Array;
+
+  /**
+   * The SPICE deck for the current circuit, built from the same netlist
+   * the analog view solves. Vendor subcircuits bound to a part are
+   * included with their `X` card.
+   */
+  fidelityDeck(): string;
+  /**
+   * The fidelity engine's operating point. `parts` maps a part id to its
+   * solved pins in volts; `nodes` maps deck node names to volts. Unsolved
+   * pins and nodes are absent.
+   */
+  fidelityOp(): { parts: Record<string, Record<string, number>>; nodes: Record<string, number> };
+  /**
+   * One AC sweep on the fidelity deck. A 1 V stimulus drives
+   * `options.drive`'s voltage source; the magnitude is measured at
+   * `options.probe`.
+   */
+  fidelityAc(options: FidelityAcOptions): FidelityAc;
+  /**
+   * Bind a part to a vendor subcircuit. `mapping` is `[modelPin, partPin]`
+   * pairs in the subcircuit's pin order.
+   */
+  bindVendorModel(
+    target: string,
+    library: string,
+    subcircuit: string,
+    mapping: Array<[string, string]>,
+    name?: string,
+  ): void;
+  /** Drop a part's vendor binding; true when one was bound. */
+  unbindVendorModel(target: string): boolean;
   /** The level the chip sees on its own pad, by GPIO number. */
   gpio(pin: number): Level | null;
   /** The level one board sees on one of its own pads. */

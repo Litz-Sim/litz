@@ -166,10 +166,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # The package's prepublish build compiles the wasm module, so this job
-      # needs the same target the local build uses.
+      # needs the same target and wasm archiver the local build uses.
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: llvm-tools
       - uses: actions/setup-node@v4
         with:
           node-version: 22

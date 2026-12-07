@@ -107,6 +107,15 @@ impl Transient {
         self.netlist.set_voltage(id, volts)
     }
 
+    /// Replaces the value of a resistor between steps.
+    ///
+    /// This is the potentiometer case: the wiper is two resistors, and moving
+    /// it mid-run changes their values without disturbing the capacitor and
+    /// inductor state the transient carries.
+    pub fn set_resistance(&mut self, id: ElementId, ohms: f64) -> Result<(), Error> {
+        self.netlist.set_resistance(id, ohms)
+    }
+
     /// Simulation time at the end of the last step, in seconds.
     pub fn time(&self) -> f64 {
         self.time

@@ -7,3 +7,13 @@
 # instead of drawing entropy from the page.
 [target.wasm32-unknown-unknown]
 rustflags = ['--cfg', 'getrandom_backend="custom"']
+
+# The FM and arcade sound cores are C++ through `cxx`, and neither wasm32 nor
+# `cxx`'s own build script brings a libc++ sysroot. `ymfm-sys` vendors one, so
+# every wasm C++ compile goes through wrappers in `tools/wasm` that point at
+# it and archive with LLVM's tool. Only the wasm target uses these variables;
+# native builds keep the host compiler and archiver.
+[env]
+CXX_wasm32-unknown-unknown = { value = "tools/wasm/clang++", relative = true }
+AR_wasm32-unknown-unknown = { value = "tools/wasm/llvm-ar", relative = true }
+RANLIB_wasm32-unknown-unknown = { value = "tools/wasm/llvm-ranlib", relative = true }

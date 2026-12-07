@@ -1,0 +1,92 @@
+[part]
+id = "litz-mcp6004"
+name = "MCP6004"
+version = "1.0.0"
+description = "Rail-to-rail quad op-amp, 1.8-6.0 V, 1 MHz"
+license = "MIT"
+
+# 14-pin package, datasheet pin order. A through D are independent amplifiers.
+
+[pins.VOUTA]
+kind = "analog-out"
+number = 1
+label = "amplifier A output"
+
+[pins."VINA-"]
+kind = "analog-in"
+number = 2
+label = "amplifier A inverting input"
+
+[pins."VINA+"]
+kind = "analog-in"
+number = 3
+label = "amplifier A non-inverting input"
+
+[pins.VDD]
+kind = "power"
+number = 4
+label = "positive supply, 1.8 V through 6.0 V"
+
+[pins."VINB+"]
+kind = "analog-in"
+number = 5
+label = "amplifier B non-inverting input"
+
+[pins."VINB-"]
+kind = "analog-in"
+number = 6
+label = "amplifier B inverting input"
+
+[pins.VOUTB]
+kind = "analog-out"
+number = 7
+label = "amplifier B output"
+
+[pins.VOUTC]
+kind = "analog-out"
+number = 8
+label = "amplifier C output"
+
+[pins."VINC-"]
+kind = "analog-in"
+number = 9
+label = "amplifier C inverting input"
+
+[pins."VINC+"]
+kind = "analog-in"
+number = 10
+label = "amplifier C non-inverting input"
+
+[pins.VSS]
+kind = "ground"
+number = 11
+label = "negative supply, usually ground"
+
+[pins."VIND+"]
+kind = "analog-in"
+number = 12
+label = "amplifier D non-inverting input"
+
+[pins."VIND-"]
+kind = "analog-in"
+number = 13
+label = "amplifier D inverting input"
+
+[pins.VOUTD]
+kind = "analog-out"
+number = 14
+label = "amplifier D output"
+
+[attrs.gain]
+type = "float"
+default = 316000.0
+# Open-loop gain, about 110 dB, shared by all four amplifiers.
+
+[attrs.supply]
+type = "string"
+default = "5"
+# Output rails in volts when VDD is not wired to one of the board's rails.
+
+[simulation]
+backend = "builtin"
+engine = "mcp6004"

@@ -48,6 +48,7 @@ litz-project = { version = "0.14", path = "crates/litz-project" }
 litz-radio = { version = "0.14", path = "crates/litz-radio" }
 litz-rp = { version = "0.14", path = "crates/litz-rp" }
 litz-rp2350 = { version = "0.14", path = "crates/litz-rp2350" }
+litz-spice = { version = "0.14", path = "crates/litz-spice" }
 litz-wasm = { version = "0.14", path = "crates/litz-wasm" }
 
 # The wasm module is downloaded by every visitor of the browser simulator, so

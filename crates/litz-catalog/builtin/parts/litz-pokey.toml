@@ -1,0 +1,182 @@
+[part]
+id = "litz-pokey"
+name = "Atari POKEY"
+version = "1.0.0"
+description = "Four-voice divider synthesizer with polynomial noise, keyboard scan and paddle inputs"
+license = "MIT"
+
+[pins.VSS]
+kind = "ground"
+number = 1
+
+[pins.D3]
+kind = "digital-in"
+number = 2
+
+[pins.D4]
+kind = "digital-in"
+number = 3
+
+[pins.D5]
+kind = "digital-in"
+number = 4
+
+[pins.D6]
+kind = "digital-in"
+number = 5
+
+[pins.D7]
+kind = "digital-in"
+number = 6
+
+[pins.PHI2]
+kind = "digital-in"
+number = 7
+label = "1.78979 MHz NTSC system clock; the model paces itself"
+
+[pins.P6]
+kind = "passive"
+number = 8
+
+[pins.P7]
+kind = "passive"
+number = 9
+
+[pins.P4]
+kind = "passive"
+number = 10
+
+[pins.P5]
+kind = "passive"
+number = 11
+
+[pins.P2]
+kind = "passive"
+number = 12
+
+[pins.P3]
+kind = "passive"
+number = 13
+
+[pins.P0]
+kind = "passive"
+number = 14
+
+[pins.P1]
+kind = "passive"
+number = 15
+
+[pins."/KR2"]
+kind = "digital-in"
+number = 16
+
+[pins.VCC]
+kind = "power"
+number = 17
+
+[pins."/K5"]
+kind = "digital-in"
+number = 18
+
+[pins."/K4"]
+kind = "digital-in"
+number = 19
+
+[pins."/K3"]
+kind = "digital-in"
+number = 20
+
+[pins."/K2"]
+kind = "digital-in"
+number = 21
+
+[pins."/K1"]
+kind = "digital-in"
+number = 22
+
+[pins."/K0"]
+kind = "digital-in"
+number = 23
+
+[pins.SID]
+kind = "digital-in"
+number = 24
+
+[pins."/KR1"]
+kind = "digital-in"
+number = 25
+
+[pins.BCLK]
+kind = "passive"
+number = 26
+
+[pins.OCLK]
+kind = "digital-in"
+number = 27
+
+[pins.SOD]
+kind = "passive"
+number = 28
+
+[pins."/IRQ"]
+kind = "passive"
+number = 29
+
+[pins."/CS0"]
+kind = "digital-in"
+number = 30
+label = "low selects the chip"
+
+[pins.CS1]
+kind = "digital-in"
+number = 31
+label = "high selects the chip; a second POKEY uses it for stereo"
+
+[pins."R/W"]
+kind = "digital-in"
+number = 32
+
+[pins.A3]
+kind = "digital-in"
+number = 33
+
+[pins.A2]
+kind = "digital-in"
+number = 34
+
+[pins.A1]
+kind = "digital-in"
+number = 35
+
+[pins.A0]
+kind = "digital-in"
+number = 36
+
+[pins.AUD]
+kind = "passive"
+number = 37
+label = "all four voices mixed"
+
+[pins.D0]
+kind = "digital-in"
+number = 38
+
+[pins.D1]
+kind = "digital-in"
+number = 39
+
+[pins.D2]
+kind = "digital-in"
+number = 40
+
+[attrs.clock]
+type = "string"
+default = "1789790"
+
+[attrs.supply]
+type = "string"
+default = "5"
+
+[simulation]
+backend = "builtin"
+engine = "pokey"

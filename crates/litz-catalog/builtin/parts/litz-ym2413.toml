@@ -1,0 +1,96 @@
+[part]
+id = "litz-ym2413"
+name = "YM2413 OPLL"
+version = "1.0.0"
+description = "Nine-channel two-operator FM synthesizer with instrument ROM and five rhythm voices"
+license = "MIT"
+
+[pins.GND]
+kind = "ground"
+number = 1
+
+[pins.D2]
+kind = "digital-in"
+number = 2
+
+[pins.D3]
+kind = "digital-in"
+number = 3
+
+[pins.D4]
+kind = "digital-in"
+number = 4
+
+[pins.D5]
+kind = "digital-in"
+number = 5
+
+[pins.D6]
+kind = "digital-in"
+number = 6
+
+[pins.D7]
+kind = "digital-in"
+number = 7
+
+[pins.XIN]
+kind = "digital-in"
+number = 8
+label = "master clock, usually 3.579545 MHz; the model paces itself"
+
+[pins.XOUT]
+kind = "passive"
+number = 9
+
+[pins.A0]
+kind = "digital-in"
+number = 10
+label = "low selects the register address, high the data"
+
+[pins."/WE"]
+kind = "digital-in"
+number = 11
+label = "write enable, latches on the falling edge"
+
+[pins."/CS"]
+kind = "digital-in"
+number = 12
+
+[pins."/IC"]
+kind = "digital-in"
+number = 13
+label = "resets every register when low"
+
+[pins.MO]
+kind = "passive"
+number = 14
+label = "melody output, around VCC/2"
+
+[pins.RO]
+kind = "passive"
+number = 15
+label = "rhythm output, around VCC/2"
+
+[pins.VCC]
+kind = "power"
+number = 16
+
+[pins.D0]
+kind = "digital-in"
+number = 17
+
+[pins.D1]
+kind = "digital-in"
+number = 18
+
+[attrs.clock]
+type = "string"
+default = "3579545"
+
+[attrs.supply]
+type = "string"
+default = "5"
+
+[simulation]
+backend = "builtin"
+engine = "ym2413"

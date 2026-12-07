@@ -1,0 +1,121 @@
+[part]
+id = "litz-ym2612"
+name = "YM2612 OPN2"
+version = "1.0.0"
+description = "Six-channel four-operator FM synthesizer with stereo outputs and ladder DAC"
+license = "MIT"
+
+[pins.A0]
+kind = "digital-in"
+number = 17
+label = "address when low, data when high"
+
+[pins.A1]
+kind = "digital-in"
+number = 18
+label = "register bank: low for channels 1 to 3, high for channels 4 to 6"
+
+[pins.CLK]
+kind = "digital-in"
+number = 24
+label = "master clock, nominally 7.67 MHz"
+
+[pins.CS]
+kind = "digital-in"
+number = 14
+label = "chip select, active low"
+
+[pins.D0]
+kind = "digital-in"
+number = 2
+label = "least significant data bit"
+
+[pins.D1]
+kind = "digital-in"
+number = 3
+
+[pins.D2]
+kind = "digital-in"
+number = 4
+
+[pins.D3]
+kind = "digital-in"
+number = 5
+
+[pins.D4]
+kind = "digital-in"
+number = 6
+
+[pins.D5]
+kind = "digital-in"
+number = 7
+
+[pins.D6]
+kind = "digital-in"
+number = 8
+
+[pins.D7]
+kind = "digital-in"
+number = 9
+label = "most significant data bit"
+
+[pins.GND]
+kind = "ground"
+number = 1
+repeat = 3
+label = "digital and analog ground pins"
+
+[pins.IC]
+kind = "digital-in"
+number = 11
+label = "initial clear, active low"
+
+[pins.IRQ]
+kind = "digital-out"
+number = 13
+label = "timer interrupt, open drain and active low"
+
+[pins.MOL]
+kind = "passive"
+number = 21
+label = "left channel analog output"
+
+[pins.MOR]
+kind = "passive"
+number = 20
+label = "right channel analog output"
+
+[pins.RD]
+kind = "digital-in"
+number = 16
+label = "status read, active low"
+
+[pins.VCC]
+kind = "power"
+number = 23
+label = "digital supply"
+
+[pins.AVCC]
+kind = "power"
+number = 22
+label = "analog supply for the output stage"
+
+[pins.WR]
+kind = "digital-in"
+number = 15
+label = "write strobe, active low"
+
+[attrs.clock]
+type = "string"
+default = "7670445"
+# Master clock in hertz. The chip samples at clock / 144, so the Mega Drive's
+# 7.67 MHz gives 53 267 Hz and the FM operators run at six times that.
+
+[attrs.supply]
+type = "string"
+default = "5"
+# The supply the analog outputs are referenced to, normally 5 V.
+
+[simulation]
+backend = "builtin"
+engine = "ym2612"

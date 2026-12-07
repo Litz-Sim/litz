@@ -1,0 +1,122 @@
+[part]
+id = "litz-ay-3-8912"
+name = "AY-3-8912 PSG"
+version = "1.0.0"
+description = "The 28-pin AY-3-8910 with one 8-bit I/O port"
+license = "MIT"
+
+[pins.BDIR]
+kind = "digital-in"
+number = 18
+
+[pins.BC1]
+kind = "digital-in"
+number = 20
+
+[pins.BC2]
+kind = "digital-in"
+number = 19
+
+[pins.D0]
+kind = "digital-in"
+number = 28
+
+[pins.D1]
+kind = "digital-in"
+number = 27
+
+[pins.D2]
+kind = "digital-in"
+number = 26
+
+[pins.D3]
+kind = "digital-in"
+number = 25
+
+[pins.D4]
+kind = "digital-in"
+number = 24
+
+[pins.D5]
+kind = "digital-in"
+number = 23
+
+[pins.D6]
+kind = "digital-in"
+number = 22
+
+[pins.D7]
+kind = "digital-in"
+number = 21
+
+[pins.GND]
+kind = "ground"
+number = 1
+
+[pins.VCC]
+kind = "power"
+number = 12
+
+[pins.OUTA]
+kind = "passive"
+number = 2
+
+[pins.OUTB]
+kind = "passive"
+number = 3
+
+[pins.OUTC]
+kind = "passive"
+number = 4
+
+[pins."/RESET"]
+kind = "digital-in"
+number = 13
+
+[pins.IOA0]
+kind = "passive"
+number = 16
+
+[pins.IOA1]
+kind = "passive"
+number = 15
+
+[pins.IOA2]
+kind = "passive"
+number = 14
+
+[pins.IOA3]
+kind = "passive"
+number = 8
+
+[pins.IOA4]
+kind = "passive"
+number = 7
+
+[pins.IOA5]
+kind = "passive"
+number = 6
+
+[pins.IOA6]
+kind = "passive"
+number = 5
+
+[pins.IOA7]
+kind = "passive"
+number = 17
+
+[attrs.clock]
+type = "string"
+default = "1789772"
+
+[attrs.supply]
+type = "string"
+default = "5"
+
+[attrs.variant]
+type = "string"
+default = "ay"
+
+[simulation]
+backend = "builtin"
+engine = "ay38910"

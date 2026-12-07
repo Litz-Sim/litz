@@ -683,3 +683,88 @@ fn transient_source_updates_keep_reactive_state() {
         "the capacitor jumped instead of charging"
     );
 }
+
+/// A resistor's value can be changed in place, which is how a potentiometer
+/// moves its wiper without rebuilding the netlist.
+#[test]
+fn a_resistor_value_can_be_changed_in_place() {
+    let mut net = Netlist::new(3); // 0 ground, 1 midpoint, 2 top
+    net.add(Element::VoltageSource {
+        p: 2,
+        n: 0,
+        volts: 10.0,
+    })
+    .unwrap();
+    let top = net
+        .add(Element::Resistor {
+            a: 2,
+            b: 1,
+            ohms: 1_000.0,
+        })
+        .unwrap();
+    net.add(Element::Resistor {
+        a: 1,
+        b: 0,
+        ohms: 1_000.0,
+    })
+    .unwrap();
+    assert!((net.solve_dc().unwrap().node_volts[1] - 5.0).abs() < 1e-9);
+
+    net.set_resistance(top, 3_000.0).unwrap();
+    assert!((net.solve_dc().unwrap().node_volts[1] - 2.5).abs() < 1e-9);
+
+    let source = ElementId(0);
+    assert!(matches!(
+        net.set_resistance(source, 10.0),
+        Err(Error::NotAResistor(_))
+    ));
+    assert!(matches!(
+        net.set_resistance(top, 0.0),
+        Err(Error::InvalidParameter { .. })
+    ));
+}
+
+/// A transient keeps its reactive state while a resistor changes under it.
+#[test]
+fn a_transient_resistance_change_keeps_the_capacitor_state() {
+    let mut net = Netlist::new(3); // 0 ground, 1 top, 2 capacitor node
+    let source = net
+        .add(Element::VoltageSource {
+            p: 1,
+            n: 0,
+            volts: 1.0,
+        })
+        .unwrap();
+    net.add(Element::Resistor {
+        a: 1,
+        b: 2,
+        ohms: 1_000.0,
+    })
+    .unwrap();
+    let load = net
+        .add(Element::Resistor {
+            a: 2,
+            b: 0,
+            ohms: 1_000.0,
+        })
+        .unwrap();
+    net.add(Element::Capacitor {
+        a: 2,
+        b: 0,
+        farads: 1e-6,
+    })
+    .unwrap();
+
+    let mut run = net.transient().unwrap();
+    assert!((run.solution().unwrap().node_volts[2] - 0.5).abs() < 1e-9);
+    run.set_resistance(load, 3_000.0).unwrap();
+    run.set_source_voltage(source, 3.0).unwrap();
+    // The capacitor holds its 0.5 V across the first step; the new divider
+    // would settle at 2.25 V, and backward Euler moves toward it.
+    let first = run.step(1e-4).unwrap();
+    assert!(
+        first.node_volts[2] > 0.5 && first.node_volts[2] < 1.0,
+        "capacitor node at {:.4} V after the change",
+        first.node_volts[2]
+    );
+}

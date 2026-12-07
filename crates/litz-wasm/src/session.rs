@@ -19,6 +19,8 @@ use litz_core::PartState;
 use litz_diagram::Circuit;
 use litz_engine::config::DecodeSection;
 use litz_engine::machine::{self, BoardImage, BootOptions, Images};
+use litz_spice::{AcSweep, ModelLibrary, VendorModel};
+use serde::Deserialize;
 
 /// Serial text kept for the host. A runaway firmware can print without bound;
 /// past this many bytes the oldest output is dropped, because a browser tab
@@ -160,6 +162,121 @@ impl Session {
 
     pub(crate) fn board_count(&self) -> u32 {
         self.chips.len() as u32
+    }
+
+    /// The SPICE deck for the current circuit, for a host that wants to
+    /// inspect or export it. The same circuit the analog view sees.
+    pub(crate) fn fidelity_deck(&self) -> Result<String, String> {
+        self.board.borrow().fidelity_deck().map(|deck| deck.text)
+    }
+
+    /// The fidelity engine's operating point, as pin and node voltages.
+    pub(crate) fn fidelity_op(&self) -> Result<String, String> {
+        let board = self.board.borrow();
+        let (deck, solution) = board.fidelity_op()?;
+        let flat = board.flat();
+        let mut parts = serde_json::Map::new();
+        for part in &flat.parts {
+            let mut pins = serde_json::Map::new();
+            for pin in &part.pins {
+                if let Some(volts) = deck.pin_voltage(flat, &solution, &part.id, pin) {
+                    pins.insert(pin.clone(), serde_json::json!(volts));
+                }
+            }
+            if !pins.is_empty() {
+                parts.insert(part.id.clone(), serde_json::Value::Object(pins));
+            }
+        }
+        let mut nodes = serde_json::Map::new();
+        for net in 0..deck.net_count() as u16 {
+            let (Some(name), Some(volts)) =
+                (deck.node_name(net), deck.node_voltage(&solution, net))
+            else {
+                continue;
+            };
+            nodes.insert(name.to_string(), serde_json::json!(volts));
+        }
+        Ok(serde_json::json!({ "parts": parts, "nodes": nodes }).to_string())
+    }
+
+    /// One AC sweep on the fidelity deck, driven at a part pin.
+    pub(crate) fn fidelity_ac(&self, request: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Point {
+            part: String,
+            pin: String,
+        }
+        #[derive(Deserialize)]
+        struct Request {
+            drive: Point,
+            probe: Point,
+            #[serde(default)]
+            points: Option<usize>,
+            #[serde(default, rename = "startHz")]
+            start_hz: Option<f64>,
+            #[serde(default, rename = "stopHz")]
+            stop_hz: Option<f64>,
+            #[serde(default)]
+            sweep: Option<String>,
+        }
+        let request: Request =
+            serde_json::from_str(request).map_err(|error| format!("bad AC request: {error}"))?;
+        let sweep = match request.sweep.as_deref() {
+            None | Some("decade") => AcSweep::Decade,
+            Some("octave") => AcSweep::Octave,
+            Some("linear") => AcSweep::Linear,
+            Some(other) => return Err(format!("unknown sweep {other:?}")),
+        };
+        let points = request.points.unwrap_or(64);
+        if !(1..=1_000_000).contains(&points) {
+            return Err("AC points must be between 1 and 1000000".to_string());
+        }
+        let start_hz = request.start_hz.unwrap_or(10.0);
+        let stop_hz = request.stop_hz.unwrap_or(1_000_000.0);
+        let (hz, magnitude) = self.board.borrow().fidelity_ac(
+            (&request.drive.part, &request.drive.pin),
+            (&request.probe.part, &request.probe.pin),
+            sweep,
+            points,
+            start_hz,
+            stop_hz,
+        )?;
+        Ok(serde_json::json!({ "hz": hz, "magnitude": magnitude }).to_string())
+    }
+
+    /// Bind a part to a vendor subcircuit from a library's text.
+    pub(crate) fn bind_vendor_model(&mut self, request: &str) -> Result<(), String> {
+        #[derive(Deserialize)]
+        struct Request {
+            target: String,
+            library: String,
+            subcircuit: String,
+            #[serde(default)]
+            mapping: Vec<(String, String)>,
+            #[serde(default)]
+            name: Option<String>,
+        }
+        let request: Request = serde_json::from_str(request)
+            .map_err(|error| format!("bad vendor request: {error}"))?;
+        let name = request
+            .name
+            .unwrap_or_else(|| format!("{}.lib", request.target));
+        let library =
+            ModelLibrary::from_text(name, request.library).map_err(|error| error.to_string())?;
+        let model = VendorModel::new(
+            request.target,
+            library,
+            request.subcircuit,
+            &request.mapping,
+        )
+        .map_err(|error| error.to_string())?;
+        self.board.borrow_mut().set_vendor_model(model);
+        Ok(())
+    }
+
+    /// Drop a part's vendor binding; true when one was bound.
+    pub(crate) fn unbind_vendor_model(&mut self, target: &str) -> bool {
+        self.board.borrow_mut().remove_vendor_model(target)
     }
 
     pub(crate) fn board_id(&self, index: u32) -> Option<String> {
@@ -573,6 +690,32 @@ impl Session {
     /// Current through one named part's main element, in amperes.
     pub(crate) fn part_current(&self, id: &str) -> Option<f64> {
         self.board.borrow().node_current(id)
+    }
+
+    /// Record the audio graph's output from now on. `part` names the speaker
+    /// or output; `None` picks the first one.
+    pub(crate) fn start_audio_capture(&mut self, part: Option<&str>) -> Result<(), String> {
+        self.board.borrow_mut().start_audio_capture(part)
+    }
+
+    /// Recorded samples waiting for the host, in frames times channels.
+    pub(crate) fn audio_samples(&self) -> usize {
+        self.board.borrow().audio_samples()
+    }
+
+    /// One or two, matching the recorded output.
+    pub(crate) fn audio_channels(&self) -> u8 {
+        self.board.borrow().audio_channels()
+    }
+
+    /// The sample rate of the recorded output.
+    pub(crate) fn audio_rate(&self) -> u32 {
+        self.board.borrow().audio_rate()
+    }
+
+    /// Take the recorded PCM out of the board.
+    pub(crate) fn take_audio(&mut self) -> Option<Vec<i16>> {
+        self.board.borrow_mut().take_audio()
     }
 
     /// The level the chip sees on one of its own pads, by GPIO number.

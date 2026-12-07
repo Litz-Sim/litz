@@ -9,6 +9,7 @@ use crate::BuildError;
 use crate::analog::{self, AnalogConfig, AnalogSolution};
 use crate::bus::Buses;
 use crate::bus_parts::W25Q32;
+use crate::fidelity::{self, FidelityDeck};
 use crate::flatten::{Device, Endpoint, Engine, FlatBoard, Rail};
 use crate::pixels::Framebuffer;
 use crate::probe::{self, Channel, Probe};
@@ -18,6 +19,7 @@ use crate::{amps, devices, parts};
 use litz_core::{Drive, Level, Part, PartState, PinId, Strength, TICKS_PER_SEC, Tick};
 use litz_diagram::PinKind;
 use litz_radio::{RadioHub, RadioHubHandle};
+use litz_spice::{AcSweep, Solution, VendorModel, VendorRegistry};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -25,8 +27,10 @@ use std::path::Path;
 const MAX_SETTLE_ITERATIONS: usize = 8;
 /// How many rounds of "advance every due part, settle, look again" one call
 /// may take. A part that keeps scheduling events in the past is a bug, not a
-/// reason to hang a test.
-const MAX_ADVANCE_ROUNDS: usize = 64;
+/// reason to hang a test. The budget is generous because a millisecond with a
+/// handful of stepped tone generators legitimately has hundreds of digital
+/// events, each of which needs its own round.
+const MAX_ADVANCE_ROUNDS: usize = 1_024;
 /// Default analog step when [`Board::analog_advance`] is used before any
 /// [`Board::analog_transient`] call has chosen one: 1 µs. A millisecond time
 /// constant gets a thousand steps per tau, comfortably inside the solver's
@@ -215,6 +219,8 @@ pub struct Board {
     analog: bool,
     /// Rail voltages and part models the analog view uses.
     analog_config: AnalogConfig,
+    /// Vendor subcircuits bound to parts, used by the fidelity deck only.
+    vendor_models: VendorRegistry,
     /// The last solved operating point, cleared whenever a drive or a host
     /// control changes. Inside a `RefCell` so an ADC read through `&self`
     /// (which is how `analog_inputs` is called) can still reuse it.
@@ -280,7 +286,8 @@ impl Board {
         let network = crate::network_parts::board_network(&flat.parts)?;
         let bluetooth = crate::ble_parts::config(&flat.parts)?;
         let power_switch = flat.board_power.clone();
-        let mut audio = crate::audio::AudioGraph::build(&flat, &parts);
+        let analog_config = AnalogConfig::default();
+        let mut audio = crate::audio::AudioGraph::build(&flat, &parts, &analog_config);
         audio.start();
         let mut board = Self {
             net_level: vec![Level::HighZ; flat.nets.len()],
@@ -317,7 +324,8 @@ impl Board {
             probes: Vec::new(),
             now: 0,
             analog: false,
-            analog_config: AnalogConfig::default(),
+            analog_config,
+            vendor_models: VendorRegistry::new(),
             analog_cache: RefCell::new(None),
             analog_transient: None,
             bus_rates: BusRates::default(),
@@ -916,8 +924,10 @@ impl Board {
 
     /// Record the voltage between a part's output pins for the rest of the
     /// run. With no id, the first speaker is used, then the first part with
-    /// an `OUT` or `OUT+` pin. A circuit with no audio path is an error rather
-    /// than an empty file.
+    /// a named analog audio output. A part with a named left and right output is
+    /// recorded as interleaved stereo, which
+    /// [`Board::audio_channels`] reports. A circuit with no audio path is an
+    /// error rather than an empty file.
     pub fn start_audio_capture(&mut self, part: Option<&str>) -> Result<(), String> {
         if !self.audio.is_active() {
             return Err("the circuit has no audio part to record".into());
@@ -925,9 +935,10 @@ impl Board {
         self.audio.select_capture(&self.flat, part)
     }
 
-    /// The samples recorded so far, as signed 16-bit mono at
-    /// [`Board::audio_rate`]. Takes them out of the recorder, so a caller
-    /// writes the file once.
+    /// The samples recorded so far, as signed 16-bit PCM at
+    /// [`Board::audio_rate`], mono or interleaved stereo as
+    /// [`Board::audio_channels`] reports. Takes them out of the recorder, so a
+    /// caller writes the file once.
     pub fn take_audio(&mut self) -> Option<Vec<i16>> {
         self.audio.take_capture()
     }
@@ -935,6 +946,12 @@ impl Board {
     /// How many samples the recorder holds, without taking them.
     pub fn audio_samples(&self) -> usize {
         self.audio.capture_len()
+    }
+
+    /// How many channels the recorder writes: 1 for mono, 2 for interleaved
+    /// stereo.
+    pub fn audio_channels(&self) -> u8 {
+        self.audio.channels()
     }
 
     /// Move every part's own clock forward to `now`.
@@ -958,6 +975,11 @@ impl Board {
                     self.advance_audio(now);
                     return;
                 }
+                // The next thing due is a digital event. Every audio sample
+                // before it sees the same part state, so take them in one
+                // run instead of waking once per sample. A board with a few
+                // tone generators otherwise spends the whole round budget on
+                // the sample clock.
                 (Some(at), Some(audio)) if audio < at => {
                     self.advance_audio(at);
                     continue;
@@ -1185,6 +1207,143 @@ impl Board {
     pub fn set_analog_config(&mut self, config: AnalogConfig) {
         self.analog_config = config;
         self.clear_analog();
+    }
+
+    /// The vendor models bound to this board's parts.
+    pub fn vendor_models(&self) -> &VendorRegistry {
+        &self.vendor_models
+    }
+
+    /// Bind a vendor subcircuit to a part for the fidelity deck. The
+    /// built-in element for that part is left out of the deck, so the
+    /// vendor model and the built-in model never both drive it.
+    pub fn set_vendor_model(&mut self, model: VendorModel) {
+        self.vendor_models.insert(model);
+    }
+
+    /// Remove a part's vendor binding. Returns whether one was bound.
+    pub fn remove_vendor_model(&mut self, target: &str) -> bool {
+        self.vendor_models.remove(target)
+    }
+
+    /// Build a SPICE deck from the board's current circuit and run its
+    /// operating point through [`litz_spice`].
+    ///
+    /// The circuit is the one the fast analog solver would see: current
+    /// chip drives, part positions, regulator folds and vendor
+    /// bindings. The deck and the solution are returned together
+    /// because the solution addresses deck nodes, which the deck maps
+    /// back to flat nets.
+    pub fn fidelity_op(&self) -> Result<(FidelityDeck, Solution), String> {
+        let deck = self.fidelity_deck()?;
+        let op = deck.deck.op().map_err(|error| error.to_string())?;
+        Ok((deck, op.solution))
+    }
+
+    /// Build the fidelity deck without running it, for export or for an
+    /// analysis [`litz_spice::SpiceDeck`] exposes directly.
+    pub fn fidelity_deck(&self) -> Result<FidelityDeck, String> {
+        let driven = self.analog_sources();
+        let circuit = analog::build_operating(
+            &self.flat,
+            &self.chip_drive,
+            &self.chip_pwm,
+            &self.chip_analog,
+            &self.parts,
+            &self.analog_config,
+            false,
+            &self.powered,
+            &driven,
+        )
+        .or_else(|_| {
+            // The fast solver may not converge on a circuit the fidelity
+            // engine can still describe (a source loop is a valid deck
+            // error, but a floating network is not). Fall back to the
+            // unfolded circuit: the deck still describes every element.
+            let limited = std::collections::BTreeSet::new();
+            let drooped = std::collections::BTreeMap::new();
+            let converted = std::collections::BTreeMap::new();
+            analog::build(
+                &self.flat,
+                &self.chip_drive,
+                &self.chip_pwm,
+                &self.chip_analog,
+                &self.parts,
+                &self.analog_config,
+                false,
+                &limited,
+                &drooped,
+                &converted,
+                &self.powered,
+                &driven,
+            )
+        })?;
+        fidelity::build(&circuit, &self.flat, &self.vendor_models)
+    }
+
+    /// Voltage on one named pin of a named part from the fidelity
+    /// operating point. `None` when the pin is floating or the run
+    /// failed.
+    pub fn fidelity_node_voltage(&self, part: &str, pin: &str) -> Option<f64> {
+        let (deck, solution) = self.fidelity_op().ok()?;
+        deck.pin_voltage(&self.flat, &solution, part, pin)
+    }
+
+    /// Run an AC sweep on the fidelity deck, driving the voltage source on
+    /// the net under `drive`'s pin and measuring `probe`'s pin. Returns the
+    /// frequency points and the voltage magnitude at the probe.
+    pub fn fidelity_ac(
+        &self,
+        drive: (&str, &str),
+        probe: (&str, &str),
+        sweep: AcSweep,
+        points: usize,
+        start_hz: f64,
+        stop_hz: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>), String> {
+        let deck = self.fidelity_deck()?;
+        let drive_net = self.pin_net(drive.0, drive.1)?;
+        let probe_net = self.pin_net(probe.0, probe.1)?;
+        let ac = deck
+            .ac_at(drive_net, sweep, points, start_hz, stop_hz)
+            .map_err(|error| error.to_string())?;
+        let hz: Vec<f64> = ac
+            .solution
+            .column_complex("frequency")
+            .ok_or_else(|| "the AC result has no frequency column".to_string())?
+            .iter()
+            .map(|value| value.re)
+            .collect();
+        let magnitude = deck.ac_magnitudes(&ac.solution, probe_net).ok_or_else(|| {
+            format!(
+                "the AC result has no voltage for pin {}.{}",
+                probe.0, probe.1
+            )
+        })?;
+        Ok((hz, magnitude))
+    }
+
+    /// The flat net under one named pin.
+    fn pin_net(&self, part: &str, pin: &str) -> Result<u16, String> {
+        let part_index = self
+            .flat
+            .parts
+            .iter()
+            .position(|candidate| candidate.id == part)
+            .ok_or_else(|| format!("no part {part:?} in the diagram"))?;
+        let pin_index = self.flat.parts[part_index]
+            .pins
+            .iter()
+            .position(|candidate| candidate == pin)
+            .ok_or_else(|| format!("part {part:?} has no pin {pin:?}"))?;
+        self.flat
+            .endpoint_net
+            .get(&Endpoint::Part {
+                part: part_index as u16,
+                pin: pin_index as u16,
+            })
+            .copied()
+            .ok_or_else(|| format!("pin {part}.{pin} is not on a net"))
     }
 
     /// Solve the board's DC operating point.

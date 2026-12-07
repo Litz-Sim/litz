@@ -108,6 +108,190 @@ describe("a session", () => {
     }
   });
 
+  test("exports the circuit as a SPICE deck", async () => {
+    const session = await blinky(litz);
+    try {
+      const deck = session.fidelityDeck();
+      assert.match(deck, /^litz fidelity\n/);
+      assert.match(deck, /\.end\n$/);
+    } finally {
+      session.close();
+    }
+  });
+
+  test("solves the fidelity operating point", async () => {
+    const session = await blinky(litz);
+    try {
+      session.advance(300);
+      const op = session.fidelityOp();
+      assert.ok(op.parts.led1, "the LED's pins are in the operating point");
+      for (const volts of Object.values(op.parts.led1)) {
+        assert.ok(Number.isFinite(volts));
+      }
+      assert.ok(Object.keys(op.nodes).length > 0, "the deck's nodes are reported");
+    } finally {
+      session.close();
+    }
+  });
+
+  test("sweeps AC on the fidelity deck", async () => {
+    const diagram = JSON.stringify({
+      version: 1,
+      parts: [
+        { id: "esp", type: "board-esp32-c3-devkitm-1", attrs: {} },
+        { id: "pwr", type: "litz-power-supply", attrs: { voltage: 5.0 } },
+        { id: "r1", type: "litz-resistor", attrs: { value: "1k" } },
+        { id: "c1", type: "litz-capacitor", attrs: { capacitance: "100n" } },
+      ],
+      connections: [
+        ["pwr:+", "r1:1", "", []],
+        ["r1:2", "c1:1", "", []],
+        ["c1:2", "esp:GND.1", "", []],
+        ["pwr:-", "esp:GND.1", "", []],
+      ],
+    });
+    const session = await litz.createSession({
+      diagram,
+      app: await fixture("examples/blinky/firmware/blinky.bin"),
+      analog: true,
+    });
+    try {
+      const ac = session.fidelityAc({
+        drive: { part: "pwr", pin: "+" },
+        probe: { part: "c1", pin: "1" },
+        points: 2,
+        startHz: 10,
+        stopHz: 100_000,
+      });
+      assert.equal(ac.hz.length, ac.magnitude.length);
+      assert.ok(ac.magnitude[0] > 0.99, `low = ${ac.magnitude[0]}`);
+      assert.ok(ac.magnitude.at(-1) < 0.02, `high = ${ac.magnitude.at(-1)}`);
+    } finally {
+      session.close();
+    }
+  });
+
+  test("boots every clock and chiptune part", async () => {
+    const types = [
+      "litz-crystal",
+      "litz-oscillator",
+      "litz-clock-generator",
+      "litz-sn76489",
+      "litz-ym3812",
+      "litz-ay-3-8910",
+      "litz-ay-3-8912",
+      "litz-ym2149",
+      "litz-sid-6581",
+      "litz-sid-8580",
+      "litz-ym2413",
+      "litz-pokey",
+      "litz-ymf262",
+      "litz-saa1099",
+      "litz-ym2612",
+      "litz-ym3438",
+      "litz-ym2151",
+      "litz-scc",
+      "litz-scc-plus",
+      "litz-wonderswan-wsg",
+      "litz-okim6295",
+      "litz-ym3012",
+      "litz-ym3014b",
+      "litz-yac512",
+    ];
+    for (const type of types) {
+      const diagram = JSON.stringify({
+        version: 1,
+        parts: [
+          { id: "esp", type: "board-esp32-c3-devkitm-1", attrs: {} },
+          { id: "u1", type, attrs: {} },
+        ],
+        connections: [],
+      });
+      const session = await litz.createSession({
+        diagram,
+        app: await fixture("examples/blinky/firmware/blinky.bin"),
+      });
+      try {
+        session.advance(1);
+        assert.ok(
+          session.parts().some((part) => part.id === "u1"),
+          `${type} is in the session`,
+        );
+      } finally {
+        session.close();
+      }
+    }
+  });
+
+  test("records a chiptune chip's audio", async () => {
+    const diagram = JSON.stringify({
+      version: 1,
+      parts: [
+        { id: "pico", type: "board-raspberry-pi-pico", attrs: {} },
+        { id: "psg", type: "litz-sn76489", attrs: {} },
+        { id: "buzz", type: "litz-buzzer", attrs: { buzzerType: "passive" } },
+      ],
+      connections: [
+        ["pico:GP2", "psg:D0", "blue", []],
+        ["pico:GP3", "psg:D1", "blue", []],
+        ["pico:GP4", "psg:D2", "blue", []],
+        ["pico:GP5", "psg:D3", "blue", []],
+        ["pico:GP6", "psg:D4", "blue", []],
+        ["pico:GP7", "psg:D5", "blue", []],
+        ["pico:GP8", "psg:D6", "blue", []],
+        ["pico:GP9", "psg:D7", "blue", []],
+        ["pico:GP10", "psg:WE", "orange", []],
+        ["psg:CE", "pico:GND.1", "black", []],
+        ["psg:VCC", "pico:3V3", "red", []],
+        ["psg:GND", "pico:GND.1", "black", []],
+        ["psg:AUDIO", "buzz:1", "green", []],
+        ["buzz:2", "pico:GND.1", "black", []],
+      ],
+    });
+    const session = await litz.createSession({
+      diagram,
+      app: await fixture("examples/sn76489/firmware/sn76489-demo.bin"),
+    });
+    try {
+      session.startAudioCapture("buzz");
+      session.advance(10);
+      const pcm = session.takeAudio();
+      let peak = 0;
+      for (const sample of pcm) peak = Math.max(peak, Math.abs(sample));
+      assert.equal(session.audioChannels(), 1);
+      assert.equal(session.audioRate(), 48_000);
+      assert.ok(pcm.length > 100, `samples = ${pcm.length}`);
+      assert.ok(peak > 100, `peak = ${peak}`);
+
+      session.startAudioCapture();
+      session.advance(10);
+      const automatic = session.takeAudio();
+      assert.ok(automatic.length > 100, "the first output is recorded when no part is named");
+      assert.equal(session.takeAudio().length, 0, "a take drains the recorder");
+    } finally {
+      session.close();
+    }
+  });
+
+  test("binds a vendor subcircuit to a part", async () => {
+    const session = await blinky(litz);
+    try {
+      const library = ".subckt DLED A C\nD1 A C DLED\n.model DLED D(IS=1e-14)\n.ends\n";
+      session.bindVendorModel("led1", library, "DLED", [
+        ["A", "A"],
+        ["C", "C"],
+      ]);
+      const bound = session.fidelityDeck();
+      assert.match(bound, /^X\S* \S+ \S+ dled$/m);
+      assert.match(bound, /^\.subckt DLED A C$/m);
+      assert.equal(session.unbindVendorModel("led1"), true);
+      assert.equal(session.unbindVendorModel("led1"), false);
+      assert.doesNotMatch(session.fidelityDeck(), /^X\S* \S+ \S+ dled$/m);
+    } finally {
+      session.close();
+    }
+  });
+
   test("reports the parts the diagram declares", async () => {
     const session = await blinky(litz);
     try {
@@ -122,6 +306,35 @@ describe("a session", () => {
       const led = session.part("led1");
       assert.equal(led?.kind, "led");
       assert.ok(["on", "off"].includes(led.state), `unexpected LED state ${led.state}`);
+    } finally {
+      session.close();
+    }
+  });
+
+  test("builds a board with the C++ sound engines", async () => {
+    // The FM and arcade cores are C++ through `cxx`, and used to be left out
+    // of the wasm module. This asserts the browser build resolves and
+    // constructs one from each C++ backend (`ymfm` and `chipstream`).
+    const diagram = JSON.parse(
+      new TextDecoder().decode(await fixture("examples/blinky/diagram.json")),
+    );
+    for (const [id, type] of [
+      ["fm", "litz-ym2612"],
+      ["pokey", "litz-pokey"],
+      ["wsg", "litz-wonderswan-wsg"],
+    ]) {
+      diagram.parts.push({ id, type, attrs: {} });
+    }
+    const session = await litz.createSession({
+      diagram: JSON.stringify(diagram),
+      app: await fixture("examples/blinky/firmware/blinky.bin"),
+    });
+    try {
+      session.advance(10);
+      const ids = session.parts().map((part) => part.id);
+      for (const id of ["fm", "pokey", "wsg"]) {
+        assert.ok(ids.includes(id), `${id} is part of the running board`);
+      }
     } finally {
       session.close();
     }

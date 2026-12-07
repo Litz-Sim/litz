@@ -60,6 +60,16 @@ litz.close();
 | `partPin(id, pin?)` | method | The level on a part pin, or `null`; the first pin when `pin` is omitted. |
 | `partVoltage(id, pin)` | method | Volts on a part pin from the analog solve, or `null` when it floats. |
 | `partCurrent(id)` | method | Amperes through a part's main element, or `null` when it is not solved. |
+| `startAudioCapture(part?)` | method | Record the audio graph's output at a speaker, or the first output when `part` is omitted. |
+| `audioSamples()` | method | Recorded samples waiting for the host, every channel counted. |
+| `audioChannels()` | method | One for mono, two for interleaved stereo. |
+| `audioRate()` | method | The recorded sample rate, 48 kHz. |
+| `takeAudio()` | method | Copy out and clear the recording as an `Int16Array`. |
+| `fidelityDeck()` | method | The circuit as a SPICE deck, built from the analog netlist. Vendor subcircuits bound to a part appear as `X` cards. |
+| `fidelityOp()` | method | The fidelity engine's operating point: `{ parts, nodes }` with solved pin and node volts. |
+| `fidelityAc(options)` | method | An AC sweep: `{ drive, probe, points, startHz, stopHz, sweep }` in, `{ hz, magnitude }` out. |
+| `bindVendorModel(target, library, subcircuit, mapping, name?)` | method | Bind a part to a vendor subcircuit; `mapping` is `[modelPin, partPin]` pairs in subcircuit order. |
+| `unbindVendorModel(target)` | method | Drop a part's vendor binding; `true` when one was bound. |
 | `gpio(pin)` | method | The level the chip sees on one of its own pads, by GPIO number. |
 | `display()` | method | The panel, or `null` when the circuit has none. |
 | `partDisplay(part)` | method | One part's panel by diagram id, such as an e-paper display, or `null` when that part has no framebuffer. Same shape as `display()`. |
@@ -234,7 +244,7 @@ In Node, the default source is a `file:` URL and the loader reads it with `node:
 
 ## Building and testing
 
-`npm run build` compiles `crates/litz-wasm` for `wasm32-unknown-unknown`, copies `litz_wasm.wasm` next to `index.js`, and checks that the module imports only `litz_host` and exports every name the wrapper requires. The Rust target must be installed in the toolchain. `npm test` runs `node --test` over `test/*.test.js` against the shipped module and the repository's example firmware.
+`npm run build` compiles `crates/litz-wasm` for `wasm32-unknown-unknown`, copies `litz_wasm.wasm` next to `index.js`, and checks that the module imports only `litz_host` and exports every name the wrapper requires. The Rust target must be installed in the toolchain. The C++ sound cores need clang and, on macOS, the `llvm-tools` rustup component for `llvm-ar`; the repository's `.cargo/config.toml` routes their wasm compile through `tools/wasm`. `npm test` runs `node --test` over `test/*.test.js` against the shipped module and the repository's example firmware.
 
 ```sh
 npm run build

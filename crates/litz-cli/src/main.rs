@@ -38,6 +38,14 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("board") {
         return run_board(&args[1..]);
     }
+    // SPICE decks and vendor libraries are files of their own; listing
+    // them does not involve a Litz project.
+    if args.first().map(String::as_str) == Some("spice") {
+        return run_spice(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("model") {
+        return run_model(&args[1..]);
+    }
     // `toolchain` and `doctor` introspect the host machine, not a project, so
     // their flags are parsed here; `editor` writes editor files for a project.
     if matches!(
@@ -664,6 +672,150 @@ fn editor_link_usage() {
 /// write to `--dir` (default `parts`, or `boards` for `new board`). `list` and
 /// `check` take the project directory as their positional argument.
 /// `litz board check`: does this bundle parse, instantiate and describe itself?
+/// `litz spice <deck>` runs a SPICE deck through the fidelity engine.
+///
+/// The default analysis is the operating point. `--json` prints the
+/// same variables as an object, which is what a CI step or a tool
+/// consumes.
+fn run_spice(args: &[String]) -> ExitCode {
+    let mut json = false;
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                eprintln!("litz: unknown spice option `{other}`");
+                return ExitCode::from(2);
+            }
+            other => path = Some(PathBuf::from(other)),
+        }
+    }
+    let Some(path) = path else {
+        eprintln!("usage: litz spice <deck.cir> [--json]");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("litz: {}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let deck = match litz_spice::SpiceDeck::from_text(&path.to_string_lossy(), &text) {
+        Ok(deck) => deck,
+        Err(error) => {
+            eprintln!("litz: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    for note in &deck.notes {
+        eprintln!("litz: {note}");
+    }
+    let op = match deck.op() {
+        Ok(op) => op,
+        Err(error) => {
+            eprintln!("litz: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut values = Vec::new();
+    for (name, kind) in &op.solution.variables {
+        if !matches!(
+            kind,
+            litz_spice::VarType::Voltage | litz_spice::VarType::Current
+        ) {
+            continue;
+        }
+        if let Some(value) = op.solution.column(name).and_then(|column| column.first()) {
+            values.push((name.clone(), *value));
+        }
+    }
+    if json {
+        let object: serde_json::Map<String, serde_json::Value> = values
+            .into_iter()
+            .map(|(name, value)| (name, serde_json::json!(value)))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&object).unwrap_or_default()
+        );
+    } else {
+        for (name, value) in values {
+            println!("{name} = {value:.9e}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `litz model <library>` lists the subcircuits and models a vendor
+/// `.lib` provides, and refuses an encrypted block with its line.
+fn run_model(args: &[String]) -> ExitCode {
+    let mut json = false;
+    let mut path: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                eprintln!("litz: unknown model option `{other}`");
+                return ExitCode::from(2);
+            }
+            other => path = Some(PathBuf::from(other)),
+        }
+    }
+    let Some(path) = path else {
+        eprintln!("usage: litz model <library.lib> [--json]");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("litz: {}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let library = match litz_spice::ModelLibrary::from_text(path.to_string_lossy(), text) {
+        Ok(library) => library,
+        Err(error) => {
+            eprintln!("litz: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if json {
+        let subcircuits: Vec<serde_json::Value> = library
+            .subcircuits
+            .iter()
+            .map(|part| {
+                serde_json::json!({
+                    "name": part.name,
+                    "pins": part.pins,
+                    "params": part.params,
+                })
+            })
+            .collect();
+        let models: Vec<serde_json::Value> = library
+            .models
+            .iter()
+            .map(|model| serde_json::json!({"name": model.name, "kind": model.kind}))
+            .collect();
+        let object = serde_json::json!({
+            "name": library.name,
+            "sections": library.sections,
+            "subcircuits": subcircuits,
+            "models": models,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&object).unwrap_or_default()
+        );
+    } else {
+        print!("{}", library.summary());
+    }
+    for warning in &library.normalization.warnings {
+        eprintln!("litz: {warning}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn run_board(args: &[String]) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("check") => {
@@ -1103,7 +1255,7 @@ fn usage() {
     eprintln!(
         "  --vcd FILE     record every net transition as a VCD (PulseView, GTKWave)
   --pcap FILE    write the simulated network's traffic as a pcap (Wireshark)
-  --wav FILE     write the speaker or I2S output as 16-bit mono audio"
+  --wav FILE     write the speaker or I2S output as 16-bit PCM, stereo when it has two channels"
     );
     eprintln!(
         "  --pcap-air FILE  record every 802.11 frame as a link-type-105 pcap (Wireshark)

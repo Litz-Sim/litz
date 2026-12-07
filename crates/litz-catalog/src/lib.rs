@@ -191,6 +191,10 @@ impl Registry {
                 include_str!("../builtin/parts/litz-potentiometer.toml"),
             ),
             (
+                "litz-audio-potentiometer",
+                include_str!("../builtin/parts/litz-audio-potentiometer.toml"),
+            ),
+            (
                 "litz-bmp280",
                 include_str!("../builtin/parts/litz-bmp280.toml"),
             ),
@@ -278,6 +282,18 @@ impl Registry {
             (
                 "litz-opamp",
                 include_str!("../builtin/parts/litz-opamp.toml"),
+            ),
+            (
+                "litz-mcp6001",
+                include_str!("../builtin/parts/litz-mcp6001.toml"),
+            ),
+            (
+                "litz-mcp6002",
+                include_str!("../builtin/parts/litz-mcp6002.toml"),
+            ),
+            (
+                "litz-mcp6004",
+                include_str!("../builtin/parts/litz-mcp6004.toml"),
             ),
             // Batch 2: displays, input, output, sensors, logic and storage.
             (
@@ -606,8 +622,81 @@ impl Registry {
                 include_str!("../builtin/parts/litz-sn76489.toml"),
             ),
             (
+                "litz-ay-3-8910",
+                include_str!("../builtin/parts/litz-ay-3-8910.toml"),
+            ),
+            (
+                "litz-ay-3-8912",
+                include_str!("../builtin/parts/litz-ay-3-8912.toml"),
+            ),
+            (
+                "litz-ym2149",
+                include_str!("../builtin/parts/litz-ym2149.toml"),
+            ),
+            (
+                "litz-pokey",
+                include_str!("../builtin/parts/litz-pokey.toml"),
+            ),
+            (
+                "litz-ym2413",
+                include_str!("../builtin/parts/litz-ym2413.toml"),
+            ),
+            (
+                "litz-saa1099",
+                include_str!("../builtin/parts/litz-saa1099.toml"),
+            ),
+            (
+                "litz-sid-6581",
+                include_str!("../builtin/parts/litz-sid-6581.toml"),
+            ),
+            (
+                "litz-sid-8580",
+                include_str!("../builtin/parts/litz-sid-8580.toml"),
+            ),
+            (
+                "litz-ym3014b",
+                include_str!("../builtin/parts/litz-ym3014b.toml"),
+            ),
+            (
+                "litz-ymf262",
+                include_str!("../builtin/parts/litz-ymf262.toml"),
+            ),
+            (
+                "litz-yac512",
+                include_str!("../builtin/parts/litz-yac512.toml"),
+            ),
+            (
                 "litz-ym3812",
                 include_str!("../builtin/parts/litz-ym3812.toml"),
+            ),
+            (
+                "litz-ym2612",
+                include_str!("../builtin/parts/litz-ym2612.toml"),
+            ),
+            (
+                "litz-ym3438",
+                include_str!("../builtin/parts/litz-ym3438.toml"),
+            ),
+            (
+                "litz-ym2151",
+                include_str!("../builtin/parts/litz-ym2151.toml"),
+            ),
+            (
+                "litz-ym3012",
+                include_str!("../builtin/parts/litz-ym3012.toml"),
+            ),
+            ("litz-scc", include_str!("../builtin/parts/litz-scc.toml")),
+            (
+                "litz-scc-plus",
+                include_str!("../builtin/parts/litz-scc-plus.toml"),
+            ),
+            (
+                "litz-wonderswan-wsg",
+                include_str!("../builtin/parts/litz-wonderswan-wsg.toml"),
+            ),
+            (
+                "litz-okim6295",
+                include_str!("../builtin/parts/litz-okim6295.toml"),
             ),
             (
                 "litz-lm386",

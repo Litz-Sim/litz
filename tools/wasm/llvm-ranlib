@@ -1,0 +1,27 @@
+#!/bin/sh
+# Keep the symbol table in a wasm archive in step with its members. LLVM's
+# `ar s` is the ranlib mode of the same tool the wasm build archives with;
+# fall back to the host ranlib when LLVM's tool is unavailable.
+#
+# The wrapper is wired up by `.cargo/config.toml` as RANLIB_wasm32-unknown-unknown.
+
+set -eu
+
+if command -v llvm-ar >/dev/null 2>&1; then
+    exec llvm-ar s "$@"
+fi
+
+ar=$(
+    find "$(rustc --print sysroot)/lib/rustlib" -maxdepth 3 -type f -name llvm-ar 2>/dev/null \
+        | head -n 1
+)
+if [ -n "$ar" ]; then
+    exec "$ar" s "$@"
+fi
+
+if [ "$(uname -s)" = Darwin ]; then
+    echo "litz: no llvm-ar found; run 'rustup component add llvm-tools'" >&2
+    exit 1
+fi
+
+exec ranlib "$@"

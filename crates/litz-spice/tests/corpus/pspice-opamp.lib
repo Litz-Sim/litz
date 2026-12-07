@@ -1,0 +1,9 @@
+* Litz vendor-model corpus: PSpice dialect, not vendor property.
+* Exercises AKO, VSWITCH and a behavioural op-amp.
+.model QN NPN(IS=1e-14 BF=100)
+.model QN_FAST AKO: QN (BF=250)
+.model SWV VSWITCH(VON=0.8 VOFF=0.7 RON=10 ROFF=1G)
+.model DCLAMP D(IS=1e-15 N=1)
+.subckt OPA INP INN VCC VEE OUT
+E1 OUT 0 VALUE={1e5*(V(INP)-V(INN))}
+.ends

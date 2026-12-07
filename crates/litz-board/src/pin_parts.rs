@@ -1904,6 +1904,12 @@ impl Part for Opamp {
     fn state(&self) -> PartState {
         PartState::None
     }
+
+    /// An op-amp is an audio actor: the sample clock has to run for the
+    /// analog model to drive its output through a feedback network.
+    fn audio_active(&self) -> bool {
+        true
+    }
 }
 
 // ------------------------------------------------------- batch 3 analog shells

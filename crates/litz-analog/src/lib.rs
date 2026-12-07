@@ -169,6 +169,11 @@ pub enum Error {
     #[error("element {0:?} is not an ideal voltage source")]
     NotAVoltageSource(ElementId),
 
+    /// A caller tried to set a resistance on an element that is not a
+    /// resistor.
+    #[error("element {0:?} is not a resistor")]
+    NotAResistor(ElementId),
+
     /// The MNA matrix is singular: a floating node, a voltage-source loop, or a
     /// current source with nowhere to push its current.
     #[error(transparent)]
@@ -710,6 +715,30 @@ impl Netlist {
                 Ok(())
             }
             Some(_) => Err(Error::NotAVoltageSource(id)),
+            None => Err(Error::UnknownElement(id)),
+        }
+    }
+
+    /// Replaces the value of a resistor.
+    ///
+    /// A potentiometer is two resistors with a wiper between them; a caller
+    /// that moves the wiper updates those two elements in place instead of
+    /// rebuilding the netlist and losing the reactive state of a transient.
+    /// The value must be positive and finite. Returns [`Error::NotAResistor`]
+    /// for any other element.
+    pub fn set_resistance(&mut self, id: ElementId, ohms: f64) -> Result<(), Error> {
+        if !positive_finite(ohms) {
+            return Err(Error::InvalidParameter {
+                element: id.0,
+                reason: "resistance must be positive and finite",
+            });
+        }
+        match self.elements.get_mut(id.0) {
+            Some(Element::Resistor { ohms: value, .. }) => {
+                *value = ohms;
+                Ok(())
+            }
+            Some(_) => Err(Error::NotAResistor(id)),
             None => Err(Error::UnknownElement(id)),
         }
     }
