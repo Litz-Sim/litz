@@ -82,7 +82,7 @@ Every crate in the workspace and the npm package share one version. A release is
 
 4. The tag runs `.github/workflows/publish.yml`: it verifies the versions, publishes the crates in dependency order, publishes the npm package, installs the published CLI, and creates the GitHub release. Both registries use trusted publishing, so no token is stored in the repository.
 
-Trusted publishing is configured once per crate on crates.io, under Settings → Trusted Publishing, with owner `Litz-Sim`, repository `litz` and workflow `publish.yml`. `tools/publish-crates.sh --list` prints the current set of crates to configure. The npm package is configured the same way on npmjs.com.
+Trusted publishing is configured once per crate on crates.io, with owner `Litz-Sim`, repository `litz` and workflow `publish.yml`. `tools/trusted-publishing.py` reads the crate list from `tools/publish-crates.sh --list`, audits every publisher and adds the missing ones; `--check` audits without writing and exits nonzero when a crate is missing its publisher. A crate that has never been published must go up once with a developer token first, because trusted publishing cannot create a crate. The npm package is configured the same way on npmjs.com.
 
 If a run stops after some crates were published, re-running the workflow is safe: `tools/publish-crates.sh` checks the registry and skips versions that already exist.
 

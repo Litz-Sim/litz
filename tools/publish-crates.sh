@@ -55,8 +55,8 @@ print("\n".join(order))
 PY
 )
 
-# `--list` is the checklist for the one-time trusted-publisher setup: every
-# name here needs this workflow as its publisher on crates.io.
+# `--list` is the checklist for tools/trusted-publishing.py: every name here
+# needs this workflow as its publisher on crates.io.
 if [ "${1:-}" = "--list" ]; then
   echo "$order"
   exit 0
