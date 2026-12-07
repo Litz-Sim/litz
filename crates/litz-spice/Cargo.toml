@@ -11,6 +11,9 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-dune-core = "0.8.1"
+# xingo-sparse is Dune's sparse LU backend: symbolic analysis once, numeric
+# refactorisation per Newton step, so a large deck does not pay O(N^3) on every
+# solve. The default faer backend is dense and only suits small decks.
+dune-core = { version = "0.8.1", default-features = false, features = ["bsim", "solver-xingo"] }
 dune-netlist = "0.8.1"
 thiserror = "2.0.21"

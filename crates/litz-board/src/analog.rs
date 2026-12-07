@@ -39,6 +39,16 @@
 //! runtime, which is why an analog-off board is bit-for-bit the board it was
 //! before this module existed.
 //!
+//! # Large boards
+//!
+//! [`litz_analog`] factorises densely and refuses a circuit past
+//! [`litz_analog::MAX_NODES`]. A board that large still has an operating
+//! point: [`crate::Board::analog_solve`] hands the same circuit to the
+//! fidelity engine, which factorises sparsely, and folds current-limited
+//! supplies against that solve through [`build_operating_solved`]. The
+//! transient path stays on the dense solver, because a 48 kHz step cannot
+//! pay for a deck rebuild.
+//!
 //! # Transient state
 //!
 //! [`build`] with `transient = true` connects capacitor terminals for the
@@ -248,6 +258,30 @@ impl AnalogSolution {
         self.net_volts.len()
     }
 
+    /// A solution assembled from per-net voltages, for a circuit the dense
+    /// solver cannot take. Every pin and chip pad on a solved net takes that
+    /// net's voltage; the caller supplies what the engine could measure as
+    /// part currents and LED state.
+    pub(crate) fn from_net_volts(
+        flat: &FlatBoard,
+        volts: &[Option<f64>],
+        currents: BTreeMap<u16, f64>,
+        leds: BTreeSet<u16>,
+        lit: BTreeSet<u16>,
+    ) -> Self {
+        let mut solution = Self {
+            net_volts: volts.to_vec(),
+            part_currents: currents,
+            leds,
+            lit,
+            part_ids: flat.parts.iter().map(|part| part.id.clone()).collect(),
+            pin_names: flat.parts.iter().map(|part| part.pins.clone()).collect(),
+            ..Self::default()
+        };
+        place_endpoints(&flat.nets, &mut solution);
+        solution
+    }
+
     fn part_index(&self, part: &str) -> Option<u16> {
         self.part_ids
             .iter()
@@ -274,10 +308,19 @@ pub(crate) fn solve(
     powered: &[bool],
     driven: &BTreeMap<u16, f64>,
 ) -> Result<AnalogSolution, String> {
-    build_operating(
-        flat, drives, pwm, analog, parts, config, false, powered, driven,
-    )?
-    .solve_dc(config)
+    build_operating_solved(
+        flat,
+        drives,
+        pwm,
+        analog,
+        parts,
+        config,
+        false,
+        powered,
+        driven,
+        |circuit| circuit.solve_dc(config),
+    )
+    .map(|(_, solution)| solution)
 }
 
 /// Build the circuit at its operating point, with every regulated source that
@@ -306,6 +349,45 @@ pub(crate) fn build_operating(
     powered: &[bool],
     driven: &BTreeMap<u16, f64>,
 ) -> Result<Circuit, String> {
+    build_operating_solved(
+        flat,
+        drives,
+        pwm,
+        analog,
+        parts,
+        config,
+        transient,
+        powered,
+        driven,
+        |circuit| circuit.solve_dc(config),
+    )
+    .map(|(circuit, _)| circuit)
+}
+
+/// The same fold loop as [`build_operating`], with the solve injected.
+///
+/// A board past the dense solver's node cap cannot use
+/// [`Circuit::solve_dc`]; the runtime hands in the fidelity engine instead,
+/// so current-limited supplies and drooping regulators are still folded
+/// against the engine that actually solved the deck. The returned solution
+/// is the one the final circuit was solved with, which saves the caller a
+/// second solve.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_operating_solved<F>(
+    flat: &FlatBoard,
+    drives: &BTreeMap<(u16, u8), Drive>,
+    pwm: &BTreeMap<(u16, u8), f64>,
+    analog: &BTreeMap<(u16, u8), f64>,
+    parts: &[Box<dyn Part>],
+    config: &AnalogConfig,
+    transient: bool,
+    powered: &[bool],
+    driven: &BTreeMap<u16, f64>,
+    mut solve: F,
+) -> Result<(Circuit, AnalogSolution), String>
+where
+    F: FnMut(&Circuit) -> Result<AnalogSolution, String>,
+{
     let mut limited = BTreeSet::new();
     let mut drooped: BTreeMap<u16, f64> = BTreeMap::new();
     let mut converted: BTreeMap<u16, f64> = BTreeMap::new();
@@ -317,21 +399,57 @@ pub(crate) fn build_operating(
             flat, drives, pwm, analog, parts, config, transient, &limited, &drooped, &converted,
             powered, driven,
         )?;
-        let solution = circuit.solve_dc(config)?;
+        let solution = solve(&circuit)?;
         let folded = folded_sources(flat, parts, &solution);
         let grown: BTreeSet<u16> = limited.union(&folded).copied().collect();
         let next = droop_targets(flat, parts, &solution, &drooped);
         let next_converted = converter_targets(flat, parts, &solution, &converted);
         if grown == limited && next == drooped && next_converted == converted {
-            return Ok(circuit);
+            return Ok((circuit, solution));
         }
         limited = grown;
         drooped = next;
         converted = next_converted;
     }
-    build(
+    let circuit = build(
         flat, drives, pwm, analog, parts, config, transient, &limited, &drooped, &converted,
         powered, driven,
+    )?;
+    let solution = solve(&circuit)?;
+    Ok((circuit, solution))
+}
+
+/// Build the circuit once, with no source folded back and no regulator
+/// drooped.
+///
+/// This is the shape a fidelity deck needs: the deck describes every
+/// element, and the fold state is the fast solver's answer to the load,
+/// not part of the wiring.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_unfolded(
+    flat: &FlatBoard,
+    drives: &BTreeMap<(u16, u8), Drive>,
+    pwm: &BTreeMap<(u16, u8), f64>,
+    analog: &BTreeMap<(u16, u8), f64>,
+    parts: &[Box<dyn Part>],
+    config: &AnalogConfig,
+    transient: bool,
+    powered: &[bool],
+    driven: &BTreeMap<u16, f64>,
+) -> Result<Circuit, String> {
+    build(
+        flat,
+        drives,
+        pwm,
+        analog,
+        parts,
+        config,
+        transient,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        powered,
+        driven,
     )
 }
 
@@ -574,6 +692,15 @@ impl Circuit {
         &self.element_parts
     }
 
+    /// The elements whose current a part reports, as `(part, element)`.
+    ///
+    /// A fidelity solve reads these back with the engine's branch currents
+    /// and its node voltages, so a folded supply still sees the current it
+    /// delivers.
+    pub(crate) fn current_elements(&self) -> &[(u16, ElementId)] {
+        &self.current_elements
+    }
+
     /// Solve the circuit's DC operating point.
     pub(crate) fn solve_dc(&self, config: &AnalogConfig) -> Result<AnalogSolution, String> {
         if self.netlist.is_empty() {
@@ -636,23 +763,28 @@ impl Circuit {
 
     /// Copy every solved net voltage onto the chip and part pins on that net.
     fn place_endpoints(&self, solution: &mut AnalogSolution) {
-        for (net, members) in self.nets.iter().enumerate() {
-            let Some(volts) = solution.net_volts.get(net).copied().flatten() else {
-                continue;
-            };
-            for endpoint in members {
-                match *endpoint {
-                    Endpoint::Chip(gpio) => {
-                        solution.gpio_volts.insert((0, gpio), volts);
-                    }
-                    Endpoint::ChipOn { board, pin } => {
-                        solution.gpio_volts.insert((board, pin), volts);
-                    }
-                    Endpoint::Part { part, pin } => {
-                        solution.pin_volts.insert((part, pin), volts);
-                    }
-                    Endpoint::Rail(_) | Endpoint::BoardRail { .. } => {}
+        place_endpoints(&self.nets, solution);
+    }
+}
+
+/// Copy every solved net voltage onto the chip and part pins on that net.
+fn place_endpoints(nets: &[Vec<Endpoint>], solution: &mut AnalogSolution) {
+    for (net, members) in nets.iter().enumerate() {
+        let Some(volts) = solution.net_volts.get(net).copied().flatten() else {
+            continue;
+        };
+        for endpoint in members {
+            match *endpoint {
+                Endpoint::Chip(gpio) => {
+                    solution.gpio_volts.insert((0, gpio), volts);
                 }
+                Endpoint::ChipOn { board, pin } => {
+                    solution.gpio_volts.insert((board, pin), volts);
+                }
+                Endpoint::Part { part, pin } => {
+                    solution.pin_volts.insert((part, pin), volts);
+                }
+                Endpoint::Rail(_) | Endpoint::BoardRail { .. } => {}
             }
         }
     }

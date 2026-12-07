@@ -6,6 +6,11 @@ Every crate in the workspace and the npm package carry the same version. Release
 
 ## [Unreleased]
 
+### Changed
+
+- `litz-spice` builds Dune with its `xingo-sparse` LU backend instead of the default dense faer backend. The sparsity pattern is analysed once and reused across Newton iterations and transient steps, so large decks factor in sparse time: a 10,000-node RC ladder operating point drops from 38 s and 3.85 GB to 0.5 s and 41 MB. `tests/large.rs` covers 2,000-node linear and 1,000-node nonlinear operating points, plus 500-node transient and AC runs.
+- `litz-board` solves a board past `litz-analog`'s 1,024-node dense cap through the fidelity engine instead of failing. `Board::analog_solve`, `node_voltage` and `node_current` build the same circuit, run it as a SPICE deck, and map the operating point back onto nets, pins and GPIOs. The source-limit and regulator-dropout folds run against that solve, so a large board's supply sags exactly as a small one's; part currents come from the engine's branch currents and the solved node voltages, and an LED's lit state from its solved junction. Transient runs stay with the dense solver. `tests/analog.rs` covers a 1,200-node ladder and a 1,100-node board whose 10 mA-limited supply feeds a 100 Ω load.
+
 ## [0.15.0] - 2026-12-07
 
 ### Added

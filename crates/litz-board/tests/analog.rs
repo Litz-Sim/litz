@@ -1540,3 +1540,102 @@ fn an_mcp6002_has_two_working_followers() {
     assert!((a - 1.65).abs() < 1e-3, "channel A followed {a} V");
     assert!((b - 1.65).abs() < 1e-3, "channel B followed {b} V");
 }
+
+/// A chain of `n` equal resistors from the board's 3V3 rail to ground.
+/// Its taps are what a board past the dense solver's node cap hands to the
+/// fidelity engine.
+fn ladder(n: usize) -> Board {
+    let mut parts = vec![BOARD.to_string()];
+    let mut connections = vec![r#"["esp:3V3","r1:1","",[]]"#.to_string()];
+    for index in 1..=n {
+        parts.push(format!(
+            r#"{{"id":"r{index}","type":"litz-resistor","attrs":{{"value":"1k"}}}}"#
+        ));
+    }
+    for index in 1..n {
+        connections.push(format!(r#"["r{index}:2","r{}:1","",[]]"#, index + 1));
+    }
+    connections.push(format!(r#"["r{n}:2","esp:GND.1","",[]]"#));
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let connections: Vec<&str> = connections.iter().map(String::as_str).collect();
+    board(&parts, &connections)
+}
+
+/// A board with more nets than the dense solver accepts solves its DC
+/// operating point through the fidelity engine, at the same voltages.
+#[test]
+fn a_board_past_the_dense_node_cap_solves_through_the_fidelity_engine() {
+    let n = 1_200;
+    let mut board = ladder(n);
+    board.set_analog(true);
+    let solution = board.analog_solve().expect("the ladder solves");
+    assert!(solution.net_count() > litz_analog::MAX_NODES);
+
+    let volts = solution
+        .node_voltage("r600", "2")
+        .expect("the tap is solved");
+    let expected = 3.3 * (1.0 - 600.0 / n as f64);
+    assert!(
+        (volts - expected).abs() < 1e-6,
+        "the middle tap read {volts} V, expected {expected} V"
+    );
+
+    // A transient still steps the dense solver; the board says so instead of
+    // returning a stale or zero solution.
+    assert!(board.analog_transient(1_000).is_err());
+}
+
+/// The fold loop runs against the fidelity engine too: a current-limited
+/// supply on a large board sags to the limit exactly as it does on a small
+/// one, and its current reads back through the engine's branch current.
+#[test]
+fn a_large_board_folds_a_current_limited_supply() {
+    let n = 1_100;
+    let mut parts = vec![
+        BOARD.to_string(),
+        r#"{"id":"pwr","type":"litz-power-supply","attrs":{"voltage":5.0,"current_limit":0.01}}"#
+            .to_string(),
+        r#"{"id":"load","type":"litz-resistor","attrs":{"value":"100"}}"#.to_string(),
+    ];
+    for index in 1..=n {
+        parts.push(format!(
+            r#"{{"id":"r{index}","type":"litz-resistor","attrs":{{"value":"1k"}}}}"#
+        ));
+    }
+    let mut connections = vec![
+        r#"["pwr:+","load:1","",[]]"#.to_string(),
+        r#"["load:2","esp:GND.1","",[]]"#.to_string(),
+        r#"["pwr:-","esp:GND.1","",[]]"#.to_string(),
+        r#"["pwr:+","r1:1","",[]]"#.to_string(),
+    ];
+    for index in 1..n {
+        connections.push(format!(r#"["r{index}:2","r{}:1","",[]]"#, index + 1));
+    }
+    connections.push(format!(r#"["r{n}:2","esp:GND.1","",[]]"#));
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let connections: Vec<&str> = connections.iter().map(String::as_str).collect();
+
+    let mut board = board(&parts, &connections);
+    board.set_analog(true);
+    let solution = board.analog_solve().expect("the limited board solves");
+    assert!(solution.net_count() > litz_analog::MAX_NODES);
+
+    // The load would draw 50 mA at 5 V; the supply holds 10 mA instead, so
+    // its terminal sits at 10 mA through the 100 Ω load.
+    let positive = solution.node_voltage("pwr", "+").expect("the rail solves");
+    assert!(
+        (positive - 1.0).abs() < 0.01,
+        "the terminal was {positive} V"
+    );
+    let delivered = -solution
+        .current("pwr")
+        .expect("the supply current is readable");
+    assert!(
+        (delivered - 0.01).abs() < 1e-6,
+        "the supply delivered {delivered} A"
+    );
+    let load = solution
+        .current("load")
+        .expect("the load current is readable");
+    assert!((load - 0.01).abs() < 1e-4, "the load carried {load} A");
+}

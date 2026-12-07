@@ -78,7 +78,8 @@
 //! # Limits
 //!
 //! * Dense LU: `O(N^3)` time and `O(N^2)` memory for `N` unknowns. Fine for
-//!   tens of nodes, not thousands.
+//!   tens of nodes, not thousands. A deck that large belongs in `litz-spice`,
+//!   which runs Dune with a sparse LU backend.
 //! * Constant temperature `300 K` ([`THERMAL_VOLTAGE`]); no self-heating.
 //! * Diode: Shockley equation only (no series resistance or junction
 //!   capacitance). BJT: NPN Ebers-Moll transport model with forward/reverse

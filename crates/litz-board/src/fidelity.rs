@@ -14,15 +14,20 @@
 //! Elements owned by a part bound to a vendor model are left out and
 //! replaced by an `X` card, so a vendor subcircuit and the built-in
 //! model never both drive the same pins.
+//!
+//! The same deck is the fallback for a board past the dense solver's node
+//! cap: [`crate::Board::analog_solve`] runs its operating point and
+//! [`analog_solution`] maps the result back onto nets, pins and GPIOs, so a
+//! large board reads voltages, currents and LED state instead of failing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use litz_analog::{Element, THERMAL_VOLTAGE};
+use litz_analog::{DiodeModel, Element, THERMAL_VOLTAGE};
 use litz_spice::{Ac, AcSweep, Error, Solution, SpiceDeck, VendorRegistry};
 
-use crate::analog::Circuit;
-use crate::flatten::{Endpoint, FlatBoard};
+use crate::analog::{AnalogConfig, AnalogSolution, Circuit};
+use crate::flatten::{Endpoint, Engine, FlatBoard};
 
 /// A deck built from the board's current circuit.
 pub struct FidelityDeck {
@@ -35,6 +40,9 @@ pub struct FidelityDeck {
     /// Independent voltage sources as `(flat net, element index)`, so an
     /// AC run can drive one of them without touching the rest.
     sources: Vec<(u16, usize)>,
+    /// Parts whose built-in elements the deck left out in favour of a
+    /// vendor subcircuit.
+    replaced: BTreeSet<u16>,
 }
 
 impl std::fmt::Debug for FidelityDeck {
@@ -92,6 +100,12 @@ impl FidelityDeck {
     /// The deck node name for a flat net, when the net is solved.
     pub fn node_name(&self, net: u16) -> Option<&str> {
         self.net_nodes.get(net as usize)?.as_deref()
+    }
+
+    /// Whether a part's built-in model was replaced by a vendor
+    /// subcircuit, so its element current is not the deck's answer.
+    pub(crate) fn replaces(&self, part: u16) -> bool {
+        self.replaced.contains(&part)
     }
 
     /// The number of flat nets the deck covers.
@@ -236,6 +250,7 @@ pub(crate) fn build(
         deck,
         net_nodes,
         sources,
+        replaced: removed,
     })
 }
 
@@ -248,6 +263,118 @@ fn flat_part(flat: &FlatBoard, id: &str) -> Option<u16> {
 
 fn render_error(error: Error) -> String {
     format!("fidelity: {error}")
+}
+
+/// Turn a fidelity operating point into the board-addressed view the fast
+/// solver would have returned.
+///
+/// The deck numbers its nodes exactly as the circuit does (`n<node>`, `0`
+/// for ground), so every net voltage comes from the deck's own column.
+/// Currents are read where the engine exposes them without a device probe:
+/// a voltage source's branch current, a resistor's `V/R`, an inductor's
+/// branch, and a diode's Shockley current from the two solved terminals.
+/// A part the engine cannot measure keeps no current rather than a guess.
+pub(crate) fn analog_solution(
+    circuit: &Circuit,
+    flat: &FlatBoard,
+    deck: &FidelityDeck,
+    solved: &Solution,
+    config: &AnalogConfig,
+) -> AnalogSolution {
+    let volts: Vec<Option<f64>> = (0..circuit.node_of_net().len() as u16)
+        .map(|net| deck.node_voltage(solved, net))
+        .collect();
+    let elements = circuit.netlist().elements();
+    let mut currents = BTreeMap::new();
+    let mut leds = BTreeSet::new();
+    let mut lit = BTreeSet::new();
+    for &(part, id) in circuit.current_elements() {
+        // A vendor subcircuit replaced the built-in element, so its `V/R`
+        // or Shockley current would describe an element the deck does not
+        // have. The part's own current is the vendor model's to report.
+        if deck.replaces(part) {
+            continue;
+        }
+        let led = is_led(flat, part);
+        if led {
+            leds.insert(part);
+        }
+        let Some(element) = elements.get(id.0) else {
+            continue;
+        };
+        let amps = match *element {
+            Element::Resistor { a, b, ohms } => {
+                match (node_volts(solved, a), node_volts(solved, b)) {
+                    (Some(a), Some(b)) => Some((a - b) / ohms),
+                    _ => None,
+                }
+            }
+            Element::VoltageSource { .. } | Element::AcVoltageSource { .. } => {
+                branch_current(solved, 'v', id.0)
+            }
+            Element::CurrentSource { amps, .. } => Some(amps),
+            // A capacitor holds no current at a DC operating point.
+            Element::Capacitor { .. } => Some(0.0),
+            Element::Inductor { .. } => branch_current(solved, 'l', id.0),
+            Element::Diode {
+                anode,
+                cathode,
+                model,
+            } => diode_current(&model, solved, anode, cathode),
+            _ => None,
+        };
+        if let Some(amps) = amps {
+            currents.insert(part, amps);
+            if led && amps > config.led_lit_amps {
+                lit.insert(part);
+            }
+        }
+    }
+    AnalogSolution::from_net_volts(flat, &volts, currents, leds, lit)
+}
+
+/// The solved voltage at a circuit node, ground included.
+fn node_volts(solved: &Solution, node: usize) -> Option<f64> {
+    if node == 0 {
+        return Some(0.0);
+    }
+    solved
+        .column(&format!("v(n{node})"))
+        .and_then(|column| column.first().copied())
+}
+
+/// The branch current of a voltage source or inductor, as the deck saved it.
+fn branch_current(solved: &Solution, kind: char, element: usize) -> Option<f64> {
+    solved
+        .column(&format!("i({kind}{element})"))
+        .and_then(|column| column.first().copied())
+}
+
+/// A diode's forward current from the two terminals the deck solved.
+///
+/// The model written into the deck is the same saturation current and
+/// ideality, so this is the element's own equation. A reverse-biased model
+/// with a breakdown voltage is left unmeasured: the engine adds the
+/// breakdown current, and reporting the plain junction curve there would be
+/// worse than reporting nothing.
+fn diode_current(
+    model: &DiodeModel,
+    solved: &Solution,
+    anode: usize,
+    cathode: usize,
+) -> Option<f64> {
+    let volts = node_volts(solved, anode)? - node_volts(solved, cathode)?;
+    if model.breakdown_volts.is_some() && volts < 0.0 {
+        return None;
+    }
+    let exponent = (volts / (model.emission_coefficient * THERMAL_VOLTAGE)).min(80.0);
+    Some(model.saturation_current * exponent.exp_m1())
+}
+
+fn is_led(flat: &FlatBoard, part: u16) -> bool {
+    flat.parts
+        .get(usize::from(part))
+        .is_some_and(|part| matches!(&part.engine, Engine::Builtin(engine) if engine == "led"))
 }
 
 /// One netlist element as a SPICE card plus any model card it needs.

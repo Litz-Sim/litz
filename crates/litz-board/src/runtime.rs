@@ -1260,10 +1260,7 @@ impl Board {
             // engine can still describe (a source loop is a valid deck
             // error, but a floating network is not). Fall back to the
             // unfolded circuit: the deck still describes every element.
-            let limited = std::collections::BTreeSet::new();
-            let drooped = std::collections::BTreeMap::new();
-            let converted = std::collections::BTreeMap::new();
-            analog::build(
+            analog::build_unfolded(
                 &self.flat,
                 &self.chip_drive,
                 &self.chip_pwm,
@@ -1271,9 +1268,6 @@ impl Board {
                 &self.parts,
                 &self.analog_config,
                 false,
-                &limited,
-                &drooped,
-                &converted,
                 &self.powered,
                 &driven,
             )
@@ -1356,6 +1350,13 @@ impl Board {
     /// pins costs one solve. A board with no analog elements solves to an
     /// empty solution; a node the solver cannot reference is reported as
     /// floating (`None`), never as 0 V.
+    ///
+    /// A board past [`litz_analog::MAX_NODES`] is solved by the fidelity
+    /// engine instead of failing: the same circuit becomes a SPICE deck, and
+    /// the operating point is mapped back onto nets, pins and GPIOs.
+    /// Current-limited supplies and drooping regulators are folded against
+    /// that solve, so a large board's supply behaves as it does on a small
+    /// one. Transient runs still use the dense solver.
     pub fn analog_solve(&self) -> Result<AnalogSolution, String> {
         self.analog_dc_solution()
     }
@@ -1405,7 +1406,7 @@ impl Board {
             return Ok(cached);
         }
         let driven = self.analog_sources();
-        let solution = analog::solve(
+        let solution = match analog::solve(
             &self.flat,
             &self.chip_drive,
             &self.chip_pwm,
@@ -1414,9 +1415,77 @@ impl Board {
             &self.analog_config,
             &self.powered,
             &driven,
-        )?;
+        ) {
+            Ok(solution) => solution,
+            // The dense solver has a hard node cap. A board past it is still
+            // solvable: the fidelity engine describes the same circuit and
+            // factorises it sparsely. Any other failure keeps the dense
+            // solver's diagnosis, which names the wiring fault precisely.
+            Err(dense_error) => match self.fidelity_operating(&driven) {
+                Ok(Some(solution)) => solution,
+                Ok(None) => return Err(dense_error),
+                Err(error) => return Err(format!("{dense_error}; {error}")),
+            },
+        };
         *self.analog_cache.borrow_mut() = Some(solution.clone());
         Ok(solution)
+    }
+
+    /// The operating point of a board past the dense solver's node cap,
+    /// solved by the fidelity engine.
+    ///
+    /// `None` when the circuit fits: the caller then keeps the dense
+    /// solver's own result or error. The fold loop is the same one
+    /// [`analog::build_operating`] runs, with the engine's solution in
+    /// place of the dense one, so current-limited supplies and drooping
+    /// regulators behave the same on a large board as on a small one.
+    fn fidelity_operating(
+        &self,
+        driven: &BTreeMap<u16, f64>,
+    ) -> Result<Option<AnalogSolution>, String> {
+        let Ok(unfolded) = analog::build_unfolded(
+            &self.flat,
+            &self.chip_drive,
+            &self.chip_pwm,
+            &self.chip_analog,
+            &self.parts,
+            &self.analog_config,
+            false,
+            &self.powered,
+            driven,
+        ) else {
+            return Ok(None);
+        };
+        if unfolded.netlist().node_count() <= litz_analog::MAX_NODES {
+            return Ok(None);
+        }
+        let config = self.analog_config;
+        analog::build_operating_solved(
+            &self.flat,
+            &self.chip_drive,
+            &self.chip_pwm,
+            &self.chip_analog,
+            &self.parts,
+            &config,
+            false,
+            &self.powered,
+            driven,
+            |circuit| {
+                let deck = fidelity::build(circuit, &self.flat, &self.vendor_models)?;
+                let op = deck
+                    .deck
+                    .op()
+                    .map_err(|error| format!("the fidelity engine failed: {error}"))?;
+                Ok(fidelity::analog_solution(
+                    circuit,
+                    &self.flat,
+                    &deck,
+                    &op.solution,
+                    &config,
+                ))
+            },
+        )
+        .map(|(_, solution)| Some(solution))
     }
 
     /// Volts the bus devices source into the analog view, by flat part index.

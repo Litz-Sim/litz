@@ -6,7 +6,10 @@
 //! more than a small MNA solve. It is built on Dune, a pure-Rust,
 //! wasm-ready rewrite of SPICE3f5 and the ngspice device set, and adds
 //! the PSpice dialect translation and vendor model handling that
-//! semiconductor libraries need.
+//! semiconductor libraries need. Dune is built with its `xingo-sparse`
+//! LU backend: the sparsity pattern is analysed once, and each Newton
+//! iteration or transient step refactors the same pattern, so decks with
+//! thousands of nodes do not pay a dense `O(N^3)` factorisation.
 //!
 //! The crate is deliberately independent of `litz-board`: a caller can
 //! load a vendor `.lib`, map its pins, and run a deck without a board,
