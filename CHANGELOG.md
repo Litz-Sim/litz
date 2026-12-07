@@ -6,6 +6,8 @@ Every crate in the workspace and the npm package carry the same version. Release
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-07
+
 ### Changed
 
 - `litz-spice` builds Dune with its `xingo-sparse` LU backend instead of the default dense faer backend. The sparsity pattern is analysed once and reused across Newton iterations and transient steps, so large decks factor in sparse time: a 10,000-node RC ladder operating point drops from 38 s and 3.85 GB to 0.5 s and 41 MB. `tests/large.rs` covers 2,000-node linear and 1,000-node nonlinear operating points, plus 500-node transient and AC runs.

@@ -1300,7 +1300,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litz"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-catalog",
  "litz-core",
@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "litz-8051"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-board",
  "litz-catalog",
@@ -1321,21 +1321,21 @@ dependencies = [
 
 [[package]]
 name = "litz-analog"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "litz-asm"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-8051",
 ]
 
 [[package]]
 name = "litz-avr"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-board",
  "litz-catalog",
@@ -1346,11 +1346,11 @@ dependencies = [
 
 [[package]]
 name = "litz-ble"
-version = "0.15.0"
+version = "0.16.0"
 
 [[package]]
 name = "litz-board"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "chipstream",
  "fatfs",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "litz-catalog"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-diagram",
  "serde",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "litz-ch32v003"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-board",
  "litz-catalog",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "litz-chip-conformance"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-board",
  "litz-catalog",
@@ -1405,14 +1405,14 @@ dependencies = [
 
 [[package]]
 name = "litz-chip-rv32"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "wit-bindgen",
 ]
 
 [[package]]
 name = "litz-cli"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-catalog",
  "litz-diagram",
@@ -1429,18 +1429,18 @@ dependencies = [
 
 [[package]]
 name = "litz-core"
-version = "0.15.0"
+version = "0.16.0"
 
 [[package]]
 name = "litz-decode"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-core",
 ]
 
 [[package]]
 name = "litz-diagram"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1449,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "litz-editor"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-catalog",
  "litz-diagram",
@@ -1463,7 +1463,7 @@ version = "0.1.0"
 
 [[package]]
 name = "litz-engine"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-8051",
  "litz-avr",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "litz-esp"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "gdbstub",
  "litz-ble",
@@ -1590,15 +1590,15 @@ dependencies = [
 
 [[package]]
 name = "litz-fixture"
-version = "0.15.0"
+version = "0.16.0"
 
 [[package]]
 name = "litz-ieee802154"
-version = "0.15.0"
+version = "0.16.0"
 
 [[package]]
 name = "litz-mcp"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-catalog",
  "litz-core",
@@ -1610,14 +1610,14 @@ dependencies = [
 
 [[package]]
 name = "litz-mcu"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-core",
 ]
 
 [[package]]
 name = "litz-mcu-wasm"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-ble",
  "litz-board",
@@ -1636,14 +1636,14 @@ dependencies = [
 
 [[package]]
 name = "litz-mcu-wit"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "wit-parser 0.261.0",
 ]
 
 [[package]]
 name = "litz-net"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "getrandom 0.4.3",
  "rustls",
@@ -1653,42 +1653,42 @@ dependencies = [
 
 [[package]]
 name = "litz-part-74hc595"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "wit-bindgen",
 ]
 
 [[package]]
 name = "litz-part-display"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-part-sdk",
 ]
 
 [[package]]
 name = "litz-part-eeprom"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-part-sdk",
 ]
 
 [[package]]
 name = "litz-part-runaway"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-part-sdk",
 ]
 
 [[package]]
 name = "litz-part-sdk"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "wit-bindgen",
 ]
 
 [[package]]
 name = "litz-part-wasm"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-core",
  "wasmtime",
@@ -1696,14 +1696,14 @@ dependencies = [
 
 [[package]]
 name = "litz-part-wit"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "wit-parser 0.261.0",
 ]
 
 [[package]]
 name = "litz-project"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-diagram",
  "serde",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "litz-radio"
-version = "0.15.0"
+version = "0.16.0"
 
 [[package]]
 name = "litz-riscv-rv32"
@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "litz-rp"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-board",
  "litz-catalog",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "litz-rp2350"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-board",
  "litz-catalog",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "litz-spice"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "dune-core",
  "dune-netlist",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "litz-wasm"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "litz-asm",
  "litz-board",
