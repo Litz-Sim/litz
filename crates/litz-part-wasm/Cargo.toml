@@ -15,5 +15,4 @@ homepage.workspace = true
 
 [dependencies]
 litz-core = { workspace = true }
-litz-part-wit = { workspace = true }
 wasmtime = "50"

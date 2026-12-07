@@ -1977,7 +1977,6 @@ name = "litz-part-wasm"
 version = "0.15.0"
 dependencies = [
  "litz-core",
- "litz-part-wit",
  "wasmtime",
 ]
 
