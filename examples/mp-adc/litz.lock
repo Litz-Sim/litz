@@ -13,7 +13,7 @@ sha256 = "a8d86cc557a28cc146c22c549704ca24825cc01053c6445f1511cdfc8396ecad"
 [[entry]]
 type = "litz-potentiometer"
 version = "1.0.0"
-sha256 = "162e37271f2589ae6135cc0a330a4a5e21989560ffb2035f5a4954a3dd90ea84"
+sha256 = "dfa3c69747008db1ffda7721fe8cb6b25c9cef7e3ae223384c72730e980a07a2"
 
 [[entry]]
 type = "litz-resistor"
