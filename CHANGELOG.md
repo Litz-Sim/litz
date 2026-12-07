@@ -6,6 +6,8 @@ Every crate in the workspace and the npm package carry the same version. Release
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-07
+
 ### Added
 
 - `litz-ay-3-8910`, `litz-ay-3-8912` and `litz-ym2149`, the General Instrument and Yamaha PSG family. The MIT `psg` core's three tone dividers, 17-bit noise generator and envelope generator sit behind the `BDIR`/`BC1`/`BC2` bus decode, the two 8-bit I/O ports, reset and the analog pin; the YM2149 adds its finer envelope DAC and the `SEL` clock halver.
