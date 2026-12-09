@@ -174,9 +174,6 @@ export class Litz {
       throw new LitzError("createSession needs the diagram.json text as `diagram`");
     }
     const fleets = Array.isArray(boardImages) ? boardImages : [];
-    if (fleets.length === 0 && (app === undefined || app === null)) {
-      throw new LitzError("createSession needs the application image as `app`");
-    }
     if (
       fleets.some(
         (board) =>
@@ -214,7 +211,7 @@ export class Litz {
     const ptableBytes = optionalBytes(ptable, "ptable");
     const spec = { diagram };
     const buffers = [];
-    if (fleets.length === 0) {
+    if (fleets.length === 0 && app !== undefined && app !== null) {
       const appBytes = bytesOf(app, "app");
       if (appBytes.length === 0) {
         throw new LitzError("createSession needs the application image as `app`");
@@ -228,7 +225,7 @@ export class Litz {
       if (romBuf.len > 0) spec.rom = { ptr: romBuf.ptr, len: romBuf.len };
       if (bootBuf.len > 0) spec.boot = { ptr: bootBuf.ptr, len: bootBuf.len };
       if (ptableBuf.len > 0) spec.ptable = { ptr: ptableBuf.ptr, len: ptableBuf.len };
-    } else {
+    } else if (fleets.length > 0) {
       spec.boards = fleets.map((board) => {
         const appBuf = hold(io, bytesOf(board.app, "board.app"));
         const romBuf = hold(io, optionalBytes(board.rom, "board.rom"));

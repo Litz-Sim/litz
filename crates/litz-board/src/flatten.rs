@@ -357,7 +357,7 @@ impl FlatBoard {
                     .is_some()
             })
             .collect();
-        if board_instances.is_empty() {
+        if board_instances.is_empty() && circuit.parts.is_empty() {
             return Err(BuildError::Message(
                 "the diagram has no development board to run".into(),
             ));

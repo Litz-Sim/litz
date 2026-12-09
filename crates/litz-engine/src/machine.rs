@@ -559,7 +559,7 @@ pub struct BootedFleet {
 fn find_boards<'a>(
     circuit: &'a Circuit,
     registry: &'a Registry,
-) -> Result<Vec<(&'a str, &'a litz_catalog::BoardInfo)>, String> {
+) -> Vec<(&'a str, &'a litz_catalog::BoardInfo)> {
     let mut found = Vec::new();
     for part in &circuit.parts {
         let Some(manifest) = registry.get(&part.type_key) else {
@@ -569,10 +569,7 @@ fn find_boards<'a>(
             found.push((part.id.as_str(), info));
         }
     }
-    if found.is_empty() {
-        return Err("the diagram has no development board".into());
-    }
-    Ok(found)
+    found
 }
 
 /// Boot one chip per development board, all attached to one shared circuit.
@@ -595,7 +592,29 @@ pub fn boot_fleet(
         }
     }
     let circuit = Circuit::from_json(diagram).map_err(|e| e.to_string())?;
-    let boards = find_boards(&circuit, &registry)?;
+    let boards = find_boards(&circuit, &registry);
+    if boards.is_empty() {
+        if !images.is_empty() {
+            return Err("the diagram has no development board".into());
+        }
+        let flat = FlatBoard::build(&circuit, &registry).map_err(|e| e.to_string())?;
+        let mut board = Board::new(flat)
+            .map_err(|e| e.to_string())?
+            .with_analog(options.analog);
+        let network = board.network().cloned();
+        if let Some(config) = network {
+            board.set_network(config);
+        }
+        // Settle the initial DC operating point at t = 0 so probes and part states are valid.
+        board.advance_to(0);
+        let shared = Rc::new(RefCell::new(board));
+        return Ok(BootedFleet {
+            chips: Vec::new(),
+            board: shared,
+            circuit,
+            ids: Vec::new(),
+        });
+    }
     if images.is_empty() {
         return Err("no application image: app_len is 0".into());
     }

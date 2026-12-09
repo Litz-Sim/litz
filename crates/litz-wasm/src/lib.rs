@@ -413,29 +413,31 @@ pub mod abi {
         };
 
         let session = if boards.is_empty() {
-            let Some(app) = app else {
-                return error_u32("no application image: app_len is 0");
-            };
-            let rom = rom
-                .map(|r| memory::to_vec(r.ptr, r.len))
-                .unwrap_or_default();
-            let boot = boot
-                .map(|r| memory::to_vec(r.ptr, r.len))
-                .unwrap_or_default();
-            let ptable = ptable
-                .map(|r| memory::to_vec(r.ptr, r.len))
-                .unwrap_or_default();
-            let app = memory::to_vec(app.ptr, app.len);
-            Session::with_options(
-                &diagram,
-                litz_engine::machine::Images {
-                    rom: &rom,
-                    bootloader: &boot,
-                    partition_table: &ptable,
-                    app: &app,
-                },
-                &options,
-            )
+            match app {
+                None => Session::with_fleet(&diagram, &[], &options),
+                Some(app) => {
+                    let rom = rom
+                        .map(|r| memory::to_vec(r.ptr, r.len))
+                        .unwrap_or_default();
+                    let boot = boot
+                        .map(|r| memory::to_vec(r.ptr, r.len))
+                        .unwrap_or_default();
+                    let ptable = ptable
+                        .map(|r| memory::to_vec(r.ptr, r.len))
+                        .unwrap_or_default();
+                    let app = memory::to_vec(app.ptr, app.len);
+                    Session::with_options(
+                        &diagram,
+                        litz_engine::machine::Images {
+                            rom: &rom,
+                            bootloader: &boot,
+                            partition_table: &ptable,
+                            app: &app,
+                        },
+                        &options,
+                    )
+                }
+            }
         } else {
             let mut owned = Vec::with_capacity(boards.len());
             for spec in boards {

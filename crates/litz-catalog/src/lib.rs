@@ -703,6 +703,10 @@ impl Registry {
                 include_str!("../builtin/parts/litz-lm386.toml"),
             ),
             (
+                "litz-ne555",
+                include_str!("../builtin/parts/litz-ne555.toml"),
+            ),
+            (
                 "litz-tda2822m",
                 include_str!("../builtin/parts/litz-tda2822m.toml"),
             ),

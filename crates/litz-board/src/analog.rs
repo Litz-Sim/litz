@@ -673,6 +673,7 @@ pub(crate) struct Circuit {
     pin_names: Vec<Vec<String>>,
     current_elements: Vec<(u16, ElementId)>,
     leds: BTreeSet<u16>,
+    ne555s: Vec<Ne555Instance>,
 }
 
 impl Circuit {
@@ -699,6 +700,10 @@ impl Circuit {
     /// delivers.
     pub(crate) fn current_elements(&self) -> &[(u16, ElementId)] {
         &self.current_elements
+    }
+
+    pub(crate) fn ne555s(&self) -> &[Ne555Instance] {
+        &self.ne555s
     }
 
     /// Formats an analog solver error with board part IDs and pin names when
@@ -944,17 +949,31 @@ pub(crate) fn build(
         }
     }
 
+    let mut ground_net = rail_nets.get(&Rail::Gnd).copied();
+    let mut unused_rail_gnd: Option<usize> = None;
+    if let Some(g) = ground_net
+        && flat.nets.get(g).is_some_and(|members| members.len() <= 1)
+    {
+        for model in &models {
+            if let Model::VoltageSource { n: Some(n), .. } = model {
+                sets.union(*n, ground);
+                ground_net = Some(*n);
+                unused_rail_gnd = Some(g);
+                break;
+            }
+        }
+    }
+
     let ground_root = sets.find(ground);
     let mut solvable = |net: usize| sets.find(net) == ground_root;
 
     // Node 0 is ground. A net tied to ground by a rail gets node 0; any other
     // net in that component gets its own node. A component with no ground is
     // left out, so its nodes stay `None` (high impedance).
-    let ground_net = rail_nets.get(&Rail::Gnd).copied();
     let mut node_of_net = vec![None; net_count];
     let mut next_node = 1usize;
     for (net, slot) in node_of_net.iter_mut().enumerate() {
-        if !solvable(net) {
+        if Some(net) == unused_rail_gnd || !solvable(net) {
             continue;
         }
         if Some(net) == ground_net {
@@ -1080,6 +1099,7 @@ pub(crate) fn build(
 
     let mut current_elements: Vec<(u16, ElementId)> = Vec::new();
     let mut leds = BTreeSet::new();
+    let mut ne555s: Vec<Ne555Instance> = Vec::new();
     // Everything added before the models is a rail or a chip driver, which
     // belongs to no part.
     let mut element_parts: Vec<Option<u16>> = vec![None; netlist.len()];
@@ -1092,6 +1112,7 @@ pub(crate) fn build(
             config,
             &mut current_elements,
             &mut leds,
+            &mut ne555s,
         )?;
         element_parts.extend(std::iter::repeat_n(
             Some(model.owner()),
@@ -1109,6 +1130,7 @@ pub(crate) fn build(
         pin_names: flat.parts.iter().map(|part| part.pins.clone()).collect(),
         current_elements,
         leds,
+        ne555s,
     })
 }
 
@@ -1318,6 +1340,30 @@ enum Model {
         part: u16,
         channels: Vec<OpAmpChannel>,
     },
+    Ne555 {
+        part: u16,
+        vcc: Option<usize>,
+        gnd: Option<usize>,
+        trig: Option<usize>,
+        out: Option<usize>,
+        reset: Option<usize>,
+        ctrl: Option<usize>,
+        thres: Option<usize>,
+        disch: Option<usize>,
+    },
+}
+
+/// Runtime metadata for one NE555 timer in the MNA netlist.
+#[derive(Clone, Debug)]
+pub(crate) struct Ne555Instance {
+    pub vcc: Option<usize>,
+    pub gnd: Option<usize>,
+    pub trig: Option<usize>,
+    pub reset: Option<usize>,
+    pub ctrl: Option<usize>,
+    pub thres: Option<usize>,
+    pub out_source: Option<ElementId>,
+    pub disch_res: Option<ElementId>,
 }
 
 /// One channel of a multi-channel op-amp package, with its terminals resolved
@@ -1354,7 +1400,8 @@ impl Model {
             | Model::Pnp { part, .. }
             | Model::Mosfet { part, .. }
             | Model::OpAmp { part, .. }
-            | Model::OpAmpBank { part, .. } => part,
+            | Model::OpAmpBank { part, .. }
+            | Model::Ne555 { part, .. } => part,
         }
     }
 
@@ -1499,6 +1546,27 @@ impl Model {
                 source: Some(s),
                 ..
             } => sets.union(*d, *s),
+            Model::Ne555 {
+                vcc,
+                gnd,
+                trig,
+                out,
+                reset,
+                ctrl,
+                thres,
+                disch,
+                ..
+            } => {
+                let terminals = [*vcc, *gnd, *trig, *out, *reset, *ctrl, *thres, *disch];
+                let mut first: Option<usize> = None;
+                for net in terminals.into_iter().flatten() {
+                    if let Some(root) = first {
+                        sets.union(root, net);
+                    } else {
+                        first = Some(net);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1549,6 +1617,7 @@ impl Model {
         config: &AnalogConfig,
         currents: &mut Vec<(u16, ElementId)>,
         leds: &mut BTreeSet<u16>,
+        ne555s: &mut Vec<Ne555Instance>,
     ) -> Result<(), String> {
         let node = |net: Option<usize>| -> Option<usize> {
             let net = net?;
@@ -2098,6 +2167,82 @@ impl Model {
                     }
                 }
             }
+            Model::Ne555 {
+                vcc,
+                gnd,
+                trig,
+                out,
+                reset,
+                ctrl,
+                thres,
+                disch,
+                ..
+            } => {
+                let vcc_n = node(*vcc);
+                let gnd_n = node(*gnd);
+                let ctrl_n = node(*ctrl);
+                let out_n = node(*out);
+                let disch_n = node(*disch);
+
+                if let (Some(v), Some(c)) = (vcc_n, ctrl_n) {
+                    add(
+                        netlist,
+                        Element::Resistor {
+                            a: v,
+                            b: c,
+                            ohms: 5_000.0,
+                        },
+                        "ne555 upper divider",
+                    )?;
+                }
+                if let (Some(c), Some(g)) = (ctrl_n, gnd_n) {
+                    add(
+                        netlist,
+                        Element::Resistor {
+                            a: c,
+                            b: g,
+                            ohms: 10_000.0,
+                        },
+                        "ne555 lower divider",
+                    )?;
+                }
+                let out_source = if let (Some(o), Some(g)) = (out_n, gnd_n) {
+                    Some(add(
+                        netlist,
+                        Element::VoltageSource {
+                            p: o,
+                            n: g,
+                            volts: 0.0,
+                        },
+                        "ne555 output",
+                    )?)
+                } else {
+                    None
+                };
+                let disch_res = if let (Some(d), Some(g)) = (disch_n, gnd_n) {
+                    Some(add(
+                        netlist,
+                        Element::Resistor {
+                            a: d,
+                            b: g,
+                            ohms: 10.0,
+                        },
+                        "ne555 discharge",
+                    )?)
+                } else {
+                    None
+                };
+                ne555s.push(Ne555Instance {
+                    vcc: vcc_n,
+                    gnd: gnd_n,
+                    trig: node(*trig),
+                    reset: node(*reset),
+                    ctrl: ctrl_n,
+                    thres: node(*thres),
+                    out_source,
+                    disch_res,
+                });
+            }
         }
         Ok(())
     }
@@ -2645,6 +2790,38 @@ fn part_model(
                 channels,
             })
         }
+        "lm386" => {
+            let supply = rail_of_net(rails, net(pin(&["VS", "VCC", "V+"])), config).unwrap_or(5.0);
+            let ground = rail_of_net(rails, net(pin(&["GND", "V-"])), config).unwrap_or(0.0);
+            let gain = part
+                .attrs
+                .get("gain")
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(20.0)
+                .clamp(20.0, 200.0);
+            Some(Model::OpAmp {
+                part: index,
+                plus: net(pin(&["IN+", "plus", "+"])),
+                minus: net(pin(&["IN-", "minus", "-"])),
+                out: net(pin(&["OUT", "out"])),
+                model: OpAmpModel {
+                    gain,
+                    rail_low: ground + 0.12,
+                    rail_high: (supply - 0.12).max(ground + 0.2),
+                },
+            })
+        }
+        "ne555" => Some(Model::Ne555 {
+            part: index,
+            vcc: net(pin(&["VCC", "VDD", "V+"])),
+            gnd: net(pin(&["GND", "VSS", "V-"])),
+            trig: net(pin(&["TRIG", "TR"])),
+            out: net(pin(&["OUT", "Q"])),
+            reset: net(pin(&["RESET", "RST"])),
+            ctrl: net(pin(&["CTRL", "CV"])),
+            thres: net(pin(&["THRES", "THR", "TH"])),
+            disch: net(pin(&["DISCH", "DIS"])),
+        }),
         _ => None,
     }
 }
@@ -3027,6 +3204,84 @@ mod tests {
             at(0),
             at(1),
             at(2)
+        );
+    }
+
+    #[test]
+    fn ne555_astable_oscillates_with_battery() {
+        let json = r#"{
+            "version": 1,
+            "parts": [
+                { "id": "bat", "type": "litz-battery", "attrs": { "voltage": 3.7 } },
+                { "id": "ic", "type": "litz-ne555" },
+                { "id": "ra", "type": "litz-resistor", "attrs": { "value": "1000" } },
+                { "id": "rb", "type": "litz-resistor", "attrs": { "value": "10000" } },
+                { "id": "c1", "type": "litz-capacitor", "attrs": { "value": "100n" } },
+                { "id": "rled", "type": "litz-resistor", "attrs": { "value": "220" } },
+                { "id": "led", "type": "litz-led", "attrs": { "color": "green" } }
+            ],
+            "connections": [
+                ["bat:+", "ic:VCC", "red", []],
+                ["bat:+", "ic:RESET", "red", []],
+                ["bat:-", "ic:GND", "black", []],
+                ["bat:+", "ra:1", "red", []],
+                ["ra:2", "ic:DISCH", "green", []],
+                ["ic:DISCH", "rb:1", "green", []],
+                ["rb:2", "ic:THRES", "green", []],
+                ["ic:THRES", "ic:TRIG", "green", []],
+                ["ic:TRIG", "c1:1", "green", []],
+                ["c1:2", "bat:-", "black", []],
+                ["ic:OUT", "rled:1", "green", []],
+                ["rled:2", "led:A", "green", []],
+                ["led:C", "bat:-", "black", []]
+            ]
+        }"#;
+        let circuit = litz_diagram::Circuit::from_json(json).unwrap();
+        let registry = litz_catalog::Registry::builtin();
+        let flat = FlatBoard::build(&circuit, &registry).unwrap();
+        let mut board = crate::Board::new(flat).unwrap().with_analog(true);
+        let mut min_out = f64::INFINITY;
+        let mut max_out = f64::NEG_INFINITY;
+        for step in 1..=60u64 {
+            board.analog_advance(step * 100_000).unwrap();
+            if let Some(v) = board.node_voltage("ic", "OUT") {
+                min_out = min_out.min(v);
+                max_out = max_out.max(v);
+            }
+        }
+        assert!(max_out > 2.5, "expected NE555 high output, got {max_out}");
+        assert!(min_out < 0.5, "expected NE555 low output, got {min_out}");
+    }
+
+    #[test]
+    fn lm386_mna_amplifies_differential_input() {
+        let json = r#"{
+            "version": 1,
+            "parts": [
+                { "id": "vcc", "type": "litz-battery", "attrs": { "voltage": 5.0 } },
+                { "id": "vin", "type": "litz-battery", "attrs": { "voltage": 0.05 } },
+                { "id": "amp", "type": "litz-lm386", "attrs": { "gain": "20", "supply": "5" } },
+                { "id": "rl", "type": "litz-resistor", "attrs": { "value": "1000" } }
+            ],
+            "connections": [
+                ["vcc:+", "amp:VS", "red", []],
+                ["vcc:-", "amp:GND", "black", []],
+                ["vcc:-", "vin:-", "black", []],
+                ["vin:+", "amp:IN+", "green", []],
+                ["vcc:-", "amp:IN-", "black", []],
+                ["amp:OUT", "rl:1", "green", []],
+                ["rl:2", "vcc:-", "black", []]
+            ]
+        }"#;
+        let circuit = litz_diagram::Circuit::from_json(json).unwrap();
+        let registry = litz_catalog::Registry::builtin();
+        let flat = FlatBoard::build(&circuit, &registry).unwrap();
+        let mut board = crate::Board::new(flat).unwrap().with_analog(true);
+        board.analog_advance(50_000).unwrap();
+        let vout = board.node_voltage("amp", "OUT").unwrap();
+        assert!(
+            (vout - 3.5).abs() < 1e-3,
+            "expected ~3.5V (2.5V mid-rail bias + 20 * 0.05V), got {vout}"
         );
     }
 }

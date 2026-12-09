@@ -53,6 +53,8 @@ pub(crate) struct Session {
     /// How the last `run` ended, per board; the merged stop is the most
     /// significant one any board reported.
     stops: Vec<Stop>,
+    /// Simulated nanoseconds when running a boardless (0-MCU) circuit.
+    boardless_ns: u64,
 }
 
 impl Session {
@@ -115,12 +117,16 @@ impl Session {
             consoles: vec![Vec::new(); count],
             decodes: Vec::new(),
             stops: vec![Stop::Budget; count],
+            boardless_ns: 0,
         })
     }
 
     /// Simulated milliseconds since reset, saturating at `u32::MAX`
     /// (about 49.7 days of simulated time).
     pub(crate) fn ms(&self) -> u32 {
+        if self.chips.is_empty() {
+            return (self.boardless_ns / 1_000_000) as u32;
+        }
         let seconds = self
             .chips
             .iter()
@@ -134,6 +140,22 @@ impl Session {
     /// microsecond; the host decides how much simulated time a call should
     /// cover by its step budget.
     pub(crate) fn run(&mut self, steps: u32) -> u32 {
+        if self.chips.is_empty() {
+            let substeps = u64::from(steps.clamp(1, 200));
+            const STEP_NS: u64 = 50_000;
+            let mut board = self.board.borrow_mut();
+            let use_analog = board.analog_enabled();
+            for _ in 0..substeps {
+                self.boardless_ns = self.boardless_ns.saturating_add(STEP_NS);
+                let tick = self.boardless_ns;
+                board.advance_to(tick);
+                if use_analog {
+                    let _ = board.analog_advance(tick);
+                }
+            }
+            drop(board);
+            return self.ms();
+        }
         for (index, chip) in self.chips.iter_mut().enumerate() {
             let result = chip.run(u64::from(steps));
             self.stops[index] = result.stop;
@@ -405,7 +427,10 @@ impl Session {
 
     /// The chip's name, clock and flash layout, as the host spells them.
     pub(crate) fn chip_info_json(&self) -> String {
-        let info = self.chips[0].info();
+        let Some(first) = self.chips.first() else {
+            return r#"{"name":"boardless","cpuHz":0,"flash":{"size":0,"bootloader":0,"partitionTable":0,"app":0}}"#.to_string();
+        };
+        let info = first.info();
         format!(
             r#"{{"name":{},"cpuHz":{},"flash":{{"size":{},"bootloader":{},"partitionTable":{},"app":{}}}}}"#,
             json_string(&info.name),
@@ -566,13 +591,21 @@ impl Session {
     }
 
     pub(crate) fn conflict_count(&self) -> u32 {
-        self.chips[0].conflicts().len() as u32
+        if let Some(chip) = self.chips.first() {
+            chip.conflicts().len() as u32
+        } else {
+            self.board.borrow().conflicts().len() as u32
+        }
     }
 
     /// Text for one conflict. A fault that belongs to no particular net (a
     /// board that would not settle) is reported without the `net` prefix.
     pub(crate) fn conflict_text(&self, index: u32) -> Option<String> {
-        let conflicts = self.chips[0].conflicts();
+        let conflicts = if let Some(chip) = self.chips.first() {
+            chip.conflicts()
+        } else {
+            self.board.borrow().conflicts().to_vec()
+        };
         let conflict = conflicts.get(index as usize)?;
         Some(if conflict.net == NO_NET {
             format!("board: {}", conflict.detail)
@@ -583,7 +616,12 @@ impl Session {
 
     /// Part-state code for the ABI, or `-1` when the diagram has no such part.
     pub(crate) fn state_of(&self, id: &str) -> i32 {
-        match self.chips[0].state(id) {
+        let state = if let Some(chip) = self.chips.first() {
+            chip.state(id)
+        } else {
+            self.board.borrow().state(id)
+        };
+        match state {
             None => -1,
             Some(state) => state_code(state),
         }
@@ -591,7 +629,12 @@ impl Session {
 
     /// The number behind a state code, or `0` when the state has none.
     pub(crate) fn value_of(&self, id: &str) -> f64 {
-        self.chips[0].state(id).map(state_value).unwrap_or(0.0)
+        let state = if let Some(chip) = self.chips.first() {
+            chip.state(id)
+        } else {
+            self.board.borrow().state(id)
+        };
+        state.map(state_value).unwrap_or(0.0)
     }
 
     /// Number of parts the diagram declares. Board-expanded parts such as
@@ -614,10 +657,20 @@ impl Session {
     /// the circuit routes the switch to a pin. That is why a switch in series
     /// with an LED lights it here as well.
     pub(crate) fn press(&mut self, id: &str, pressed: bool) -> Result<(), String> {
-        if self.chips[0].state(id).is_none() {
+        if self.state_of(id) < 0 {
             return Err(format!("no part {id:?} in the diagram"));
         }
-        if self.chips[0].press(id, pressed) {
+        let ok = if let Some(chip) = self.chips.first_mut() {
+            chip.press(id, pressed)
+        } else {
+            let mut board = self.board.borrow_mut();
+            let hit = board.press(id, pressed, self.boardless_ns);
+            if hit {
+                board.advance_to(self.boardless_ns);
+            }
+            hit
+        };
+        if ok {
             Ok(())
         } else {
             Err(format!(
@@ -628,10 +681,20 @@ impl Session {
 
     /// Move a continuous control such as a potentiometer's knob.
     pub(crate) fn set_control(&mut self, id: &str, permille: u16) -> Result<(), String> {
-        if self.chips[0].state(id).is_none() {
+        if self.state_of(id) < 0 {
             return Err(format!("no part {id:?} in the diagram"));
         }
-        if self.chips[0].set_control(id, permille) {
+        let ok = if let Some(chip) = self.chips.first_mut() {
+            chip.set_control(id, permille)
+        } else {
+            let mut board = self.board.borrow_mut();
+            let hit = board.set_control(id, permille, self.boardless_ns);
+            if hit {
+                board.advance_to(self.boardless_ns);
+            }
+            hit
+        };
+        if ok {
             Ok(())
         } else {
             Err(format!("part {id:?} has no continuous control"))
@@ -648,10 +711,17 @@ impl Session {
         name: &str,
         value: &str,
     ) -> Result<(), String> {
-        if self.chips[0].set_named_control(id, name, value) {
+        let ok = if let Some(chip) = self.chips.first_mut() {
+            chip.set_named_control(id, name, value)
+        } else {
+            self.board
+                .borrow_mut()
+                .set_named_control(id, name, value, self.boardless_ns)
+        };
+        if ok {
             return Ok(());
         }
-        if self.chips[0].state(id).is_none() {
+        if self.state_of(id) < 0 {
             return Err(format!("no part {id:?} in the diagram"));
         }
         Err(format!("part {id:?} has no control {name:?}"))
@@ -679,7 +749,11 @@ impl Session {
 
     /// The level on one of a part's own pins, when the part has it.
     pub(crate) fn part_pin_level(&self, id: &str, pin: Option<&str>) -> Option<litz_core::Level> {
-        self.chips[0].part_pin_level(id, pin)
+        if let Some(chip) = self.chips.first() {
+            chip.part_pin_level(id, pin)
+        } else {
+            self.board.borrow().part_pin_level(id, pin?)
+        }
     }
 
     /// Voltage on one named pin of a part, from the analog solve.
@@ -720,18 +794,23 @@ impl Session {
 
     /// The level the chip sees on one of its own pads, by GPIO number.
     pub(crate) fn gpio_level(&self, pin: u8) -> Option<litz_core::Level> {
-        self.chips[0].gpio_level(pin)
+        self.chips.first()?.gpio_level(pin)
     }
 
     /// The firmware's own free-heap figure, when the backend can ask it.
     pub(crate) fn sample_heap(&mut self) -> Result<u32, String> {
-        self.chips[0].sample_heap()
+        let Some(chip) = self.chips.first_mut() else {
+            return Err("boardless session has no MCU".into());
+        };
+        chip.sample_heap()
     }
 
     /// Bytes typed into the serial monitor, straight into the console's
     /// receive path.
     pub(crate) fn write_serial(&mut self, data: &[u8]) {
-        self.chips[0].write_console(data);
+        if let Some(chip) = self.chips.first_mut() {
+            chip.write_console(data);
+        }
     }
 }
 

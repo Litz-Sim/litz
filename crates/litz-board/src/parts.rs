@@ -181,6 +181,7 @@ pub(crate) fn build_with_controls(
         "bjt" => crate::pin_parts::Bjt::build(part),
         "mosfet" => crate::pin_parts::Mosfet::build(part),
         "opamp" | "op-amp" => crate::pin_parts::Opamp::build(part),
+        "ne555" => crate::pin_parts::AnalogShell::build(part),
         "mcp6001" => crate::mcp600x::build(part, 1),
         "mcp6002" => crate::mcp600x::build(part, 2),
         "mcp6004" => crate::mcp600x::build(part, 4),

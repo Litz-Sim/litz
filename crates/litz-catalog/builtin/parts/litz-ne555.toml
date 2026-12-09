@@ -1,0 +1,50 @@
+[part]
+id = "litz-ne555"
+name = "NE555 Timer"
+version = "1.0.0"
+description = "Precision analog/digital timer IC (astable, monostable, PWM)"
+license = "MIT"
+
+[pins.GND]
+kind = "ground"
+number = 1
+label = "ground"
+
+[pins.TRIG]
+kind = "passive"
+number = 2
+label = "trigger (active below 1/3 VCC)"
+
+[pins.OUT]
+kind = "passive"
+number = 3
+label = "timer output"
+
+[pins.RESET]
+kind = "passive"
+number = 4
+label = "active-low reset"
+
+[pins.CTRL]
+kind = "passive"
+number = 5
+label = "control voltage (2/3 VCC nominal)"
+
+[pins.THRES]
+kind = "passive"
+number = 6
+label = "threshold (active above 2/3 VCC)"
+
+[pins.DISCH]
+kind = "passive"
+number = 7
+label = "open-collector discharge"
+
+[pins.VCC]
+kind = "power"
+number = 8
+label = "positive supply"
+
+[simulation]
+backend = "builtin"
+engine = "ne555"

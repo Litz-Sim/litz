@@ -74,6 +74,7 @@ struct TransientRun {
     dt_ns: u64,
     at_ns: Tick,
     solution: AnalogSolution,
+    ne555_states: Vec<bool>,
 }
 
 /// How often a net is driven two ways at once.
@@ -1127,6 +1128,7 @@ impl Board {
                 ));
             }
         }
+        self.sample_analog(to_ns);
         self.analog_transient
             .as_ref()
             .map(|run| run.solution.clone())
@@ -1158,12 +1160,14 @@ impl Board {
         let run = litz_analog::Transient::with_zero_state(circuit.netlist())
             .map_err(|e| format!("analog: the transient could not start: {e}"))?;
         let solution = circuit.initial_solution();
+        let ne555_states = vec![false; circuit.ne555s().len()];
         self.analog_transient = Some(TransientRun {
             run,
             circuit,
             dt_ns,
             at_ns: 0,
             solution,
+            ne555_states,
         });
         Ok(())
     }
@@ -1175,6 +1179,49 @@ impl Board {
             .analog_transient
             .as_mut()
             .ok_or_else(|| "analog: no transient is running".to_string())?;
+        if !run.ne555_states.is_empty() {
+            let mut src_updates: Vec<(litz_analog::ElementId, f64)> = Vec::new();
+            let mut res_updates: Vec<(litz_analog::ElementId, f64)> = Vec::new();
+            {
+                let prev_v = run.run.solution().map(|s| s.node_volts.as_slice());
+                let node_v = |node: Option<usize>| -> Option<f64> {
+                    let n = node?;
+                    prev_v.and_then(|v| v.get(n).copied())
+                };
+                for (idx, inst) in run.circuit.ne555s().iter().enumerate() {
+                    let v_vcc = node_v(inst.vcc).unwrap_or(5.0);
+                    let v_gnd = node_v(inst.gnd).unwrap_or(0.0);
+                    let v_ctrl = node_v(inst.ctrl)
+                        .unwrap_or_else(|| v_gnd + (2.0 / 3.0) * (v_vcc - v_gnd));
+                    let v_trig_th = v_gnd + 0.5 * (v_ctrl - v_gnd);
+                    let v_trig = node_v(inst.trig).unwrap_or(v_vcc);
+                    let v_thres = node_v(inst.thres).unwrap_or(v_gnd);
+                    let v_reset = node_v(inst.reset).unwrap_or(v_vcc);
+                    let q = &mut run.ne555_states[idx];
+                    if v_reset < v_gnd + 0.7 {
+                        *q = false;
+                    } else if v_trig < v_trig_th {
+                        *q = true;
+                    } else if v_thres > v_ctrl {
+                        *q = false;
+                    }
+                    if let Some(src) = inst.out_source {
+                        let out_v = if *q { (v_vcc - v_gnd - 0.1).max(0.0) } else { 0.05 };
+                        src_updates.push((src, out_v));
+                    }
+                    if let Some(res) = inst.disch_res {
+                        let disch_ohms = if *q { 1e9 } else { 10.0 };
+                        res_updates.push((res, disch_ohms));
+                    }
+                }
+            }
+            for (src, out_v) in src_updates {
+                let _ = run.run.set_source_voltage(src, out_v);
+            }
+            for (res, disch_ohms) in res_updates {
+                let _ = run.run.set_resistance(res, disch_ohms);
+            }
+        }
         let solved = run
             .run
             .step(dt_ns as f64 * 1e-9)
