@@ -258,16 +258,20 @@ fn a_potentiometer_sets_the_wiper_voltage() {
 }
 
 #[test]
-fn a_diagram_without_a_board_is_rejected() {
-    let circuit = Circuit::from_json(
-        r#"{"parts":[{"id":"led1","type":"litz-led","attrs":{}}],"connections":[]}"#,
-    )
-    .unwrap();
+fn an_empty_diagram_is_rejected_while_boardless_parts_build() {
     let registry = Registry::builtin();
-    let err = FlatBoard::build(&circuit, &registry)
+    let empty = Circuit::from_json(r#"{"parts":[],"connections":[]}"#).unwrap();
+    let err = FlatBoard::build(&empty, &registry)
         .unwrap_err()
         .to_string();
     assert!(err.contains("no development board"), "{err}");
+
+    let boardless = Circuit::from_json(
+        r#"{"parts":[{"id":"led1","type":"litz-led","attrs":{}}],"connections":[]}"#,
+    )
+    .unwrap();
+    let flat = FlatBoard::build(&boardless, &registry).unwrap();
+    assert!(flat.boards.is_empty());
 }
 
 /// A trace is the same electrical model read back out: every transition the
