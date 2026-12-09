@@ -12,6 +12,7 @@ pub mod build;
 pub mod catalog;
 pub mod editor_link;
 pub mod heap;
+pub mod init;
 pub mod report;
 pub mod serve;
 pub mod toolchain;

@@ -62,6 +62,9 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("connect-editor") {
         return run_connect_editor(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("init") {
+        return run_init(&args[1..]);
+    }
 
     let mut command = None;
     let mut dir: Option<PathBuf> = None;
@@ -74,6 +77,7 @@ fn main() -> ExitCode {
     let mut dry_run = false;
     let mut build_first = false;
     let mut push = false;
+    let mut watch = false;
     let mut push_board: Option<String> = None;
     let mut options = Options::default();
 
@@ -96,6 +100,21 @@ fn main() -> ExitCode {
             "--dry-run" => dry_run = true,
             "--build" => build_first = true,
             "--push" => push = true,
+            "--watch" => watch = true,
+            "--filter" => match args.next() {
+                Some(pattern) => options.test_filter = Some(pattern),
+                None => {
+                    eprintln!("litz: --filter needs a test name substring");
+                    return ExitCode::from(2);
+                }
+            },
+            "--jobs" | "-j" => match args.next().and_then(|n| n.parse::<usize>().ok()) {
+                Some(n) if n > 0 => options.jobs = Some(n),
+                _ => {
+                    eprintln!("litz: --jobs needs a positive integer");
+                    return ExitCode::from(2);
+                }
+            },
             "--board" => match args.next() {
                 Some(id) => push_board = Some(id),
                 None => {
@@ -399,13 +418,52 @@ fn main() -> ExitCode {
         _ => unreachable!(),
     };
 
-    let result = match &scenario {
-        Some(path) => execute_scenario_with(&dir, path, strict, update_lock, &options),
-        None => execute_with(&dir, mode, strict, update_lock, &options),
+    if watch && matches!(mode, Mode::Run | Mode::Test) {
+        return run_watch(
+            &dir,
+            mode,
+            strict,
+            update_lock,
+            build_first,
+            push,
+            push_board.as_deref(),
+            as_json,
+            junit.as_deref(),
+            scenario.as_deref(),
+            &options,
+        );
+    }
+
+    run_once_and_report(
+        &dir,
+        mode,
+        strict,
+        update_lock,
+        as_json,
+        junit.as_deref(),
+        scenario.as_deref(),
+        &options,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_once_and_report(
+    dir: &Path,
+    mode: Mode,
+    strict: bool,
+    update_lock: bool,
+    as_json: bool,
+    junit: Option<&Path>,
+    scenario: Option<&Path>,
+    options: &Options,
+) -> ExitCode {
+    let result = match scenario {
+        Some(path) => execute_scenario_with(dir, path, strict, update_lock, options),
+        None => execute_with(dir, mode, strict, update_lock, options),
     };
     match result {
         Ok(outcome) => {
-            if let Some(path) = &junit
+            if let Some(path) = junit
                 && let Err(e) = std::fs::write(path, report::junit(&outcome, "litz"))
             {
                 eprintln!("litz: {}: {e}", path.display());
@@ -414,8 +472,167 @@ fn main() -> ExitCode {
                 println!("{}", report::json(&outcome));
             } else {
                 print!("{}", outcome.output);
+                if outcome.exit_code != 0 && std::env::var_os("GITHUB_ACTIONS").is_some() {
+                    emit_ci_annotations(&outcome);
+                }
             }
             ExitCode::from(outcome.exit_code as u8)
+        }
+        Err(e) => {
+            if std::env::var_os("GITHUB_ACTIONS").is_some() {
+                eprintln!("::error title=Litz simulation error::{e}");
+            } else {
+                eprintln!("litz: {e}");
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn emit_ci_annotations(outcome: &litz_engine::runner::Outcome) {
+    if outcome.tests.is_empty() {
+        let tail = outcome
+            .output
+            .lines()
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        eprintln!(
+            "::error title=Litz simulation exited {}::{tail}",
+            outcome.exit_code
+        );
+        return;
+    }
+    for t in &outcome.tests {
+        if !t.passed {
+            let tail = t
+                .output
+                .lines()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            eprintln!(
+                "::error title=Litz test '{}' failed (exit {})::{tail}",
+                t.name, t.exit_code
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_watch(
+    dir: &Path,
+    mode: Mode,
+    strict: bool,
+    update_lock: bool,
+    build_first: bool,
+    push: bool,
+    push_board: Option<&str>,
+    as_json: bool,
+    junit: Option<&Path>,
+    scenario: Option<&Path>,
+    options: &Options,
+) -> ExitCode {
+    let mut last_stamp = latest_mtime(dir);
+    loop {
+        if build_first {
+            match litz_cli::build::run(dir, false) {
+                Ok(text) => print!("{text}"),
+                Err(e) => eprintln!("litz: build failed: {e}"),
+            }
+        }
+        if push {
+            match litz_cli::editor_link::push(dir, push_board) {
+                Ok(msg) => println!("litz: {msg}"),
+                Err(e) => eprintln!("litz: not pushed to editor: {e}"),
+            }
+        }
+        let _ = run_once_and_report(
+            dir,
+            mode,
+            strict,
+            update_lock,
+            as_json,
+            junit,
+            scenario,
+            options,
+        );
+        eprintln!("litz: watching {} for changes (Ctrl+C to stop)...", dir.display());
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            let next = latest_mtime(dir);
+            if next != last_stamp {
+                last_stamp = next;
+                eprintln!("\n--- litz: change detected, re-running ---");
+                break;
+            }
+        }
+    }
+}
+
+fn latest_mtime(dir: &Path) -> u128 {
+    let mut latest = 0u128;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with('.') || s == "target" || s == "node_modules" || s == "build" {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if let Ok(mtime) = meta.modified()
+                    && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+                {
+                    latest = latest.max(dur.as_nanos());
+                }
+            }
+        }
+    }
+    latest
+}
+
+fn run_init(args: &[String]) -> ExitCode {
+    let mut force = false;
+    let mut dir: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--force" => force = true,
+            "-h" | "--help" => {
+                eprintln!("usage: litz init [directory] [--force]");
+                eprintln!("  Scaffolds litz.toml, diagram.json, and .github/workflows/litz.yml.");
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("litz: unknown init option {other}");
+                return ExitCode::from(2);
+            }
+            other => dir = Some(PathBuf::from(other)),
+        }
+    }
+    let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+    match litz_cli::init::scaffold(&dir, force) {
+        Ok(created) => {
+            if created.is_empty() {
+                println!("litz: all project files already exist (pass --force to overwrite)");
+            } else {
+                println!("litz: created {}", created.join(", "));
+            }
+            ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("litz: {e}");
@@ -562,6 +779,7 @@ fn run_connect_editor(args: &[String]) -> ExitCode {
     let mut assets: Option<PathBuf> = None;
     let mut origins = Vec::new();
     let mut token: Option<String> = None;
+    let mut relay: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -615,6 +833,16 @@ fn run_connect_editor(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--relay" => match args.get(index + 1) {
+                Some(value) => {
+                    relay = Some(value.clone());
+                    index += 1;
+                }
+                None => {
+                    eprintln!("litz: --relay needs a WebSocket URL");
+                    return ExitCode::from(2);
+                }
+            },
             "-h" | "--help" => {
                 editor_link_usage();
                 return ExitCode::SUCCESS;
@@ -626,6 +854,15 @@ fn run_connect_editor(args: &[String]) -> ExitCode {
             other => directory = PathBuf::from(other),
         }
         index += 1;
+    }
+    if let Some(relay_url) = relay {
+        return match editor_link::serve_relay(&directory, &relay_url, token.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("litz: {e}");
+                ExitCode::from(1)
+            }
+        };
     }
     let options = editor_link::Options {
         directory,

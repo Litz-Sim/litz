@@ -1178,7 +1178,7 @@ impl Board {
         let solved = run
             .run
             .step(dt_ns as f64 * 1e-9)
-            .map_err(|e| format!("analog: transient step failed: {e}"))?;
+            .map_err(|e| run.circuit.describe_error(&e))?;
         run.at_ns = run
             .at_ns
             .checked_add(dt_ns)

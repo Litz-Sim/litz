@@ -63,6 +63,31 @@ impl System {
     pub(crate) fn branch_row(&self, branch: usize) -> usize {
         self.node_unknowns + branch
     }
+
+    /// Maps an MNA matrix row index back to the floating node or branch element.
+    pub(crate) fn map_singular(&self, err: crate::linalg::LinalgError) -> crate::linalg::LinalgError {
+        let row = match err {
+            crate::linalg::LinalgError::Singular { row }
+            | crate::linalg::LinalgError::SingularDetail { row, .. } => row,
+        };
+        if row < self.node_unknowns {
+            return crate::linalg::LinalgError::SingularDetail {
+                row,
+                node: Some(row + 1),
+                element: None,
+            };
+        }
+        let branch = row - self.node_unknowns;
+        let element = self
+            .branch_of
+            .iter()
+            .position(|slot| *slot == Some(branch));
+        crate::linalg::LinalgError::SingularDetail {
+            row,
+            node: None,
+            element,
+        }
+    }
 }
 
 fn node_index(node: Node, node_unknowns: usize) -> Option<usize> {

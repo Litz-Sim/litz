@@ -19,14 +19,42 @@ pub(crate) const MAX_STEP_VOLTS: f64 = 1.0;
 /// far below the resolution a caller needs.
 pub(crate) const CONVERGENCE_TOL: f64 = 1e-9;
 
+/// Conductance ramp used as a fallback when direct Newton-Raphson hits a
+/// cold-start divergence on stiff nonlinear circuits.
+const GMIN_STEPS: [f64; 5] = [1e-3, 1e-6, 1e-9, 1e-12, 0.0];
+
 /// Solves the DC operating point of `netlist`.
 pub fn solve_dc(netlist: &Netlist) -> Result<Solution, Error> {
     netlist.validate()?;
     let system = System::new(netlist, false);
     let mut x = vec![0.0; system.unknowns];
     let mut junction = vec![[0.0; 2]; netlist.len()];
-    newton(netlist, &system, &Mode::Dc, &mut x, &mut junction)?;
+    if let Err(err) = newton(netlist, &system, &Mode::Dc, &mut x, &mut junction) {
+        if matches!(err, Error::NotConverged { .. }) {
+            x.fill(0.0);
+            junction.fill([0.0; 2]);
+            solve_with_gmin(netlist, &system, &Mode::Dc, &mut x, &mut junction, &GMIN_STEPS)?;
+        } else {
+            return Err(err);
+        }
+    }
     Ok(mna::solution(netlist, &system, &x, &Mode::Dc))
+}
+
+/// Solves with a decreasing shunt conductance `gmin` to ground per node,
+/// ending at `gmin = 0.0` so the final operating point is exact.
+pub(crate) fn solve_with_gmin(
+    netlist: &Netlist,
+    system: &System,
+    mode: &Mode<'_>,
+    x: &mut [f64],
+    junction: &mut [[f64; 2]],
+    steps: &[f64],
+) -> Result<(), Error> {
+    for &gmin in steps {
+        newton_gmin(netlist, system, mode, x, junction, gmin)?;
+    }
+    Ok(())
 }
 
 /// Runs the damped Newton loop in place, leaving the solution in `x`.
@@ -43,12 +71,29 @@ pub(crate) fn newton(
     x: &mut [f64],
     junction: &mut [[f64; 2]],
 ) -> Result<(), Error> {
+    newton_gmin(netlist, system, mode, x, junction, 0.0)
+}
+
+fn newton_gmin(
+    netlist: &Netlist,
+    system: &System,
+    mode: &Mode<'_>,
+    x: &mut [f64],
+    junction: &mut [[f64; 2]],
+    gmin: f64,
+) -> Result<(), Error> {
     let node_unknowns = system.node_unknowns;
+    let n = system.unknowns;
     let mut last = f64::INFINITY;
 
     for iteration in 0..MAX_ITERATIONS {
-        let (a, b) = mna::assemble(netlist, system, mode, x, junction);
-        let next = crate::linalg::solve(&a, &b)?;
+        let (mut a, b) = mna::assemble(netlist, system, mode, x, junction);
+        if gmin > 0.0 {
+            for i in 0..node_unknowns {
+                a[i * n + i] += gmin;
+            }
+        }
+        let next = crate::linalg::solve(&a, &b).map_err(|e| system.map_singular(e))?;
 
         let mut max_node_delta: f64 = 0.0;
         for index in 0..node_unknowns {

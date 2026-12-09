@@ -281,7 +281,12 @@ fn floating_node_returns_error_not_nan() {
     .unwrap();
 
     match net.solve_dc() {
-        Err(Error::Singular(_)) => {}
+        Err(err @ Error::Singular(_)) => {
+            assert!(
+                err.to_string().contains("node 2"),
+                "expected node 2 in error message, got: {err}"
+            );
+        }
         Err(other) => panic!("expected a singular-matrix error, got {other}"),
         Ok(solution) => panic!(
             "expected a singular-matrix error, got node voltages {:?}",
@@ -307,7 +312,12 @@ fn voltage_source_loop_returns_error() {
     })
     .unwrap();
 
-    assert!(matches!(net.solve_dc(), Err(Error::Singular(_))));
+    let err = net.solve_dc().unwrap_err();
+    assert!(matches!(err, Error::Singular(_)));
+    assert!(
+        err.to_string().contains("element 1 branch"),
+        "expected element 1 branch in error message, got: {err}"
+    );
 }
 
 /// Two solves of one netlist produce bit-identical numbers.

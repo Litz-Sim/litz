@@ -27,6 +27,13 @@ pub enum LinalgError {
     /// a loop of ideal voltage sources, or a voltage source with no path to
     /// ground.
     Singular { row: usize },
+    /// Singular matrix with MNA netlist context identifying the floating node
+    /// or offending branch element.
+    SingularDetail {
+        row: usize,
+        node: Option<usize>,
+        element: Option<usize>,
+    },
 }
 
 impl std::error::Error for LinalgError {}
@@ -35,6 +42,32 @@ impl std::fmt::Display for LinalgError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Singular { row } => {
+                write!(
+                    f,
+                    "matrix is singular at row {row} (floating node or source loop)"
+                )
+            }
+            Self::SingularDetail {
+                row,
+                node: Some(node),
+                ..
+            } => {
+                write!(
+                    f,
+                    "matrix is singular at node {node} (floating node or ungrounded path, row {row})"
+                )
+            }
+            Self::SingularDetail {
+                row,
+                element: Some(element),
+                ..
+            } => {
+                write!(
+                    f,
+                    "matrix is singular at element {element} branch (voltage source loop or ungrounded source, row {row})"
+                )
+            }
+            Self::SingularDetail { row, .. } => {
                 write!(
                     f,
                     "matrix is singular at row {row} (floating node or source loop)"

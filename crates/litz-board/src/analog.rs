@@ -701,6 +701,54 @@ impl Circuit {
         &self.current_elements
     }
 
+    /// Formats an analog solver error with board part IDs and pin names when
+    /// the MNA matrix is singular at a net node or element branch.
+    pub(crate) fn describe_error(&self, err: &litz_analog::Error) -> String {
+        if let litz_analog::Error::Singular(litz_analog::LinalgError::SingularDetail {
+            node: Some(node),
+            ..
+        }) = err
+            && let Some(net_idx) = self.node_of_net.iter().position(|n| *n == Some(*node))
+        {
+            let labels: Vec<String> = self.nets[net_idx]
+                .iter()
+                .filter_map(|ep| match ep {
+                    Endpoint::Part { part, pin } => {
+                        let pid = self.part_ids.get(*part as usize)?;
+                        let pname = self
+                            .pin_names
+                            .get(*part as usize)
+                            .and_then(|pins| pins.get(*pin as usize))
+                            .map(String::as_str)
+                            .unwrap_or("?");
+                        Some(format!("{pid}.{pname}"))
+                    }
+                    Endpoint::Chip(pin) => Some(format!("board0.GPIO{pin}")),
+                    Endpoint::ChipOn { board, pin } => Some(format!("board{board}.GPIO{pin}")),
+                    _ => None,
+                })
+                .collect();
+            if !labels.is_empty() {
+                return format!(
+                    "analog: floating node or ungrounded path at [{}]",
+                    labels.join(", ")
+                );
+            }
+        }
+        if let litz_analog::Error::Singular(litz_analog::LinalgError::SingularDetail {
+            element: Some(elem_idx),
+            ..
+        }) = err
+            && let Some(Some(part_idx)) = self.element_parts.get(*elem_idx)
+            && let Some(pid) = self.part_ids.get(*part_idx as usize)
+        {
+            return format!(
+                "analog: voltage source loop or ungrounded branch at part '{pid}'"
+            );
+        }
+        format!("analog: the netlist could not be solved: {err}")
+    }
+
     /// Solve the circuit's DC operating point.
     pub(crate) fn solve_dc(&self, config: &AnalogConfig) -> Result<AnalogSolution, String> {
         if self.netlist.is_empty() {
@@ -709,7 +757,7 @@ impl Circuit {
         let solved = self
             .netlist
             .solve_dc()
-            .map_err(|e| format!("analog: the netlist could not be solved: {e}"))?;
+            .map_err(|e| self.describe_error(&e))?;
         Ok(self.solution(&solved, config))
     }
 

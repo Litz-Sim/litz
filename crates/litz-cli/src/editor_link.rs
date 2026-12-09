@@ -178,6 +178,108 @@ pub fn serve(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// Connect outbound to a Litz Hub Durable Object relay (`wss://.../api/relay/ws#TOKEN`).
+pub fn serve_relay(
+    directory: &Path,
+    relay_url: &str,
+    explicit_token: Option<&str>,
+) -> Result<(), String> {
+    let (base_url, frag_token) = match relay_url.split_once('#') {
+        Some((u, t)) => (u, Some(t)),
+        None => (relay_url, None),
+    };
+    let token = explicit_token
+        .or(frag_token)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "relay URL needs #TOKEN or --token".to_string())?;
+
+    let mut req = tungstenite::http::Request::builder()
+        .uri(base_url)
+        .header("Sec-WebSocket-Protocol", token)
+        .body(())
+        .map_err(|e| format!("invalid relay url: {e}"))?;
+    let _ = &mut req;
+
+    let (mut socket, _) =
+        tungstenite::connect(req).map_err(|e| format!("relay connect failed: {e}"))?;
+
+    let opts = Options {
+        directory: directory.to_path_buf(),
+        port: 0,
+        host: "127.0.0.1".into(),
+        origins: Vec::new(),
+        assets: None,
+        token: Some(token.to_string()),
+    };
+    let st = Arc::new(state(&opts, token.to_string()));
+    println!("litz: connected to relay {base_url}; Ctrl-C to stop");
+
+    let proj_name = st
+        .dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("litz");
+    let hello_json = serde_json::json!({
+        "type": "hello",
+        "version": env!("CARGO_PKG_VERSION"),
+        "project": proj_name,
+        "library": LIBRARY,
+        "boards": Vec::<String>::new(),
+    });
+    let _ = socket.send(tungstenite::Message::Text(hello_json.to_string().into()));
+
+    while let Ok(msg) = socket.read() {
+        let tungstenite::Message::Text(raw) = msg else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let req_id = parsed.get("id").and_then(|v| v.as_u64());
+        match parsed.get("type").and_then(|v| v.as_str()) {
+            Some("ping") => {
+                let _ = socket.send(tungstenite::Message::Text(r#"{"type":"pong"}"#.into()));
+            }
+            Some("build") => {
+                let board = parsed
+                    .get("board")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let _ = socket.send(tungstenite::Message::Text(
+                    r#"{"type":"build.started"}"#.into(),
+                ));
+                let (tx, rx) = mpsc::channel::<Message>();
+                start_build(st.clone(), tx, board);
+                while let Ok(out_msg) = rx.recv() {
+                    match out_msg {
+                        Message::Text(t) => {
+                            let is_done = t.contains(r#""type":"artifact""#)
+                                || t.contains(r#""type":"build.failed""#);
+                            let _ = socket.send(tungstenite::Message::Text(t.into()));
+                            if is_done {
+                                break;
+                            }
+                        }
+                        Message::Close => break,
+                        Message::Pong(_) => {}
+                    }
+                }
+            }
+            Some("projects.list") => {
+                let items = list_projects(&st.dir);
+                let reply = serde_json::json!({
+                    "id": req_id,
+                    "type": "projects.list",
+                    "items": items
+                });
+                let _ = socket.send(tungstenite::Message::Text(reply.to_string().into()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn loopback(host: &str) -> bool {
     host == "127.0.0.1" || host == "::1" || host == "localhost"
 }

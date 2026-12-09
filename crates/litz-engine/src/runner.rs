@@ -128,6 +128,10 @@ pub struct Options {
     pub heap_min_free: Option<u32>,
     /// Append every heap sample to this CSV as it is taken.
     pub heap_csv: Option<PathBuf>,
+    /// Only run `[[test]]` cases whose name contains this substring (case-insensitive).
+    pub test_filter: Option<String>,
+    /// Maximum worker threads for `litz test` (defaults to 1).
+    pub jobs: Option<usize>,
     /// Put this image in the chip's SD socket before boot, so a firmware that
     /// mounts a card on its SD host finds one (`--sd`).
     pub sd_image: Option<PathBuf>,
@@ -484,7 +488,7 @@ pub fn execute_with(
     match mode {
         Mode::Run => run_once(&prepared, None, strict, options),
         Mode::Test => {
-            let specs = if prepared.config.test.is_empty() {
+            let mut specs = if prepared.config.test.is_empty() {
                 vec![TestSpec {
                     name: "run".into(),
                     timeout: None,
@@ -498,12 +502,66 @@ pub fn execute_with(
             } else {
                 prepared.config.test.clone()
             };
+            if let Some(filter) = options.test_filter.as_deref()
+                && !filter.is_empty()
+            {
+                let needle = filter.to_lowercase();
+                specs.retain(|s| s.name.to_lowercase().contains(&needle));
+                if specs.is_empty() {
+                    return Err(format!("no tests matched filter '{filter}'"));
+                }
+            }
+            let workers = options.jobs.unwrap_or(1).max(1).min(specs.len());
+            let outcomes: Vec<Outcome> = if workers > 1 && options.vcd.is_none() && options.scope.is_none() {
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let mut slots: Vec<Option<Result<Outcome, String>>> =
+                    (0..specs.len()).map(|_| None).collect();
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        handles.push(s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= specs.len() {
+                                    break;
+                                }
+                                let res = run_once(&prepared, Some(&specs[idx]), strict, options)
+                                    .map_err(|e| e.to_string());
+                                local.push((idx, res));
+                            }
+                            local
+                        }));
+                    }
+                    for h in handles {
+                        if let Ok(items) = h.join() {
+                            for (idx, res) in items {
+                                slots[idx] = Some(res);
+                            }
+                        }
+                    }
+                });
+                slots
+                    .into_iter()
+                    .map(|slot| match slot {
+                        Some(Ok(out)) => Ok(out),
+                        Some(Err(msg)) => Err(msg),
+                        None => Err("worker panicked".to_string()),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?
+            } else {
+                let mut seq = Vec::with_capacity(specs.len());
+                for spec in &specs {
+                    seq.push(run_once(&prepared, Some(spec), strict, options)?);
+                }
+                seq
+            };
+
             let mut output = String::new();
             let mut tests = Vec::new();
             let mut failed = 0;
             let mut sim_ms = 0;
-            for spec in &specs {
-                let outcome = run_once(&prepared, Some(spec), strict, options)?;
+            for (spec, outcome) in specs.iter().zip(outcomes) {
                 output.push_str(&format!("== {} ==\n", spec.name));
                 output.push_str(&outcome.output);
                 if !outcome.output.ends_with('\n') {

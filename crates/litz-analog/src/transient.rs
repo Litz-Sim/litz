@@ -170,7 +170,20 @@ impl Transient {
             }
 
             let mut junction = vec![[0.0; 2]; self.netlist.len()];
-            newton(&self.netlist, &system, &mode, &mut x, &mut junction)?;
+            if let Err(err) = newton(&self.netlist, &system, &mode, &mut x, &mut junction) {
+                if matches!(err, Error::NotConverged { .. }) {
+                    crate::dc::solve_with_gmin(
+                        &self.netlist,
+                        &system,
+                        &mode,
+                        &mut x,
+                        &mut junction,
+                        &[1e-6, 1e-9, 0.0],
+                    )?;
+                } else {
+                    return Err(err);
+                }
+            }
             mna::solution(&self.netlist, &system, &x, &mode)
         };
 
