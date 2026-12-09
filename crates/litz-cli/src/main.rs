@@ -843,6 +843,19 @@ fn run_connect_editor(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--remote-token" => match args.get(index + 1) {
+                Some(value) => {
+                    if relay.is_none() {
+                        relay = Some("wss://hub-api.litzsim.top/api/relay/ws".to_string());
+                    }
+                    token = Some(value.clone());
+                    index += 1;
+                }
+                None => {
+                    eprintln!("litz: --remote-token needs a Hub relay token");
+                    return ExitCode::from(2);
+                }
+            },
             "-h" | "--help" => {
                 editor_link_usage();
                 return ExitCode::SUCCESS;
@@ -883,7 +896,7 @@ fn run_connect_editor(args: &[String]) -> ExitCode {
 
 fn editor_link_usage() {
     eprintln!(
-        "usage: litz connect-editor [directory] [--port N] [--host ADDR] [--static DIR] [--origin URL]... [--token CODE]"
+        "usage: litz connect-editor [directory] [--port N] [--host ADDR] [--static DIR] [--origin URL]... [--token CODE] [--relay WS_URL] [--remote-token TOKEN]"
     );
     eprintln!("  Opens a link (default 127.0.0.1:4317) for the Litz editor page: the page");
     eprintln!("  sends `build`, receives the recipe's output line by line, fetches the image");
