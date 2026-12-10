@@ -43,6 +43,10 @@ EOF
 fi
 
 cxx=${LITZ_WASM_CXX:-clang++}
+case " $* " in
+    *"cxx.cc"*) ;;
+    *) set -- -fno-exceptions "$@" ;;
+esac
 exec "$cxx" \
     --sysroot="$sysroot" \
     -D__OpenBSD__ \

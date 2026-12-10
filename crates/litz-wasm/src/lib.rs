@@ -1894,3 +1894,10 @@ fn with_session<R>(handle: u32, f: impl FnOnce(&mut Session) -> R) -> Option<R> 
 pub extern "C" fn _ZSt9terminatev() -> ! {
     core::arch::wasm32::unreachable()
 }
+
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn _ZNSt3__122__libcpp_verbose_abortEPKcz(_fmt: *const u8) -> ! {
+    core::arch::wasm32::unreachable()
+}
