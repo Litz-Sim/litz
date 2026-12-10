@@ -1889,6 +1889,7 @@ fn with_session<R>(handle: u32, f: impl FnOnce(&mut Session) -> R) -> Option<R> 
 // prebuilt exception-handling objects that emit Wasm exnref (0x1f), which
 // older V8 runtimes (such as EasyEDA Pro) reject at WebAssembly.compile time.
 #[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn _ZSt9terminatev() -> ! {
     core::arch::wasm32::unreachable()
