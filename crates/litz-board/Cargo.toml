@@ -28,7 +28,6 @@ serde_json = "1.0.154"
 sidera = "1.1.1"
 soundlog = "0.21.0"
 thiserror = "2.0.21"
-ymfm-sys = "0.3.0"
 
 # Wasm parts need wasmtime, which does not build for wasm32-unknown-unknown.
 # The native runtime gets the backend; the browser crate is itself a wasm

@@ -1,6 +1,6 @@
 {
   "name": "@litz-sim/litz",
-  "version": "0.16.9",
+  "version": "0.16.10",
   "description": "Deterministic electronics and firmware simulator in WebAssembly",
   "keywords": [
     "simulator",

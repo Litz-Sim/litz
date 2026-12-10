@@ -9,7 +9,7 @@
 
 use crate::{BuildError, flatten::FlatPart, ymfm::Core};
 use litz_core::{Drive, Level, Part, PartState, PinId, Tick};
-use ymfm_sys::ffi::ChipType;
+use crate::ymfm::ChipType;
 
 /// The pin numbers the chip's bus and outputs live behind.
 pub(crate) struct Ports {

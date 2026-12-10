@@ -15,7 +15,7 @@
 
 use crate::{BuildError, flatten::FlatPart, ym3812::encode_sample, ymfm::Core};
 use litz_core::{Drive, Level, Part, PartState, PinId, Tick};
-use ymfm_sys::ffi::ChipType;
+use crate::ymfm::ChipType;
 
 /// The status byte's timer bits. Bit 7 is busy; the model has no wait states.
 const STATUS_TIMER_A: u8 = 0x01;

@@ -16,7 +16,7 @@
 
 use crate::{BuildError, flatten::FlatPart, ymfm::Core};
 use litz_core::{Drive, Level, Part, PartState, PinId, Tick};
-use ymfm_sys::ffi::ChipType;
+use crate::ymfm::ChipType;
 
 /// The status byte's timer bits. The YMF262 has no always-set idle bits.
 const STATUS_TIMER1: u8 = 0x40;
