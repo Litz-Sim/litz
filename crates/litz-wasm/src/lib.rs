@@ -1884,3 +1884,12 @@ fn with_session<R>(handle: u32, f: impl FnOnce(&mut Session) -> R) -> Option<R> 
         sessions.get_mut(handle as usize)?.as_mut().map(f)
     })
 }
+
+// Override libc++abi's std::terminate on wasm32 so wasm-ld does not pull in
+// prebuilt exception-handling objects that emit Wasm exnref (0x1f), which
+// older V8 runtimes (such as EasyEDA Pro) reject at WebAssembly.compile time.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn _ZSt9terminatev() -> ! {
+    core::arch::wasm32::unreachable()
+}

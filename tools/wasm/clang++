@@ -43,6 +43,13 @@ EOF
 fi
 
 cxx=${LITZ_WASM_CXX:-clang++}
+# Disable C++ exceptions for simulation cores so wasm-ld does not pull
+# prebuilt libc++abi exception handlers (which use Wasm exnref / 0x1f),
+# while keeping cxx.cc compiling (it contains `throw Exception`).
+case " $* " in
+    *"cxx.cc"*) ;;
+    *) set -- -fno-exceptions "$@" ;;
+esac
 exec "$cxx" \
     --sysroot="$sysroot" \
     -D__OpenBSD__ \
