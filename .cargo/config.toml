@@ -6,7 +6,7 @@
 # "unsupported", so a call that ever slips past the seeded provider fails loudly
 # instead of drawing entropy from the page.
 [target.wasm32-unknown-unknown]
-rustflags = ['--cfg', 'getrandom_backend="custom"']
+rustflags = ['--cfg', 'getrandom_backend="custom"', '-C', 'link-arg=--allow-multiple-definition']
 
 # The FM and arcade sound cores are C++ through `cxx`, and neither wasm32 nor
 # `cxx`'s own build script brings a libc++ sysroot. `ymfm-sys` vendors one, so
